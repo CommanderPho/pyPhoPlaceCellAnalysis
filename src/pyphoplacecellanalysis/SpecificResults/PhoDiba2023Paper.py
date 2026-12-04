@@ -8066,7 +8066,7 @@ class Figure5:
         When `split_by_session=True`, `full_epoch_occupancy_seconds_dict_dict` must be session-nested (from `compute_decoded_occupancy(..., split_by_session=True)` or CSV load).
         Pass either `active_measured_positions_dfs_dict` (FAT time-bin frames) or session-nested `precomputed_measured_occupancy_seconds_dict_dict` from `load_occupancy_long_csvs_to_session_nested_dicts`.
         Returns one 2x3 figure per session (keyed dicts), plus session-keyed measured occupancy dicts.
-        Also writes per-session SVGs and a single vertically stacked SVG (`pdf_export_path` coerced to `.svg`, e.g. `output/Figure5_measured_vs_decoded_by_session.svg`) via `savefig_svg_semantic`.
+        With ``split_by_session=True``, writes per-session SVGs and a vertically stacked SVG (`pdf_export_path` coerced to `.svg`). With ``split_by_session=False``, writes one mosaic SVG to the same path.
         Pass `skip_plotting_all=True` to omit the ``all`` column (pre/post only).
         Pass `epoch_row_names` (e.g. ``('laps','PBEs','Replays')``) to set mosaic row order; default is data keys with preferred order laps → PBEs → Replays.
         Pass `prepare_for_publication=True` to apply `PhoPublicationFigureHelper` Artboard-3 fonts/spines and 6.5" max width.
@@ -8580,6 +8580,7 @@ class Figure5:
             assert skip_plotting_measured, "non-split Figure5.main without measured requires skip_plotting_measured=True"
             measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict = {}, {}
 
+        merged_svg_path = None
         if enable_figure:
             ## single figure mode
             with fig5_pub_style.rc_context():
@@ -8593,6 +8594,17 @@ class Figure5:
                 ax_dict, _captured_legend_handles, _captured_legend_labels, _data_ax_keys = _plot_occupancy_mosaic(fig, full_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_seconds_dict_dict, include_fig_legend=_include_fig_legend)
                 _single_suptitle = ('decoded occupancy' if skip_plotting_measured else 'measured vs decoded occupancy') if prepare_for_publication else (f'Figure 5 — measured x vs decoded occupancy' if (not skip_plotting_measured) else f'Figure 5 — decoded occupancy')
                 plt.suptitle(_single_suptitle, fontsize=_suptitle_fs)
+            if pdf_export_path is not None:
+                from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
+                merged_svg_path = Path(pdf_export_path).resolve()
+                if merged_svg_path.suffix.lower() != '.svg':
+                    merged_svg_path = merged_svg_path.with_suffix('.svg')
+                merged_svg_path.parent.mkdir(parents=True, exist_ok=True)
+                _savefig_rc = dict(fig5_pub_style.mpl_rc) if prepare_for_publication else {'savefig.transparent': True, 'svg.fonttype': 'none'}
+                if 'svg.fonttype' not in _savefig_rc:
+                    _savefig_rc['svg.fonttype'] = 'none'
+                with mpl.rc_context(_savefig_rc):
+                    savefig_svg_semantic(fig, merged_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi)
             if export_legend_separately and (_captured_legend_handles is not None):
                 if legend_export_path is not None:
                     _leg_out = Path(legend_export_path)
@@ -8609,7 +8621,7 @@ class Figure5:
             fig = None
             ax_dict = None
 
-        return (fig, ax_dict), (measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict), None, legend_svg_path
+        return (fig, ax_dict), (measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict), merged_svg_path, legend_svg_path
 
 
     @classmethod
@@ -9593,6 +9605,22 @@ class Figure5:
         ## END for session_name, sess_measured in measured_seconds_by_session.items()...
 
         return decoded_by_animal, measured_by_animal
+
+
+    @classmethod
+    def sum_group_nested_occupancy(cls, occupancy_by_group: Dict[str, Dict[str, Dict[str, Any]]]) -> Dict[str, Dict[str, Any]]:
+        """Elementwise-sum occupancy across top-level group keys (e.g. animals after ``aggregate_session_nested_occupancy_by_animal``).
+
+        Returns one ``{pre-delta|post-delta|all: {laps|PBEs|Replays: leaf}}`` dict suitable for ``Figure5.main(..., split_by_session=False)``.
+        """
+        assert occupancy_by_group is not None and len(occupancy_by_group) > 0, "occupancy_by_group is empty"
+        group_names = list(occupancy_by_group.keys())
+        out: Dict[str, Dict[str, Any]] = deepcopy(occupancy_by_group[group_names[0]])
+        for group_name in group_names[1:]:
+            cls._merge_period_epoch_occupancy_dicts(out, occupancy_by_group[group_name])
+        ## END for group_name in group_names[1:]...
+        print(f'Figure5.sum_group_nested_occupancy: groups={group_names} → summed profile (n_groups={len(group_names)})')
+        return out
 
 
 # ==================================================================================================================== #
