@@ -9226,6 +9226,142 @@ class Figure5:
 
 
     @classmethod
+    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame]:
+        """Load ``fig5_time_bin_occupancy_contrib`` CSVs from a parsed-files table, strict PBE heuristic join, aggregate to nested dicts.
+
+        Laps contrib rows are copied through unchanged; only PBE time bins passing ``additional_filter_predicates['is_heuristic_passing']`` (joined via ripple time-bin keys) are kept in the heuristic-filtered contrib frame.
+        """
+        _fig5_source_kind: str = file_type
+        decoding_time_bin_size_str: str = str(time_bin_size)
+        if pbe_context is None:
+            pbe_context = {'decoder_identifier': 'pseudo2D', 'known_named_decoding_epochs_type': 'pbe', 'masked_time_bin_fill_type': 'nan_filled', 'data_grain': 'per_time_bin', 'trained_compute_epochs': 'laps'}
+
+        def _subfn_filter_fig5_csv_files_df(_file_type: str) -> pd.DataFrame:
+            _df = most_recent_parsed_csv_files_df[most_recent_parsed_csv_files_df['file_type'] == _file_type].copy()
+            if 'decoding_time_bin_size_str' in _df.columns:
+                _df = _df[_df['decoding_time_bin_size_str'].astype(str).isin([decoding_time_bin_size_str, f'{time_bin_size:.4f}'.rstrip('0').rstrip('.')])]
+            return _df
+
+        def _subfn_coerce_fig5_join_keys(df: pd.DataFrame) -> pd.DataFrame:
+            """Same join-key values, identical dtypes on both sides (no value rewriting)."""
+            out = df.copy()
+            out['session_name'] = out['session_name'].astype(str)
+            out['custom_replay_name'] = out['custom_replay_name'].astype(str)
+            out['time_bin_size'] = out['time_bin_size'].astype(float)
+            out['parent_epoch_label'] = pd.to_numeric(out['parent_epoch_label'], errors='raise').astype('Int64')
+            out['sub_epoch_time_bin_index'] = pd.to_numeric(out['sub_epoch_time_bin_index'], errors='raise').astype('Int64')
+            return out
+
+        fig5_csv_files_df = _subfn_filter_fig5_csv_files_df(file_type)
+        assert len(fig5_csv_files_df) > 0, f'No ({file_type}) CSVs for tbin={time_bin_size}. Check collected_outputs / cuttoff_date.'
+        fig5_csv_paths = [Path(p).resolve() for p in fig5_csv_files_df['path'].tolist()]
+        assert len(fig5_csv_paths) > 0, f'No ({file_type}) CSVs found for tbin={time_bin_size}. Check collected_outputs / cuttoff_date.'
+        print(f'Figure5: loading {len(fig5_csv_paths)} {_fig5_source_kind} CSVs:')
+        for p in fig5_csv_paths:
+            print(f'  {p.name}')
+        ## END for p in fig5_csv_paths...
+
+        assert _fig5_source_kind == file_type
+        assert 'custom_replay_name' in fig5_csv_files_df.columns, 'fig5_csv_files_df missing custom_replay_name parsed from filenames'
+        _contrib_frames: List[pd.DataFrame] = []
+        for _row in fig5_csv_files_df.itertuples(index=False):
+            _df = pd.read_csv(Path(_row.path).resolve())
+            _file_custom_replay = str(_row.custom_replay_name or '').strip()
+            assert len(_file_custom_replay) > 0, f'parsed custom_replay_name empty for {_row.path}'
+            ## Existing exports left custom_replay_name blank; recover the same string already encoded in the filename / parser.
+            if ('custom_replay_name' not in _df.columns) or _df['custom_replay_name'].isna().all() or (_df['custom_replay_name'].astype(str).str.strip().isin(['', 'nan', 'None'])).all():
+                _df['custom_replay_name'] = _file_custom_replay
+            else:
+                _got = sorted(_df['custom_replay_name'].astype(str).str.strip().unique().tolist())
+                assert _got == [_file_custom_replay], f'contrib CSV custom_replay_name={_got} != filename-parsed {_file_custom_replay!r} for {_row.path}'
+            ## END if custom_replay_name blank...
+            _contrib_frames.append(_df)
+        ## END for _row in fig5_csv_files_df.itertuples(index=False)...
+
+        fig5_contrib_df = pd.concat(_contrib_frames, ignore_index=True)
+        assert not fig5_contrib_df['custom_replay_name'].isna().any(), 'contrib custom_replay_name still has NA after filename fill'
+        xbin_centers_by_session = cls.xbin_centers_by_session_from_time_bin_contrib_df(fig5_contrib_df)
+
+        ## Strict is_heuristic_passing filter: PBEs only. Laps are copied through unchanged.
+        _required_contrib_cols = ['epoch_type', 'session_name', 'custom_replay_name', 'time_bin_size', 'parent_epoch_label', 't_bin_center', 'decoder_identifier', 'known_named_decoding_epochs_type', 'masked_time_bin_fill_type', 'data_grain', 'trained_compute_epochs']
+        _missing_contrib_cols = [c for c in _required_contrib_cols if c not in fig5_contrib_df.columns]
+        assert len(_missing_contrib_cols) == 0, f'fig5_time_bin_occupancy_contrib missing columns {_missing_contrib_cols}'
+        laps_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'laps'].copy()
+        pbe_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'PBEs'].copy()
+        assert (len(laps_contrib) + len(pbe_contrib)) == len(fig5_contrib_df), f"contrib epoch_type values other than laps/PBEs: {sorted(fig5_contrib_df['epoch_type'].astype(str).unique())}"
+        assert 'is_heuristic_passing' in additional_filter_predicates, "additional_filter_predicates['is_heuristic_passing'] missing — run the Figure S8 predicate cell first"
+        _heuristic_parent_cols = ['parent_epoch_HIGHEST_mseq_len_ignoring_intrusions', 'parent_epoch_HIGHEST_mseq_tcov']
+        _missing_heuristic_cols = [c for c in _heuristic_parent_cols if c not in all_sessions_ripple_time_bin_df.columns]
+        assert len(_missing_heuristic_cols) == 0, f'all_sessions_ripple_time_bin_df missing {_missing_heuristic_cols}; run the Figure S8 parent-epoch heuristic join cell first'
+
+        ## Constrain ripple time bins to the same PBE context the contrib export used. Laps are not part of this slice.
+        ## `all_sessions_ripple_time_bin_df` is already the PBE time-bin table, so FAT-only keys may be absent — require join keys always; constrain by context cols only when present.
+        _join_keys = ['session_name', 'custom_replay_name', 'time_bin_size', 'parent_epoch_label', 'sub_epoch_time_bin_index']
+        _missing_ripple_join_cols = [c for c in _join_keys if c not in all_sessions_ripple_time_bin_df.columns]
+        assert len(_missing_ripple_join_cols) == 0, f'all_sessions_ripple_time_bin_df missing join keys {_missing_ripple_join_cols}'
+        _missing_contrib_join_cols = [c for c in _join_keys if c not in pbe_contrib.columns]
+        assert len(_missing_contrib_join_cols) == 0, f'contrib PBEs missing join keys {_missing_contrib_join_cols}'
+        if len(pbe_contrib) > 0:
+            for _ctx_key, _ctx_val in pbe_context.items():
+                _got = sorted(pbe_contrib[_ctx_key].astype(str).unique().tolist())
+                assert _got == [str(_ctx_val)], f'contrib PBEs {_ctx_key}={_got} expected {[str(_ctx_val)]}'
+            ## END for _ctx_key, _ctx_val in pbe_context.items()...
+        ## END if len(pbe_contrib) > 0...
+
+        ripple_tbin_df = all_sessions_ripple_time_bin_df
+        _ripple_context_applied: Dict[str, Any] = {}
+        for _ctx_key, _ctx_val in pbe_context.items():
+            if _ctx_key in ripple_tbin_df.columns:
+                ripple_tbin_df = ripple_tbin_df[ripple_tbin_df[_ctx_key].astype(str) == str(_ctx_val)]
+                _ripple_context_applied[_ctx_key] = _ctx_val
+            ## END if _ctx_key in ripple_tbin_df.columns...
+        ## END for _ctx_key, _ctx_val in pbe_context.items()...
+        ripple_tbin_df = ripple_tbin_df[np.isclose(ripple_tbin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
+        assert len(ripple_tbin_df) > 0, f'no ripple time bins for available PBE context {_ripple_context_applied} @ tbin={time_bin_size}'
+        print(f'Figure5 ripple constrain: applied={_ripple_context_applied}; skipped_absent={[k for k in pbe_context if k not in _ripple_context_applied]}')
+
+        ripple_tbin_df = _subfn_coerce_fig5_join_keys(ripple_tbin_df)
+        pbe_contrib = _subfn_coerce_fig5_join_keys(pbe_contrib)
+        print(f'Figure5 join dtypes: contrib={ {k: str(pbe_contrib[k].dtype) for k in _join_keys} }; ripple={ {k: str(ripple_tbin_df[k].dtype) for k in _join_keys} }')
+
+        ripple_keys = ripple_tbin_df.loc[:, _join_keys]
+        assert not ripple_keys.duplicated(subset=_join_keys).any(), 'ripple time-bin join keys are not unique'
+        _is_pass_tbin = additional_filter_predicates['is_heuristic_passing'](ripple_tbin_df).astype(bool)
+        passing_keys = ripple_tbin_df.loc[_is_pass_tbin, _join_keys]
+        assert not passing_keys.duplicated(subset=_join_keys).any(), 'passing ripple time-bin join keys are not unique'
+
+        _n_pbe = len(pbe_contrib)
+        _matched = pbe_contrib.merge(ripple_keys, how='left', on=_join_keys, indicator=True, validate='one_to_one')
+        assert len(_matched) == _n_pbe, f'full ripple join changed PBE row count: {_n_pbe} -> {len(_matched)}'
+        _n_both = int((_matched['_merge'] == 'both').sum())
+        if _n_both != _n_pbe:
+            _miss = _matched.loc[_matched['_merge'] == 'left_only', _join_keys]
+            _overlap = {k: len(set(pbe_contrib[k].dropna().tolist()) & set(ripple_keys[k].dropna().tolist())) for k in _join_keys}
+            print(f'Figure5 join miss diagnostics: n_miss={len(_miss)}; overlap_n={_overlap}')
+            print(f'  miss session counts:\n{_miss["session_name"].value_counts().head(10)}')
+            print(f'  miss custom_replay counts:\n{_miss["custom_replay_name"].value_counts().head(5)}')
+            print(f'  miss sample:\n{_miss.head(8).to_string(index=False)}')
+        ## END if _n_both != _n_pbe...
+        assert _n_both == _n_pbe, f'contrib PBE rows with no ripple time-bin partner: {_n_pbe - _n_both}/{_n_pbe}'
+
+        _pbe_joined = pbe_contrib.merge(passing_keys, how='left', on=_join_keys, indicator=True, validate='one_to_one')
+        assert len(_pbe_joined) == _n_pbe, f'passing join changed PBE row count: {_n_pbe} -> {len(_pbe_joined)}'
+        pbe_pass = _pbe_joined.loc[_pbe_joined['_merge'] == 'both'].drop(columns=['_merge'])
+        laps_out = laps_contrib.copy()
+        assert len(laps_out) == len(laps_contrib), f'lap row count changed: {len(laps_contrib)} -> {len(laps_out)}'
+        fig5_contrib_heuristic_df = pd.concat([laps_out, pbe_pass], ignore_index=True)
+        assert int((fig5_contrib_heuristic_df['epoch_type'] == 'laps').sum()) == len(laps_contrib)
+        print(f'Figure5 heuristic filter: laps={len(laps_out)} (unchanged); PBE rows={_n_pbe}, passing={len(pbe_pass)}; ripple_tbin={len(ripple_tbin_df)}, ripple_pass={int(_is_pass_tbin.sum())}')
+
+        decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+        decoded_seconds_by_session_dict['all'], measured_seconds_by_session = cls.time_bin_contrib_df_to_session_nested_dicts(fig5_contrib_df, filter_predicate=None, time_bin_size=time_bin_size)
+        decoded_seconds_by_session_dict['heuristic-filtered'], _measured_heuristic = cls.time_bin_contrib_df_to_session_nested_dicts(fig5_contrib_heuristic_df, filter_predicate=None, time_bin_size=time_bin_size)
+        fig5_occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(fig5_contrib_df, filter_predicate=None)
+        print(f'Figure5: source={_fig5_source_kind}; configs={list(decoded_seconds_by_session_dict.keys())}; n_sessions={len(decoded_seconds_by_session_dict["all"])}')
+        return decoded_seconds_by_session_dict, measured_seconds_by_session, fig5_occ_df, xbin_centers_by_session, fig5_contrib_df, fig5_contrib_heuristic_df
+
+
+    @classmethod
     def rebuild_decoded_occupancy_from_most_likely_positions_1D(cls, measured_seconds_by_session: Dict[str, Dict[str, Dict[str, NDArray]]], laps_time_bin_df: pd.DataFrame, pbe_time_bin_df: Optional[pd.DataFrame], xbin_centers_by_session: Dict[str, NDArray], time_bin_size: float, x_col: str = 'most_likely_positions_1D', session_col: str = 'session_name', pre_post_col: str = 'pre_post_delta_category',
                                                                 enable_heuristic_filtered_outputs: bool = False, additional_filter_predicates: Optional[Dict[str, Callable]] = None) -> Dict[str, Dict[str, Dict[str, NDArray]]]:
         """Replace 4-decoder decoded leaves with a single MAP-position occupancy histogram per session/period/epoch.
