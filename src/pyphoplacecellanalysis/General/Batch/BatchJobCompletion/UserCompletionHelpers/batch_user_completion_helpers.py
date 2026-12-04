@@ -6141,7 +6141,9 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         global_spikes_df: pd.DataFrame = deepcopy(get_proper_global_spikes_df(curr_active_pipeline, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values))
         sorted_rasters_data: Dict[str, Dict[str, Any]] = _subfn_prepare_decoder_sorted_spikes(decoders_map=active_decoders_dict, decoder_names_list=decoder_names, spikes_df_in=global_spikes_df)
 
-        pbe_filter_epochs = ensure_Epoch(pbe_epochs_df[['start', 'stop']].copy())
+        pbe_epochs_for_decode = pbe_epochs_df[['start', 'stop']].copy()
+        pbe_epochs_for_decode['label'] = np.arange(len(pbe_epochs_for_decode), dtype=int)
+        pbe_filter_epochs = ensure_Epoch(pbe_epochs_for_decode)
         eff_tbin: float = float(active_ripple_decoding_time_bin_size)
         print(f'\tdecoding {n_total_pbes} PBEs across 4 1D decoders + pseudo2D at dt={eff_tbin}s (heldout={used_heldout_train_decoders}, source={resolved_pbe_source})...', flush=True)
 
