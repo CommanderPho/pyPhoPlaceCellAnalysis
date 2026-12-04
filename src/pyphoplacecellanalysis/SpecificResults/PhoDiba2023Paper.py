@@ -8092,7 +8092,7 @@ class Figure5:
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         _PERIOD_KEYS = set(pre_post_all_epoch_names)
         _plot_period_names = ['pre-delta', 'post-delta'] if skip_plotting_all else list(pre_post_all_epoch_names)
-        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays'}
+        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays', 'SpearmanReplays': 'spearman-Passing'}
         _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
         decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
@@ -9238,10 +9238,43 @@ class Figure5:
 
 
     @classmethod
-    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame]:
-        """Load ``fig5_time_bin_occupancy_contrib`` CSVs from a parsed-files table, strict PBE heuristic join, aggregate to nested dicts.
+    def _fig5_contrib_filtered_df_for_predicate(cls, laps_contrib: pd.DataFrame, pbe_contrib: pd.DataFrame, ripple_tbin_df: pd.DataFrame, join_keys: Sequence[str], predicate_key: str, additional_filter_predicates: Dict[str, Callable]) -> pd.DataFrame:
+        """Laps unchanged; keep PBE contrib rows whose ripple time-bin partner passes ``additional_filter_predicates[predicate_key]``."""
+        assert predicate_key in additional_filter_predicates, f"additional_filter_predicates[{predicate_key!r}] missing"
+        ripple_keys = ripple_tbin_df.loc[:, join_keys]
+        assert not ripple_keys.duplicated(subset=join_keys).any(), 'ripple time-bin join keys are not unique'
+        is_pass_tbin = additional_filter_predicates[predicate_key](ripple_tbin_df).astype(bool)
+        passing_keys = ripple_tbin_df.loc[is_pass_tbin, join_keys]
+        assert not passing_keys.duplicated(subset=join_keys).any(), f'passing ripple time-bin join keys are not unique ({predicate_key})'
+        n_pbe = len(pbe_contrib)
+        matched = pbe_contrib.merge(ripple_keys, how='left', on=join_keys, indicator=True, validate='one_to_one')
+        assert len(matched) == n_pbe, f'full ripple join changed PBE row count: {n_pbe} -> {len(matched)} ({predicate_key})'
+        n_both = int((matched['_merge'] == 'both').sum())
+        if n_both != n_pbe:
+            miss = matched.loc[matched['_merge'] == 'left_only', join_keys]
+            overlap = {k: len(set(pbe_contrib[k].dropna().tolist()) & set(ripple_keys[k].dropna().tolist())) for k in join_keys}
+            print(f'Figure5 join miss diagnostics ({predicate_key}): n_miss={len(miss)}; overlap_n={overlap}')
+            print(f'  miss session counts:\n{miss["session_name"].value_counts().head(10)}')
+            print(f'  miss custom_replay counts:\n{miss["custom_replay_name"].value_counts().head(5)}')
+            print(f'  miss sample:\n{miss.head(8).to_string(index=False)}')
+        ## END if n_both != n_pbe...
+        assert n_both == n_pbe, f'contrib PBE rows with no ripple time-bin partner: {n_pbe - n_both}/{n_pbe} ({predicate_key})'
+        pbe_joined = pbe_contrib.merge(passing_keys, how='left', on=join_keys, indicator=True, validate='one_to_one')
+        assert len(pbe_joined) == n_pbe, f'passing join changed PBE row count: {n_pbe} -> {len(pbe_joined)} ({predicate_key})'
+        pbe_pass = pbe_joined.loc[pbe_joined['_merge'] == 'both'].drop(columns=['_merge'])
+        laps_out = laps_contrib.copy()
+        assert len(laps_out) == len(laps_contrib), f'lap row count changed: {len(laps_contrib)} -> {len(laps_out)}'
+        fig5_contrib_filtered_df = pd.concat([laps_out, pbe_pass], ignore_index=True)
+        assert int((fig5_contrib_filtered_df['epoch_type'] == 'laps').sum()) == len(laps_contrib)
+        print(f'Figure5 filter {predicate_key}: laps={len(laps_out)} (unchanged); PBE rows={n_pbe}, passing={len(pbe_pass)}; ripple_tbin={len(ripple_tbin_df)}, ripple_pass={int(is_pass_tbin.sum())}')
+        return fig5_contrib_filtered_df
 
-        Laps contrib rows are copied through unchanged; only PBE time bins passing ``additional_filter_predicates['is_heuristic_passing']`` (joined via ripple time-bin keys) are kept in the heuristic-filtered contrib frame.
+
+    @classmethod
+    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None, pbe_filtered_configs: Sequence[Tuple[str, str]] = (('heuristic-filtered', 'is_heuristic_passing'),)) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame, Dict[str, pd.DataFrame]]:
+        """Load ``fig5_time_bin_occupancy_contrib`` CSVs from a parsed-files table, strict PBE predicate join(s), aggregate to nested dicts.
+
+        Laps contrib rows are copied through unchanged; each ``pbe_filtered_configs`` entry keeps only PBE time bins passing that predicate on joined ripple time-bin rows.
         """
         _fig5_source_kind: str = file_type
         decoding_time_bin_size_str: str = str(time_bin_size)
@@ -9301,10 +9334,15 @@ class Figure5:
         laps_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'laps'].copy()
         pbe_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'PBEs'].copy()
         assert (len(laps_contrib) + len(pbe_contrib)) == len(fig5_contrib_df), f"contrib epoch_type values other than laps/PBEs: {sorted(fig5_contrib_df['epoch_type'].astype(str).unique())}"
-        assert 'is_heuristic_passing' in additional_filter_predicates, "additional_filter_predicates['is_heuristic_passing'] missing — run the Figure S8 predicate cell first"
-        _heuristic_parent_cols = ['parent_epoch_HIGHEST_mseq_len_ignoring_intrusions', 'parent_epoch_HIGHEST_mseq_tcov']
-        _missing_heuristic_cols = [c for c in _heuristic_parent_cols if c not in all_sessions_ripple_time_bin_df.columns]
-        assert len(_missing_heuristic_cols) == 0, f'all_sessions_ripple_time_bin_df missing {_missing_heuristic_cols}; run the Figure S8 parent-epoch heuristic join cell first'
+        _predicate_keys = [pred_key for _cfg_key, pred_key in pbe_filtered_configs]
+        if 'is_heuristic_passing' in _predicate_keys:
+            assert 'is_heuristic_passing' in additional_filter_predicates, "additional_filter_predicates['is_heuristic_passing'] missing — run the Figure S8 predicate cell first"
+            _heuristic_parent_cols = ['parent_epoch_HIGHEST_mseq_len_ignoring_intrusions', 'parent_epoch_HIGHEST_mseq_tcov']
+            _missing_heuristic_cols = [c for c in _heuristic_parent_cols if c not in all_sessions_ripple_time_bin_df.columns]
+            assert len(_missing_heuristic_cols) == 0, f'all_sessions_ripple_time_bin_df missing {_missing_heuristic_cols}; run the Figure S8 parent-epoch heuristic join cell first'
+        for _cfg_key, pred_key in pbe_filtered_configs:
+            assert pred_key in additional_filter_predicates, f"additional_filter_predicates[{pred_key!r}] missing (config {_cfg_key!r})"
+        ## END for _cfg_key, pred_key in pbe_filtered_configs...
 
         ## Constrain ripple time bins to the same PBE context the contrib export used. Laps are not part of this slice.
         ## `all_sessions_ripple_time_bin_df` is already the PBE time-bin table, so FAT-only keys may be absent — require join keys always; constrain by context cols only when present.
@@ -9336,41 +9374,23 @@ class Figure5:
         pbe_contrib = _subfn_coerce_fig5_join_keys(pbe_contrib)
         print(f'Figure5 join dtypes: contrib={ {k: str(pbe_contrib[k].dtype) for k in _join_keys} }; ripple={ {k: str(ripple_tbin_df[k].dtype) for k in _join_keys} }')
 
-        ripple_keys = ripple_tbin_df.loc[:, _join_keys]
-        assert not ripple_keys.duplicated(subset=_join_keys).any(), 'ripple time-bin join keys are not unique'
-        _is_pass_tbin = additional_filter_predicates['is_heuristic_passing'](ripple_tbin_df).astype(bool)
-        passing_keys = ripple_tbin_df.loc[_is_pass_tbin, _join_keys]
-        assert not passing_keys.duplicated(subset=_join_keys).any(), 'passing ripple time-bin join keys are not unique'
+        fig5_contrib_filtered_dfs: Dict[str, pd.DataFrame] = {}
+        for config_key, predicate_key in pbe_filtered_configs:
+            fig5_contrib_filtered_dfs[config_key] = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, ripple_tbin_df, _join_keys, predicate_key, additional_filter_predicates)
+        ## END for config_key, predicate_key in pbe_filtered_configs...
 
-        _n_pbe = len(pbe_contrib)
-        _matched = pbe_contrib.merge(ripple_keys, how='left', on=_join_keys, indicator=True, validate='one_to_one')
-        assert len(_matched) == _n_pbe, f'full ripple join changed PBE row count: {_n_pbe} -> {len(_matched)}'
-        _n_both = int((_matched['_merge'] == 'both').sum())
-        if _n_both != _n_pbe:
-            _miss = _matched.loc[_matched['_merge'] == 'left_only', _join_keys]
-            _overlap = {k: len(set(pbe_contrib[k].dropna().tolist()) & set(ripple_keys[k].dropna().tolist())) for k in _join_keys}
-            print(f'Figure5 join miss diagnostics: n_miss={len(_miss)}; overlap_n={_overlap}')
-            print(f'  miss session counts:\n{_miss["session_name"].value_counts().head(10)}')
-            print(f'  miss custom_replay counts:\n{_miss["custom_replay_name"].value_counts().head(5)}')
-            print(f'  miss sample:\n{_miss.head(8).to_string(index=False)}')
-        ## END if _n_both != _n_pbe...
-        assert _n_both == _n_pbe, f'contrib PBE rows with no ripple time-bin partner: {_n_pbe - _n_both}/{_n_pbe}'
-
-        _pbe_joined = pbe_contrib.merge(passing_keys, how='left', on=_join_keys, indicator=True, validate='one_to_one')
-        assert len(_pbe_joined) == _n_pbe, f'passing join changed PBE row count: {_n_pbe} -> {len(_pbe_joined)}'
-        pbe_pass = _pbe_joined.loc[_pbe_joined['_merge'] == 'both'].drop(columns=['_merge'])
-        laps_out = laps_contrib.copy()
-        assert len(laps_out) == len(laps_contrib), f'lap row count changed: {len(laps_contrib)} -> {len(laps_out)}'
-        fig5_contrib_heuristic_df = pd.concat([laps_out, pbe_pass], ignore_index=True)
-        assert int((fig5_contrib_heuristic_df['epoch_type'] == 'laps').sum()) == len(laps_contrib)
-        print(f'Figure5 heuristic filter: laps={len(laps_out)} (unchanged); PBE rows={_n_pbe}, passing={len(pbe_pass)}; ripple_tbin={len(ripple_tbin_df)}, ripple_pass={int(_is_pass_tbin.sum())}')
+        fig5_contrib_heuristic_df = fig5_contrib_filtered_dfs.get('heuristic-filtered')
+        if fig5_contrib_heuristic_df is None and len(fig5_contrib_filtered_dfs) > 0:
+            fig5_contrib_heuristic_df = next(iter(fig5_contrib_filtered_dfs.values()))
 
         decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
         decoded_seconds_by_session_dict['all'], measured_seconds_by_session = cls.time_bin_contrib_df_to_session_nested_dicts(fig5_contrib_df, filter_predicate=None, time_bin_size=time_bin_size)
-        decoded_seconds_by_session_dict['heuristic-filtered'], _measured_heuristic = cls.time_bin_contrib_df_to_session_nested_dicts(fig5_contrib_heuristic_df, filter_predicate=None, time_bin_size=time_bin_size)
+        for config_key, filtered_contrib_df in fig5_contrib_filtered_dfs.items():
+            decoded_seconds_by_session_dict[config_key], _filtered_measured = cls.time_bin_contrib_df_to_session_nested_dicts(filtered_contrib_df, filter_predicate=None, time_bin_size=time_bin_size)
+        ## END for config_key, filtered_contrib_df in fig5_contrib_filtered_dfs.items()...
         fig5_occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(fig5_contrib_df, filter_predicate=None)
         print(f'Figure5: source={_fig5_source_kind}; configs={list(decoded_seconds_by_session_dict.keys())}; n_sessions={len(decoded_seconds_by_session_dict["all"])}')
-        return decoded_seconds_by_session_dict, measured_seconds_by_session, fig5_occ_df, xbin_centers_by_session, fig5_contrib_df, fig5_contrib_heuristic_df
+        return decoded_seconds_by_session_dict, measured_seconds_by_session, fig5_occ_df, xbin_centers_by_session, fig5_contrib_df, fig5_contrib_heuristic_df, fig5_contrib_filtered_dfs
 
 
     @classmethod
@@ -9577,6 +9597,24 @@ class Figure5:
                 out[session_name][pre_post][replays_key] = deepcopy(epoch_dict['PBEs'])
             ## END for pre_post, epoch_dict in periods.items()...
         ## END for session_name, periods in decoded_heuristic_filtered.items()...
+        return out
+
+
+    @classmethod
+    def add_filtered_pbes_as_replays_row(cls, occupancy_dict: Dict[str, Dict[str, Dict[str, Any]]], decoded_filtered: Dict[str, Dict[str, Dict[str, Any]]], replays_key: str = 'SpearmanReplays') -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Add one mosaic row per session/period from heuristic- or shuffle-filtered PBE occupancy (``decoded_filtered[..]['PBEs']``).
+
+        ``occupancy_dict`` must already contain laps/PBEs (and optionally other replay rows); this only adds ``replays_key``.
+        """
+        out: Dict[str, Dict[str, Dict[str, Any]]] = deepcopy(occupancy_dict)
+        for session_name, periods in decoded_filtered.items():
+            assert session_name in out, f'filtered session {session_name!r} missing from occupancy_dict'
+            for pre_post, epoch_dict in periods.items():
+                assert pre_post in out[session_name], f'filtered period {pre_post!r} missing under session {session_name!r}'
+                assert 'PBEs' in epoch_dict, f'filtered missing PBEs under {session_name!r}/{pre_post!r}'
+                out[session_name][pre_post][replays_key] = deepcopy(epoch_dict['PBEs'])
+            ## END for pre_post, epoch_dict in periods.items()...
+        ## END for session_name, periods in decoded_filtered.items()...
         return out
 
 
