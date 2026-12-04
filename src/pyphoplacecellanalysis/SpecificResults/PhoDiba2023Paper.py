@@ -8775,21 +8775,212 @@ class Figure5:
 
 
     @classmethod
-    def export_session_occupancy_csv(cls, curr_active_pipeline, parent_output_path: Path, time_bin_size: float, output_date_str: Optional[str] = None, decoder_names: Optional[Sequence[str]] = None, measured_x_col: str = 'binned_x_meas', debug_print: bool = False) -> Path:
-        """Compute session Figure 5 occupancy and write ``*(fig5_occupancy)_tbin-...*.csv`` under ``parent_output_path``."""
+    def compute_session_time_bin_occupancy_contrib_df_from_pipeline(cls, curr_active_pipeline, time_bin_size: float, decoder_names: Optional[Sequence[str]] = None, measured_x_col: str = 'binned_x_meas', debug_print: bool = False) -> pd.DataFrame:
+        """Build a per-time-bin Figure 5 contribution DataFrame (laps + PBEs) for post-hoc filter-then-sum occupancy.
+
+        Strict superset of ``(fig5_occupancy)``: soft 4-decoder vectors + MAP + measured + join keys + xbin grid.
+        Requires ``EpochComputations`` with Pseudo2D ``per_time_bin`` results at ``time_bin_size`` and ``masked_time_bin_fill_type='nan_filled'``.
+        """
+        import json
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _helper_add_interpolated_position_columns_to_decoded_result_df
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.EpochComputationFunctions import EpochComputationsComputationsContainer
+        from pyphoplacecellanalysis.Analysis.Decoder.context_dependent import GenericDecoderDictDecodedEpochsDictResult
+
+        if decoder_names is None:
+            decoder_names = list(DECODER_NAMES)
+        else:
+            decoder_names = list(decoder_names)
+        soft_occ_col_by_decoder: Dict[str, str] = {d: f'soft_occ_{d}_json' for d in decoder_names}
+
+        valid_EpochComputations_result: EpochComputationsComputationsContainer = curr_active_pipeline.global_computation_results.computed_data['EpochComputations']
+        assert valid_EpochComputations_result is not None, "EpochComputations missing; run generalized_decode_epochs_dict_and_export_results_completion_function first"
+        a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result
+        assert a_new_fully_generic_result is not None
+
+        t_start, t_delta, t_end = curr_active_pipeline.find_LongShortDelta_times()
+        sess_ctxt: IdentifyingContext = curr_active_pipeline.get_session_context()
+        a_sess_name: str = sess_ctxt.get_description(separator='_')
+        a_sess_global_uid: str = sess_ctxt.get_description_as_session_global_uid()
+        format_name: str = getattr(sess_ctxt, 'format_name', None) or ''
+        animal: str = getattr(sess_ctxt, 'animal', None) or ''
+        exper_name: str = getattr(sess_ctxt, 'exper_name', None) or ''
+        custom_replay_name: str = str(getattr(sess_ctxt, 'custom_replay_name', None) or '')
+        if (not custom_replay_name) and hasattr(sess_ctxt, 'to_dict'):
+            custom_replay_name = str((sess_ctxt.to_dict() or {}).get('custom_replay_name', '') or '')
+
+        global_measured_position_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
+        common_constraint_dict = dict(trained_compute_epochs='laps', time_bin_size=float(time_bin_size), masked_time_bin_fill_type='nan_filled')
+        epoch_query_to_panel: Dict[str, str] = {'laps': 'laps', 'pbe': 'PBEs'}
+        rows: List[Dict[str, Any]] = []
+
+        for epoch_query_name, epoch_panel_name in epoch_query_to_panel.items():
+            a_target_context: IdentifyingContext = IdentifyingContext(known_named_decoding_epochs_type=epoch_query_name, data_grain='per_time_bin', decoder_identifier='pseudo2D', **common_constraint_dict)
+            try:
+                best_matching_context, a_result, a_decoder, a_decoded_marginal_posterior_df = a_new_fully_generic_result.get_results_best_matching_context(context_query=a_target_context, debug_print=debug_print)
+            except Exception as e:
+                print(f'WARN: Figure5.compute_session_time_bin_occupancy_contrib_df_from_pipeline: no match for {epoch_query_name} @ tbin={time_bin_size}: {e}')
+                continue
+
+            def _subfn_align_result_decoder_to_posterior_df(a_result, a_decoder, a_decoded_marginal_posterior_df, fallback_ctx):
+                if a_decoded_marginal_posterior_df is None:
+                    return a_result, a_decoder, fallback_ctx
+                try:
+                    n_t_probe, _flat_probe, _p_probe = a_result.flatten()
+                    lengths_agree = (int(n_t_probe) == len(a_decoded_marginal_posterior_df))
+                except Exception:
+                    lengths_agree = False
+                if lengths_agree:
+                    return a_result, a_decoder, fallback_ctx
+
+                result_dict = a_new_fully_generic_result.filter_epochs_specific_decoded_result
+                decoder_dict = a_new_fully_generic_result.decoders
+                posterior_dict = a_new_fully_generic_result.filter_epochs_decoded_track_marginal_posterior_df_dict
+
+                align_ctx = None
+                for _ctx, _df in posterior_dict.items():
+                    if _df is a_decoded_marginal_posterior_df:
+                        align_ctx = _ctx
+                        break
+                ## END for _ctx, _df in posterior_dict.items()...
+                if align_ctx is None:
+                    align_ctx = fallback_ctx
+                if align_ctx is None:
+                    return a_result, a_decoder, fallback_ctx
+
+                if align_ctx in result_dict:
+                    a_result = result_dict[align_ctx]
+                else:
+                    _ctx, _res = GenericDecoderDictDecodedEpochsDictResult._subfn_get_value_with_context_matching(result_dict, align_ctx, "a_result", return_multiple_matches=False, debug_print=False)
+                    if _res is not None:
+                        a_result = _res
+                if align_ctx in decoder_dict:
+                    a_decoder = decoder_dict[align_ctx]
+                else:
+                    _ctx, _dec = GenericDecoderDictDecodedEpochsDictResult._subfn_get_value_with_context_matching(decoder_dict, align_ctx, "a_decoder", return_multiple_matches=False, debug_print=False)
+                    if _dec is not None:
+                        a_decoder = _dec
+                return a_result, a_decoder, align_ctx
+            ## END def _subfn_align_result_decoder_to_posterior_df...
+
+            a_result, a_decoder, best_matching_context = _subfn_align_result_decoder_to_posterior_df(a_result, a_decoder, a_decoded_marginal_posterior_df, best_matching_context)
+
+            try:
+                a_decoded_marginal_posterior_df = _helper_add_interpolated_position_columns_to_decoded_result_df(a_result=a_result, a_decoder=a_decoder, a_decoded_marginal_posterior_df=a_decoded_marginal_posterior_df, global_measured_position_df=global_measured_position_df)
+            except Exception as e:
+                print(f'WARN: Figure5.compute_session_time_bin_occupancy_contrib_df_from_pipeline: measured-position helper failed for {epoch_query_name}: {e}')
+                continue
+
+            if 'delta_aligned_start_t' not in a_decoded_marginal_posterior_df.columns:
+                if 't_bin_center' in a_decoded_marginal_posterior_df.columns:
+                    a_decoded_marginal_posterior_df['delta_aligned_start_t'] = a_decoded_marginal_posterior_df['t_bin_center'] - float(t_delta)
+                else:
+                    raise KeyError(f"decoded marginal df for {epoch_query_name} missing delta_aligned_start_t and t_bin_center")
+
+            is_post_delta = (a_decoded_marginal_posterior_df['delta_aligned_start_t'].to_numpy() > 0.0)
+            a_decoded_marginal_posterior_df = a_decoded_marginal_posterior_df.copy()
+            a_decoded_marginal_posterior_df['pre_post_delta_category'] = np.where(is_post_delta, 'post-delta', 'pre-delta')
+
+            try:
+                n_timebins, flat_time_bin_containers, timebins_p_x_given_n = a_result.flatten()
+                if timebins_p_x_given_n.ndim == 2:
+                    timebins_p_x_given_n = timebins_p_x_given_n[:, np.newaxis, :]
+                assert timebins_p_x_given_n.ndim == 3, f"expected (n_pos, n_decoders, n_t), got {np.shape(timebins_p_x_given_n)}"
+                n_pos, n_decoders, n_t = np.shape(timebins_p_x_given_n)
+                assert n_t == len(a_decoded_marginal_posterior_df), f"flatten n_t={n_t} != len(df)={len(a_decoded_marginal_posterior_df)} for {epoch_query_name}"
+                assert n_decoders == len(decoder_names), f"n_decoders={n_decoders} != len(decoder_names)={len(decoder_names)}"
+            except Exception as e:
+                print(f'WARN: Figure5.compute_session_time_bin_occupancy_contrib_df_from_pipeline: skipping {epoch_query_name} after flatten/length check: {e}')
+                continue
+
+            xbin_centers = np.asarray(getattr(a_decoder, 'xbin_centers', None), dtype=float)
+            if (xbin_centers is None) or (len(xbin_centers) != n_pos):
+                xbin_centers = np.arange(n_pos, dtype=float) + 0.5
+            xbin_centers_json: str = json.dumps([float(x) for x in xbin_centers])
+
+            if 'parent_epoch_label' in a_decoded_marginal_posterior_df.columns:
+                parent_epoch_labels = a_decoded_marginal_posterior_df['parent_epoch_label'].to_numpy()
+            elif epoch_query_name == 'pbe' and ('ripple_idx' in a_decoded_marginal_posterior_df.columns):
+                parent_epoch_labels = a_decoded_marginal_posterior_df['ripple_idx'].to_numpy()
+            elif 'lap_idx' in a_decoded_marginal_posterior_df.columns:
+                parent_epoch_labels = a_decoded_marginal_posterior_df['lap_idx'].to_numpy()
+            elif 'label' in a_decoded_marginal_posterior_df.columns:
+                parent_epoch_labels = a_decoded_marginal_posterior_df['label'].to_numpy()
+            else:
+                parent_epoch_labels = np.arange(n_t)
+
+            t_bin_centers = a_decoded_marginal_posterior_df['t_bin_center'].to_numpy(dtype=float) if ('t_bin_center' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
+            delta_aligned = a_decoded_marginal_posterior_df['delta_aligned_start_t'].to_numpy(dtype=float)
+            pre_post_cats = a_decoded_marginal_posterior_df['pre_post_delta_category'].to_numpy()
+            binned_x_meas = a_decoded_marginal_posterior_df[measured_x_col].to_numpy() if (measured_x_col in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
+            binned_x_ml = a_decoded_marginal_posterior_df['binned_x_decoded_most_likely'].to_numpy() if ('binned_x_decoded_most_likely' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
+            ml_pos = a_decoded_marginal_posterior_df['most_likely_positions_1D'].to_numpy() if ('most_likely_positions_1D' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
+            row_time_bin_sizes = a_decoded_marginal_posterior_df['time_bin_size'].to_numpy(dtype=float) if ('time_bin_size' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), float(time_bin_size))
+
+            soft_occ_scaled = timebins_p_x_given_n * float(time_bin_size)  # (n_pos, n_decoders, n_t)
+
+            for t_idx in range(n_t):
+                row: Dict[str, Any] = {
+                    'session_name': a_sess_name,
+                    'session_uid': a_sess_global_uid,
+                    'format_name': format_name,
+                    'animal': animal,
+                    'exper_name': exper_name,
+                    'custom_replay_name': custom_replay_name,
+                    't_delta': float(t_delta) if t_delta is not None else np.nan,
+                    'time_bin_size': float(row_time_bin_sizes[t_idx]),
+                    'n_pos': int(n_pos),
+                    'epoch_type': epoch_panel_name,
+                    'parent_epoch_label': parent_epoch_labels[t_idx],
+                    't_bin_center': float(t_bin_centers[t_idx]),
+                    'delta_aligned_start_t': float(delta_aligned[t_idx]),
+                    'pre_post_delta_category': str(pre_post_cats[t_idx]),
+                    'binned_x_meas': (float(binned_x_meas[t_idx]) if pd.notna(binned_x_meas[t_idx]) else np.nan),
+                    'binned_x_decoded_most_likely': (float(binned_x_ml[t_idx]) if pd.notna(binned_x_ml[t_idx]) else np.nan),
+                    'most_likely_positions_1D': (float(ml_pos[t_idx]) if pd.notna(ml_pos[t_idx]) else np.nan),
+                    'xbin_centers_json': xbin_centers_json,
+                }
+                for d_idx, decoder_name in enumerate(decoder_names):
+                    row[soft_occ_col_by_decoder[decoder_name]] = json.dumps(soft_occ_scaled[:, d_idx, t_idx].astype(float).tolist())
+                ## END for d_idx, decoder_name in enumerate(decoder_names)...
+                rows.append(row)
+            ## END for t_idx in range(n_t)...
+        ## END for epoch_query_name, epoch_panel_name in epoch_query_to_panel.items()...
+
+        if len(rows) == 0:
+            raise ValueError(f"Figure5.compute_session_time_bin_occupancy_contrib_df_from_pipeline: no contrib rows for session={a_sess_name}, tbin={time_bin_size}")
+        return pd.DataFrame(rows)
+
+
+    @classmethod
+    def export_session_occupancy_csv(cls, curr_active_pipeline, parent_output_path: Path, time_bin_size: float, output_date_str: Optional[str] = None, decoder_names: Optional[Sequence[str]] = None, measured_x_col: str = 'binned_x_meas', debug_print: bool = False, occupancy_export_kind: str = 'time_bin_contrib') -> Path:
+        """Compute session Figure 5 occupancy artifacts and write under ``parent_output_path``.
+
+        ``occupancy_export_kind``:
+            ``'time_bin_contrib'`` (default): ``*(fig5_time_bin_occupancy_contrib)_tbin-...*.csv`` — per-time-bin contributions (filterable; can rebuild aggregated occupancy).
+            ``'aggregated'``: legacy ``*(fig5_occupancy)_tbin-...*.csv`` long occupancy vectors.
+        """
         from pyphocorehelpers.print_helpers import get_now_rounded_time_str
 
-        occupancy_df: pd.DataFrame = cls.compute_session_occupancy_long_df_from_pipeline(curr_active_pipeline=curr_active_pipeline, time_bin_size=time_bin_size, decoder_names=decoder_names, measured_x_col=measured_x_col, debug_print=debug_print)
+        assert occupancy_export_kind in ('time_bin_contrib', 'aggregated'), f"occupancy_export_kind must be 'time_bin_contrib' or 'aggregated' (got {occupancy_export_kind!r})"
         parent_output_path = Path(parent_output_path).resolve()
         parent_output_path.mkdir(parents=True, exist_ok=True)
         if output_date_str is None:
             output_date_str = get_now_rounded_time_str(rounded_minutes=10)
-        data_identifier_str: str = f'(fig5_occupancy)_tbin-{float(time_bin_size)}'
+
+        if occupancy_export_kind == 'time_bin_contrib':
+            occupancy_df: pd.DataFrame = cls.compute_session_time_bin_occupancy_contrib_df_from_pipeline(curr_active_pipeline=curr_active_pipeline, time_bin_size=time_bin_size, decoder_names=decoder_names, measured_x_col=measured_x_col, debug_print=debug_print)
+            data_identifier_str: str = f'(fig5_time_bin_occupancy_contrib)_tbin-{float(time_bin_size)}'
+            register_kind: str = 'fig5_time_bin_occupancy_contrib_csv'
+        else:
+            occupancy_df = cls.compute_session_occupancy_long_df_from_pipeline(curr_active_pipeline=curr_active_pipeline, time_bin_size=time_bin_size, decoder_names=decoder_names, measured_x_col=measured_x_col, debug_print=debug_print)
+            data_identifier_str = f'(fig5_occupancy)_tbin-{float(time_bin_size)}'
+            register_kind = 'fig5_occupancy_csv'
+
         out_path, out_filename, out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=output_date_str, data_identifier_str=data_identifier_str, parent_output_path=parent_output_path, out_extension='.csv')
         occupancy_df.to_csv(out_path, index=False)
-        print(f'exported Figure5 occupancy CSV: {out_path}')
+        print(f'exported Figure5 occupancy CSV ({occupancy_export_kind}): {out_path}')
         try:
-            curr_active_pipeline.register_output_file(output_path=Path(out_path).resolve(), output_metadata=dict(kind='fig5_occupancy_csv', time_bin_size=float(time_bin_size), source_fn='Figure5.export_session_occupancy_csv'))
+            curr_active_pipeline.register_output_file(output_path=Path(out_path).resolve(), output_metadata=dict(kind=register_kind, time_bin_size=float(time_bin_size), source_fn='Figure5.export_session_occupancy_csv', occupancy_export_kind=occupancy_export_kind))
         except Exception as e:
             print(f'WARN: register_output_file failed for {out_path}: {e}')
         return Path(out_path).resolve()
@@ -8837,15 +9028,158 @@ class Figure5:
 
 
     @classmethod
-    def rebuild_decoded_occupancy_from_most_likely_positions_1D(cls, measured_seconds_by_session: Dict[str, Dict[str, Dict[str, NDArray]]], laps_time_bin_df: pd.DataFrame, pbe_time_bin_df: Optional[pd.DataFrame], xbin_centers_by_session: Dict[str, NDArray], time_bin_size: float, x_col: str = 'most_likely_positions_1D', session_col: str = 'session_name', pre_post_col: str = 'pre_post_delta_category') -> Dict[str, Dict[str, Dict[str, NDArray]]]:
+    def xbin_centers_by_session_from_time_bin_contrib_df(cls, contrib_df: pd.DataFrame) -> Dict[str, NDArray]:
+        """``{session_name: (n_pos,) xbin_center}`` from a ``fig5_time_bin_occupancy_contrib`` DataFrame (`xbin_centers_json`)."""
+        import json
+        assert contrib_df is not None and len(contrib_df) > 0, "contrib_df is empty"
+        assert 'xbin_centers_json' in contrib_df.columns, "contrib_df missing xbin_centers_json"
+        out: Dict[str, NDArray] = {}
+        for session_name, sess_df in contrib_df.groupby('session_name', sort=False):
+            raw = sess_df['xbin_centers_json'].iloc[0]
+            out[str(session_name)] = np.asarray(json.loads(raw), dtype=float)
+        ## END for session_name, sess_df in contrib_df.groupby('session_name', sort=False)...
+        return out
+
+
+    @classmethod
+    def time_bin_contrib_df_to_occupancy_long_df(cls, contrib_df: pd.DataFrame, filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, measured_x_col: str = 'binned_x_meas') -> pd.DataFrame:
+        """Aggregate ``fig5_time_bin_occupancy_contrib`` rows into the legacy ``(fig5_occupancy)`` long schema.
+
+        Optional ``filter_predicate(df) -> bool mask`` is applied before summation (e.g. ``additional_filter_predicates['is_heuristic_passing']``).
+        """
+        import json
+        if decoder_names is None:
+            decoder_names = list(DECODER_NAMES)
+        else:
+            decoder_names = list(decoder_names)
+        soft_occ_col_by_decoder: Dict[str, str] = {d: f'soft_occ_{d}_json' for d in decoder_names}
+
+        assert contrib_df is not None and len(contrib_df) > 0, "contrib_df is empty"
+        df = deepcopy(contrib_df)
+        if filter_predicate is not None:
+            _mask = filter_predicate(df).astype(bool)
+            df = df[_mask]
+        required = {'session_name', 'epoch_type', 'pre_post_delta_category', 'time_bin_size', 'n_pos', 'xbin_centers_json', measured_x_col, 'binned_x_decoded_most_likely'}
+        required.update(soft_occ_col_by_decoder.values())
+        missing = required.difference(df.columns)
+        assert len(missing) == 0, f"time_bin contrib df missing columns: {missing}"
+
+        identity_cols = [c for c in ('session_name', 'session_uid', 'format_name', 'animal', 'exper_name', 't_delta', 'time_bin_size', 'n_pos') if c in df.columns]
+        pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
+        rows: List[Dict[str, Any]] = []
+
+        def _subfn_append_source_rows(identity: Dict[str, Any], epoch_type: str, pre_post: str, source: str, occ_seconds: NDArray, xbin_bin_ids: NDArray, xbin_centers: NDArray):
+            occ_sum = float(np.nansum(occ_seconds))
+            occ_frac = (occ_seconds / occ_sum) if (occ_sum > 0) else occ_seconds
+            for i in range(len(occ_seconds)):
+                rows.append({
+                    **identity,
+                    'epoch_type': epoch_type,
+                    'pre_post_delta': pre_post,
+                    'source': source,
+                    'pos_bin_idx': int(xbin_bin_ids[i]),
+                    'occupancy_seconds': float(occ_seconds[i]),
+                    'occupancy_frac': float(occ_frac[i]),
+                    'xbin_center': float(xbin_centers[i]) if (i < len(xbin_centers)) else np.nan,
+                })
+            ## END for i in range(len(occ_seconds))...
+
+
+        for (session_name, epoch_type), group_df in df.groupby(['session_name', 'epoch_type'], sort=False):
+            identity = {c: group_df[c].iloc[0] for c in identity_cols}
+            identity['session_name'] = session_name
+            identity['n_pos'] = int(group_df['n_pos'].iloc[0])
+            identity['time_bin_size'] = float(group_df['time_bin_size'].iloc[0])
+            xbin_centers = np.asarray(json.loads(group_df['xbin_centers_json'].iloc[0]), dtype=float)
+            n_pos = int(identity['n_pos'])
+            if len(xbin_centers) != n_pos:
+                xbin_centers = np.arange(n_pos, dtype=float) + 0.5
+            xbin_bin_ids = np.arange(n_pos, dtype=int) + 1
+            time_bin_size = float(identity['time_bin_size'])
+
+            period_dfs = {
+                'pre-delta': group_df[group_df['pre_post_delta_category'] == 'pre-delta'],
+                'post-delta': group_df[group_df['pre_post_delta_category'] == 'post-delta'],
+                'all': group_df,
+            }
+            for pre_post in pre_post_all_epoch_names:
+                period_df = period_dfs[pre_post]
+                for decoder_name in decoder_names:
+                    soft_col = soft_occ_col_by_decoder[decoder_name]
+                    if len(period_df) == 0:
+                        occ_seconds = np.zeros((n_pos,), dtype=float)
+                    else:
+                        soft_mat = np.vstack([np.asarray(json.loads(s), dtype=float) for s in period_df[soft_col].tolist()])
+                        assert soft_mat.shape[1] == n_pos, f"soft occ width {soft_mat.shape[1]} != n_pos={n_pos}"
+                        occ_seconds = np.nansum(soft_mat, axis=0)
+                    _subfn_append_source_rows(identity, str(epoch_type), pre_post, decoder_name, occ_seconds, xbin_bin_ids, xbin_centers)
+                ## END for decoder_name in decoder_names...
+
+                if len(period_df) == 0:
+                    measured_occ = np.zeros((n_pos,), dtype=float)
+                    ml_occ = np.zeros((n_pos,), dtype=float)
+                else:
+                    sub = period_df.dropna(subset=[measured_x_col])
+                    if len(sub) == 0:
+                        measured_occ = np.zeros((n_pos,), dtype=float)
+                    else:
+                        bin_ids = sub[measured_x_col].astype(int)
+                        if 'time_bin_size' in sub.columns:
+                            measured_occ = sub.assign(_pos_bin=bin_ids.to_numpy()).groupby('_pos_bin')['time_bin_size'].sum().reindex(xbin_bin_ids, fill_value=0.0).to_numpy(dtype=float)
+                        else:
+                            measured_occ = pd.Series(bin_ids).value_counts().reindex(xbin_bin_ids, fill_value=0.0).to_numpy(dtype=float) * time_bin_size
+                    ml_occ = cls.occupancy_seconds_from_most_likely_positions_1D(period_df, xbin_centers=xbin_centers, time_bin_size=time_bin_size)
+                _subfn_append_source_rows(identity, str(epoch_type), pre_post, 'measured', measured_occ, xbin_bin_ids, xbin_centers)
+                _subfn_append_source_rows(identity, str(epoch_type), pre_post, 'most_likely_positions_1D', ml_occ, xbin_bin_ids, xbin_centers)
+            ## END for pre_post in pre_post_all_epoch_names...
+        ## END for (session_name, epoch_type), group_df in df.groupby(['session_name', 'epoch_type'], sort=False)...
+
+        assert len(rows) > 0, "time_bin_contrib_df_to_occupancy_long_df produced no rows (empty after filter?)"
+        return pd.DataFrame(rows)
+
+
+    @classmethod
+    def time_bin_contrib_df_to_session_nested_dicts(cls, contrib_df: pd.DataFrame, filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, time_bin_size: Optional[float] = None, decoded_occupancy_source: Optional[str] = None, measured_x_col: str = 'binned_x_meas') -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, NDArray]]]]:
+        """Filterable contrib → legacy occupancy long DF → session-nested dicts for ``Figure5.main``."""
+        occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(contrib_df, filter_predicate=filter_predicate, decoder_names=decoder_names, measured_x_col=measured_x_col)
+        return cls.occupancy_long_df_to_session_nested_dicts(occ_df, decoder_names=decoder_names, time_bin_size=time_bin_size, decoded_occupancy_source=decoded_occupancy_source)
+
+
+    @classmethod
+    def load_time_bin_occupancy_contrib_csvs_to_session_nested_dicts(cls, csv_paths: Sequence[Union[str, Path]], filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, time_bin_size: Optional[float] = None, decoded_occupancy_source: Optional[str] = None) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, NDArray]]]]:
+        """Load one-or-more ``(fig5_time_bin_occupancy_contrib)`` CSVs, optionally filter, aggregate to nested dicts."""
+        frames: List[pd.DataFrame] = []
+        for csv_path in csv_paths:
+            frames.append(pd.read_csv(Path(csv_path)))
+        ## END for csv_path in csv_paths...
+        assert len(frames) > 0, "no csv_paths provided"
+        return cls.time_bin_contrib_df_to_session_nested_dicts(pd.concat(frames, ignore_index=True), filter_predicate=filter_predicate, decoder_names=decoder_names, time_bin_size=time_bin_size, decoded_occupancy_source=decoded_occupancy_source)
+
+
+    @classmethod
+    def rebuild_decoded_occupancy_from_most_likely_positions_1D(cls, measured_seconds_by_session: Dict[str, Dict[str, Dict[str, NDArray]]], laps_time_bin_df: pd.DataFrame, pbe_time_bin_df: Optional[pd.DataFrame], xbin_centers_by_session: Dict[str, NDArray], time_bin_size: float, x_col: str = 'most_likely_positions_1D', session_col: str = 'session_name', pre_post_col: str = 'pre_post_delta_category',
+                                                                enable_heuristic_filtered_outputs: bool = False, additional_filter_predicates: Optional[Dict[str, Callable]] = None) -> Dict[str, Dict[str, Dict[str, NDArray]]]:
         """Replace 4-decoder decoded leaves with a single MAP-position occupancy histogram per session/period/epoch.
 
         Uses across-session time-bin DataFrames that already carry ``most_likely_positions_1D`` (or ``binned_x_decoded_most_likely``).
+
+        When ``enable_heuristic_filtered_outputs=True``, PBE time-bin rows are restricted to
+        ``additional_filter_predicates['is_heuristic_passing']`` before histogramming (laps unchanged).
+        Mirrors FigureS8's PBEs-only ``enable_heuristic_filtered_outputs`` → ``is_heuristic_passing`` gate.
         """
         assert laps_time_bin_df is not None and len(laps_time_bin_df) > 0, "laps_time_bin_df is empty"
         assert x_col in laps_time_bin_df.columns or 'binned_x_decoded_most_likely' in laps_time_bin_df.columns, f"laps_time_bin_df missing MAP columns (have={list(laps_time_bin_df.columns)})"
+        active_pbe_time_bin_df: Optional[pd.DataFrame] = pbe_time_bin_df
+        if enable_heuristic_filtered_outputs:
+            assert additional_filter_predicates is not None, "enable_heuristic_filtered_outputs=True requires additional_filter_predicates"
+            assert 'is_heuristic_passing' in additional_filter_predicates, "enable_heuristic_filtered_outputs=True requires additional_filter_predicates['is_heuristic_passing']"
+            assert active_pbe_time_bin_df is not None and len(active_pbe_time_bin_df) > 0, "enable_heuristic_filtered_outputs=True requires a non-empty pbe_time_bin_df"
+            _n_pbe_in: int = len(active_pbe_time_bin_df)
+            _passing_mask = additional_filter_predicates['is_heuristic_passing'](active_pbe_time_bin_df).astype(bool)
+            active_pbe_time_bin_df = active_pbe_time_bin_df[_passing_mask]
+            print(f'Figure5.rebuild_decoded_occupancy_from_most_likely_positions_1D: heuristic-passing PBEs {_n_pbe_in} → {len(active_pbe_time_bin_df)} time-bin rows')
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
-        epoch_df_map = {'laps': laps_time_bin_df, 'PBEs': pbe_time_bin_df}
+        epoch_df_map = {'laps': laps_time_bin_df, 'PBEs': active_pbe_time_bin_df}
         decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, NDArray]]] = {}
 
         for session_name, sess_measured in measured_seconds_by_session.items():

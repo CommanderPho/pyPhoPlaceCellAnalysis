@@ -3755,6 +3755,7 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
                                                             'ripple_WCorrShuffle_df': {},
                                                             'perfmnc_session': {},
                                                             'fig5_occupancy': {},
+                                                            'fig5_time_bin_occupancy_contrib': {},
                                                             'train_test_pos_err': {},
                                                             'train_test_pos_err_agg': {},
                                                             'pbe_flickering_df': {},
@@ -3764,6 +3765,7 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
                                                                 'ripple_WCorrShuffle_df': None,
                                                                 'perfmnc_session': None,
                                                                 'fig5_occupancy': None,
+                                                                'fig5_time_bin_occupancy_contrib': None,
                                                                 'train_test_pos_err': None,
                                                                 'train_test_pos_err_agg': None,
                                                                 'pbe_flickering_df': None,
@@ -3907,6 +3909,11 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
                 ## long-form measured/decoded occupancy vectors (no epoch time column); concat across sessions into final_sessions_loaded_extra_dfs['fig5_occupancy']
                 _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
                 _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key=None, **additional_columns_dict)
+                final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
+            elif file_type == 'fig5_time_bin_occupancy_contrib':
+                ## per-time-bin occupancy contributions (filterable; rebuilds fig5_occupancy via Figure5.time_bin_contrib_df_to_occupancy_long_df)
+                _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key='t_bin_center', **additional_columns_dict)
                 final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
             else:
                 print(f'WARN: File type "{file_type}" for filename "{path.name}" not implemented.')

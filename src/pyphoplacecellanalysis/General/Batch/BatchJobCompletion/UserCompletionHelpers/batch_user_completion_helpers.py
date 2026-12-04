@@ -3223,8 +3223,8 @@ def export_decoded_variables_evaluation_completion_function(self, global_data_ro
       ``{date}-{session}__{custom_replay}-(meas_decoded_occupancy_{pre_delta|post_delta})_tbin-{time_bin_size}.csv``
     - Uncertainty heatmap PNG (when export succeeds):
       ``{date}-{session}__{custom_replay}-(pos_by_ctxt_joint)_tbin-{time_bin_size}.png``
-    - Figure 5 occupancy long CSV:
-      ``{date}-{session}__{custom_replay}-(fig5_occupancy)_tbin-{time_bin_size}.csv``
+    - Figure 5 time-bin occupancy contribution CSV (default; filterable; can rebuild legacy ``(fig5_occupancy)``):
+      ``{date}-{session}__{custom_replay}-(fig5_time_bin_occupancy_contrib)_tbin-{time_bin_size}.csv``
 
     See module docstring for shared tags ``shuffles-indep`` and ``pure``.
     """
@@ -3240,7 +3240,7 @@ def export_decoded_variables_evaluation_completion_function(self, global_data_ro
     assert self.collected_outputs_path.exists()
     apply_export_filename_extra_suffix_parts_to_pipeline(curr_active_pipeline, export_filename_extra_suffix_parts=export_filename_extra_suffix_parts) ## disambiguates variant export filenames (e.g. appending '-variant_trackBodyPeakOnly')
 
-    callback_outputs = {'partition_keys': None, 'error': None, 'fig5_occupancy_csv_path': None, 'fig5_occupancy_error': None}
+    callback_outputs = {'partition_keys': None, 'error': None, 'fig5_time_bin_occupancy_contrib_csv_path': None, 'fig5_time_bin_occupancy_contrib_error': None, 'fig5_occupancy_csv_path': None, 'fig5_occupancy_error': None}
 
     if export_decoded_ctxt_by_pos_uncertainty:
         try:
@@ -3264,18 +3264,25 @@ def export_decoded_variables_evaluation_completion_function(self, global_data_ro
 
     if export_sess_meas_decoded_occupancy:
         try:
-            fig5_csv_path = Figure5.export_session_occupancy_csv(curr_active_pipeline=curr_active_pipeline, parent_output_path=self.collected_outputs_path.resolve(), time_bin_size=time_bin_size, output_date_str=self.BATCH_DATE_TO_USE)
+            fig5_csv_path = Figure5.export_session_occupancy_csv(curr_active_pipeline=curr_active_pipeline, parent_output_path=self.collected_outputs_path.resolve(), time_bin_size=time_bin_size, output_date_str=self.BATCH_DATE_TO_USE, occupancy_export_kind='time_bin_contrib')
+            callback_outputs['fig5_time_bin_occupancy_contrib_csv_path'] = str(fig5_csv_path)
+            callback_outputs['fig5_time_bin_occupancy_contrib_error'] = None
+            # Legacy aliases (ReviewOfWork / older callers still read fig5_occupancy_* keys)
             callback_outputs['fig5_occupancy_csv_path'] = str(fig5_csv_path)
             callback_outputs['fig5_occupancy_error'] = None
         except Exception as e:
-            print(f'\tWARN: export_decoded_variables_evaluation_completion_function (fig5_occupancy) failed for {curr_session_context}: {e}')
+            print(f'\tWARN: export_decoded_variables_evaluation_completion_function (fig5_time_bin_occupancy_contrib) failed for {curr_session_context}: {e}')
+            callback_outputs['fig5_time_bin_occupancy_contrib_csv_path'] = None
+            callback_outputs['fig5_time_bin_occupancy_contrib_error'] = repr(e)
             callback_outputs['fig5_occupancy_csv_path'] = None
             callback_outputs['fig5_occupancy_error'] = repr(e)
             if self.fail_on_exception:
                 across_session_results_extended_dict[_callback_key] = callback_outputs
                 raise
     else:
-        print(f'\tINFO: export_decoded_variables_evaluation_completion_function (fig5_occupancy) was skipped for {curr_session_context} because `export_sess_meas_decoded_occupancy == False`')
+        print(f'\tINFO: export_decoded_variables_evaluation_completion_function (fig5_time_bin_occupancy_contrib) was skipped for {curr_session_context} because `export_sess_meas_decoded_occupancy == False`')
+        callback_outputs['fig5_time_bin_occupancy_contrib_csv_path'] = None
+        callback_outputs['fig5_time_bin_occupancy_contrib_error'] = None
         callback_outputs['fig5_occupancy_csv_path'] = None
         callback_outputs['fig5_occupancy_error'] = None
 
@@ -5993,11 +6000,16 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
         if is_first_chunk:
             ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7.5, fontweight='bold')
+            ax_raw.tick_params(axis='y', left=False, labelleft=False)  # hide numeric pos ticks; use inner white context labels instead
             try:
-                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=['long_LR', 'long_RL', 'short_LR', 'short_RL'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True)
+                ## Bottom→top labels match `origin='lower'` stack; white text for contrast on dark viridis heatmap:
+                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                                                                              additional_label_kwargs=dict(color='white', fontsize=7.5, fontweight='bold', alpha=1.0))
             except Exception:
-                ax_raw.set_yticks([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref])
-                ax_raw.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5)
+                for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190']):
+                    ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
+                ## END for _yi, _lab in zip(...)...
+
         else:
             ax_raw.tick_params(axis='y', left=False, labelleft=False)
             ax_raw.spines['left'].set_visible(False)
