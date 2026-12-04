@@ -5915,8 +5915,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
                       left=gs_left_frac, right=gs_right_frac, top=0.952, bottom=0.048)
 
+        ## Top→bottom 1D row order matches pseudo2D `origin='lower'` stack (long_LR at bottom, short_RL at top):
+        display_decoder_names_top_to_bottom: List[str] = list(reversed(decoder_names))
         axes_for_borders: List[Any] = []
-        for dec_i, a_name in enumerate(decoder_names):
+        for dec_i, a_name in enumerate(display_decoder_names_top_to_bottom):
             slot_post: int = dec_i * 3
             slot_rast: int = slot_post + 1
             ax_post = fig.add_subplot(gs[slot_post, 0])
@@ -5969,7 +5971,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             if not is_last_chunk:
                 ax_post.spines['right'].set_visible(False)
                 ax_rast.spines['right'].set_visible(False)
-        ## END for dec_i, a_name in enumerate(decoder_names)...
+        ## END for dec_i, a_name in enumerate(display_decoder_names_top_to_bottom)...
 
         ax_raw = fig.add_subplot(gs[slot_raw, 0])
         ax_raw.set_facecolor('black')
