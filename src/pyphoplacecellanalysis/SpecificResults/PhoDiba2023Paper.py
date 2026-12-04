@@ -8815,6 +8815,11 @@ class Figure5:
         custom_replay_name: str = str(getattr(sess_ctxt, 'custom_replay_name', None) or '')
         if (not custom_replay_name) and hasattr(sess_ctxt, 'to_dict'):
             custom_replay_name = str((sess_ctxt.to_dict() or {}).get('custom_replay_name', '') or '')
+        ## Session context often lacks custom_replay_name; same string used in export filenames (strip leading '_').
+        if not custom_replay_name:
+            _custom_suffix: str = str(curr_active_pipeline.get_custom_pipeline_filenames_from_parameters()[2] or '')
+            custom_replay_name = _custom_suffix.lstrip('_')
+        assert len(custom_replay_name) > 0, 'Figure5.compute_session_time_bin_occupancy_contrib_df_from_pipeline: custom_replay_name is empty (needed for FAT join)'
 
         global_measured_position_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
         common_constraint_dict = dict(trained_compute_epochs='laps', time_bin_size=float(time_bin_size), masked_time_bin_fill_type='nan_filled')
