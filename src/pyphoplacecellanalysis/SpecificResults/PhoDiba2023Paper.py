@@ -8067,7 +8067,8 @@ class Figure5:
         Pass either `active_measured_positions_dfs_dict` (FAT time-bin frames) or session-nested `precomputed_measured_occupancy_seconds_dict_dict` from `load_occupancy_long_csvs_to_session_nested_dicts`.
         Returns one 2x3 figure per session (keyed dicts), plus session-keyed measured occupancy dicts.
         Also writes per-session SVGs and a single vertically stacked SVG (`pdf_export_path` coerced to `.svg`, e.g. `output/Figure5_measured_vs_decoded_by_session.svg`) via `savefig_svg_semantic`.
-        Pass `skip_plotting_all=True` to omit the ``all`` column (2x2 pre/post only).
+        Pass `skip_plotting_all=True` to omit the ``all`` column (pre/post only).
+        Pass `epoch_row_names` (e.g. ``('laps','PBEs','Replays')``) to set mosaic row order; default is data keys with preferred order laps → PBEs → Replays.
         Pass `prepare_for_publication=True` to apply `PhoPublicationFigureHelper` Artboard-3 fonts/spines and 6.5" max width.
         Pass `export_legend_separately=True` to omit the on-figure legend and write a standalone legend SVG (next to `pdf_export_path`, or `legend_export_path` if given).
         Pass `session_track_bounds` (DataFrame with ``session``, ``long_notable_x``, ``short_notable_x``) plus `xbin_centers_by_session` to overlay long/short platform/endcap vlines in cm on each session mosaic.
@@ -8085,19 +8086,23 @@ class Figure5:
         prepare_for_publication: bool = bool(kwargs.pop('prepare_for_publication', False))
         export_legend_separately: bool = bool(kwargs.pop('export_legend_separately', False))
         legend_export_path = kwargs.pop('legend_export_path', None)
+        epoch_row_names = kwargs.pop('epoch_row_names', None)
         dpi = int(kwargs.pop('dpi', 220))
         figsize = kwargs.pop('figsize', None)
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         _PERIOD_KEYS = set(pre_post_all_epoch_names)
         _plot_period_names = ['pre-delta', 'post-delta'] if skip_plotting_all else list(pre_post_all_epoch_names)
+        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays'}
+        _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
         decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#AA0000', 'short_RL': '#FF0206'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
 
         fig5_pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': str(dpi), 'figure.frameon': False})
+        _figsize_user_provided: bool = (figsize is not None)
         if figsize is None:
             if prepare_for_publication:
-                # max width 6.5"; 2-row mosaic — slightly taller when only pre/post columns
+                # max width 6.5"; height scaled later by number of epoch rows
                 figsize = [6.25, 2.5] if skip_plotting_all else [6.25, 2.2]
             else:
                 figsize = [18, 4]
@@ -8221,47 +8226,64 @@ class Figure5:
             return out_path
 
 
-        def _plot_occupancy_mosaic(fig, decoded_seconds_dict_dict, measured_seconds_dict_dict, outer_row_group_label: Optional[str] = None, include_fig_legend: bool = True, xbin_centers: Optional[NDArray] = None):
-            """2xN laps/PBEs × pre/post[/all] mosaic on `fig`. Decoded on primary (left) y-axis; measured on twin right y-axis (independent autoscale).
+        def _resolve_epoch_row_names(_decoded_seconds_dict_dict) -> List[str]:
+            """Prefer laps → PBEs → Replays; append any other epoch keys present under pre-delta."""
+            _present = list((_decoded_seconds_dict_dict.get('pre-delta') or {}).keys())
+            if epoch_row_names is not None:
+                _requested = list(epoch_row_names)
+                _missing = [e for e in _requested if e not in _present]
+                assert len(_missing) == 0, f'epoch_row_names missing from occupancy pre-delta keys: {_missing}; present={_present}'
+                return _requested
+            _ordered = [e for e in _PREFERRED_EPOCH_ROW_ORDER if e in _present]
+            _ordered.extend([e for e in _present if e not in _ordered])
+            assert len(_ordered) > 0, 'occupancy dict has no epoch rows under pre-delta'
+            return _ordered
 
-            Left mosaic columns: optional outer group label (e.g. ``Animal: gor01``, spanning both rows), then whole-row epoch labels (``Laps`` / ``PBEs``).
-            When ``skip_plotting_all`` is True, the ``all`` column is omitted (2x2).
+
+        def _plot_occupancy_mosaic(fig, decoded_seconds_dict_dict, measured_seconds_dict_dict, outer_row_group_label: Optional[str] = None, include_fig_legend: bool = True, xbin_centers: Optional[NDArray] = None):
+            """NxM epoch-rows × pre/post[/all] mosaic on `fig`. Decoded on primary (left) y-axis; measured on twin right y-axis (independent autoscale).
+
+            Left mosaic columns: optional outer group label (e.g. ``Animal: gor01``, spanning all rows), then whole-row epoch labels (``Laps`` / ``PBEs`` / ``Replays``).
+            When ``skip_plotting_all`` is True, the ``all`` column is omitted.
             Pass ``xbin_centers`` (cm) to plot stairs in real position space; otherwise bin-index x-axis.
             Returns ``(ax_dict, legend_handles, legend_labels, _data_ax_keys)``.
             """
+            _epoch_rows: List[str] = _resolve_epoch_row_names(decoded_seconds_dict_dict)
             # Narrow label column(s) sit left of the "decoded (s)" ylabel without colliding.
             _period_ax_suffixes = [f'_{p}' for p in _plot_period_names]  # ['_pre-delta', '_post-delta'] or + '_all'
             _n_period_cols: int = len(_plot_period_names)
             _data_width_ratios = [1] * _n_period_cols
-            _laps_period_keys = [f'laps{s}' for s in _period_ax_suffixes]
-            _PBEs_period_keys = [f'PBEs{s}' for s in _period_ax_suffixes]
+            _row_period_keys_by_epoch: Dict[str, List[str]] = {e: [f'{e}{s}' for s in _period_ax_suffixes] for e in _epoch_rows}
+            _mosaic_rows: List[List[str]] = []
+            for _epoch in _epoch_rows:
+                _row_key = f'row_{_epoch}'
+                _period_keys = _row_period_keys_by_epoch[_epoch]
+                if outer_row_group_label is not None:
+                    _mosaic_rows.append(['row_group', _row_key, *_period_keys])
+                else:
+                    _mosaic_rows.append([_row_key, *_period_keys])
+            ## END for _epoch in _epoch_rows...
+            _width_ratios = ([0.12, 0.08] if (outer_row_group_label is not None) else [0.08]) + _data_width_ratios
+            ax_dict = fig.subplot_mosaic(_mosaic_rows, width_ratios=_width_ratios)
             if outer_row_group_label is not None:
-                ax_dict = fig.subplot_mosaic(
-                    [['row_group', 'row_laps', *_laps_period_keys],
-                     ['row_group', 'row_PBEs', *_PBEs_period_keys]],
-                    width_ratios=[0.12, 0.08, *_data_width_ratios],
-                )
                 _group_ax = ax_dict['row_group']
                 _group_ax.set_axis_off()
                 _group_ax.text(0.5, 0.5, outer_row_group_label, transform=_group_ax.transAxes, rotation=90, va='center', ha='center', fontsize=_group_label_fs, fontweight='bold')
-            else:
-                ax_dict = fig.subplot_mosaic(
-                    [['row_laps', *_laps_period_keys],
-                     ['row_PBEs', *_PBEs_period_keys]],
-                    width_ratios=[0.08, *_data_width_ratios],
-                )
-            _data_ax_keys = _laps_period_keys + _PBEs_period_keys
+            ## END if outer_row_group_label is not None...
+            _data_ax_keys = [k for e in _epoch_rows for k in _row_period_keys_by_epoch[e]]
             ## Share x across all panels; each panel autoscales y independently (no per-row sharey).
-            _share_x_ref_ax = ax_dict['laps_pre-delta']
+            _share_x_ref_ax = ax_dict[_data_ax_keys[0]]
             for _ax_key in _data_ax_keys[1:]:
                 ax_dict[_ax_key].sharex(_share_x_ref_ax)
             ## END for _ax_key in _data_ax_keys[1:]...
 
-            for _row_ax_key, _row_label in (('row_laps', 'Laps'), ('row_PBEs', 'PBEs')):
+            for _epoch in _epoch_rows:
+                _row_ax_key = f'row_{_epoch}'
+                _row_label = _EPOCH_ROW_DISPLAY_LABELS.get(_epoch, _epoch)
                 _row_ax = ax_dict[_row_ax_key]
                 _row_ax.set_axis_off()
                 _row_ax.text(0.5, 0.5, _row_label, transform=_row_ax.transAxes, rotation=90, va='center', ha='center', fontsize=_row_label_fs, fontweight='bold')
-            ## END for _row_ax_key, _row_label in (('row_laps', 'Laps'), ('row_PBEs', 'PBEs'))...
+            ## END for _epoch in _epoch_rows...
 
             # _plot_kwargs = dict(plot_pos_bin_axes=False, should_max_normalize=False)
             _plot_kwargs = dict(plot_pos_bin_axes=plot_pos_bin_axes, should_max_normalize=should_max_normalize)
@@ -8297,7 +8319,7 @@ class Figure5:
                 xbin_edges = None
             for lap_PBEs_plus_pre_post in _data_ax_keys:
                 ax = ax_dict[lap_PBEs_plus_pre_post]
-                a_lap_pbe_epoch_name, pre_post = lap_PBEs_plus_pre_post.split('_')
+                a_lap_pbe_epoch_name, pre_post = lap_PBEs_plus_pre_post.split('_', 1)  # e.g. 'Replays_pre-delta' → ('Replays', 'pre-delta')
                 pre_post_label: str = _pre_post_display_label.get(pre_post, pre_post)
                 decoded_active = decoded_seconds_dict_dict.get(pre_post, {}).get(a_lap_pbe_epoch_name)
                 measured_active = measured_seconds_dict_dict.get(pre_post, {}).get(a_lap_pbe_epoch_name)
@@ -8449,7 +8471,13 @@ class Figure5:
 
                 if enable_figure:
                     with fig5_pub_style.rc_context():
-                        sess_fig = plt.figure(layout='constrained', figsize=figsize, dpi=dpi, clear=True, num=f'{num} | {session_name}')
+                        _n_epoch_rows: int = len(_resolve_epoch_row_names(sess_decoded_seconds))
+                        _sess_figsize = list(figsize)
+                        if (not _figsize_user_provided) and (_n_epoch_rows != 2):
+                            _base_h: float = float(figsize[1]) / 2.0
+                            _sess_figsize[1] = _base_h * float(_n_epoch_rows)
+                        ## END if (not _figsize_user_provided) and (_n_epoch_rows != 2)...
+                        sess_fig = plt.figure(layout='constrained', figsize=_sess_figsize, dpi=dpi, clear=True, num=f'{num} | {session_name}')
                         _outer_label: Optional[str] = (f'{outer_group_label_prefix}: {session_name}' if (outer_group_label_prefix is not None) else None)
                         _sess_xbin_centers = None
                         if xbin_centers_by_session is not None:
@@ -8555,7 +8583,13 @@ class Figure5:
         if enable_figure:
             ## single figure mode
             with fig5_pub_style.rc_context():
-                fig = plt.figure(layout='constrained', figsize=figsize, dpi=dpi, clear=True, num=num)
+                _n_epoch_rows: int = len(_resolve_epoch_row_names(full_epoch_occupancy_seconds_dict_dict))
+                _single_figsize = list(figsize)
+                if (not _figsize_user_provided) and (_n_epoch_rows != 2):
+                    _base_h: float = float(figsize[1]) / 2.0
+                    _single_figsize[1] = _base_h * float(_n_epoch_rows)
+                ## END if (not _figsize_user_provided) and (_n_epoch_rows != 2)...
+                fig = plt.figure(layout='constrained', figsize=_single_figsize, dpi=dpi, clear=True, num=num)
                 ax_dict, _captured_legend_handles, _captured_legend_labels, _data_ax_keys = _plot_occupancy_mosaic(fig, full_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_seconds_dict_dict, include_fig_legend=_include_fig_legend)
                 _single_suptitle = ('decoded occupancy' if skip_plotting_measured else 'measured vs decoded occupancy') if prepare_for_publication else (f'Figure 5 — measured x vs decoded occupancy' if (not skip_plotting_measured) else f'Figure 5 — decoded occupancy')
                 plt.suptitle(_single_suptitle, fontsize=_suptitle_fs)
@@ -9378,6 +9412,24 @@ class Figure5:
             ## END for epoch_type, leaf in epoch_dict.items()...
         ## END for pre_post, epoch_dict in src.items()...
         return dst
+
+
+    @classmethod
+    def merge_heuristic_replays_into_occupancy_dict(cls, decoded_all: Dict[str, Dict[str, Dict[str, Any]]], decoded_heuristic_filtered: Dict[str, Dict[str, Dict[str, Any]]], replays_key: str = 'Replays') -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Build one session-nested occupancy dict with rows ``laps``, ``PBEs`` (from ``decoded_all``) and ``Replays`` (heuristic-passing PBEs).
+
+        Laps are taken only from ``decoded_all``. ``Replays`` copies ``PBEs`` from ``decoded_heuristic_filtered``.
+        """
+        out: Dict[str, Dict[str, Dict[str, Any]]] = deepcopy(decoded_all)
+        for session_name, periods in decoded_heuristic_filtered.items():
+            assert session_name in out, f'heuristic-filtered session {session_name!r} missing from all occupancy'
+            for pre_post, epoch_dict in periods.items():
+                assert pre_post in out[session_name], f'heuristic-filtered period {pre_post!r} missing under session {session_name!r}'
+                assert 'PBEs' in epoch_dict, f'heuristic-filtered missing PBEs under {session_name!r}/{pre_post!r}'
+                out[session_name][pre_post][replays_key] = deepcopy(epoch_dict['PBEs'])
+            ## END for pre_post, epoch_dict in periods.items()...
+        ## END for session_name, periods in decoded_heuristic_filtered.items()...
+        return out
 
 
     @classmethod
