@@ -7479,6 +7479,11 @@ class MostLikelyDecoderDataframeAccessor:
         right[tmp_replay_col] = right['custom_replay_name'].astype(str).str.replace('_', '-', regex=False)
         out_df[tmp_session_col] = out_df['session_name'].astype(str).str.replace('_', '-', regex=False)
         out_df[tmp_replay_col] = out_df['custom_replay_name'].astype(str).str.replace('_', '-', regex=False)
+        ## Coerce join-key dtypes so int64 parent_epoch_label vs float64 epoch label does not silently left-join miss.
+        right['time_bin_size'] = right['time_bin_size'].astype(float)
+        out_df['time_bin_size'] = out_df['time_bin_size'].astype(float)
+        right['label'] = pd.to_numeric(right['label'], errors='coerce').astype('Int64')
+        out_df['parent_epoch_label'] = pd.to_numeric(out_df['parent_epoch_label'], errors='coerce').astype('Int64')
         right = right.drop(columns=['session_name', 'custom_replay_name'])  # keep left's original identity columns
         right = right.drop_duplicates(subset=[tmp_session_col, tmp_replay_col, 'time_bin_size', 'label'], keep='first')
         right = right.rename(columns={'label': 'parent_epoch_label', **{c: dest_rename[c] for c in cols_needed}})
@@ -8779,6 +8784,9 @@ class Figure5:
         """Build a per-time-bin Figure 5 contribution DataFrame (laps + PBEs) for post-hoc filter-then-sum occupancy.
 
         Strict superset of ``(fig5_occupancy)``: soft 4-decoder vectors + MAP + measured + join keys + xbin grid.
+        Also copies FAT-matching time-bin identity columns verbatim from the decoded marginal posterior DF
+        (``parent_epoch_df_idx``, ``result_t_bin_idx``, ``parent_epoch_label``, ``start``/``stop``/``t_bin_center``, etc.)
+        plus matching-context keys so a FAT PBE filter can select contrib rows by the same join contract.
         Requires ``EpochComputations`` with Pseudo2D ``per_time_bin`` results at ``time_bin_size`` and ``masked_time_bin_fill_type='nan_filled'``.
         """
         import json
@@ -8870,15 +8878,42 @@ class Figure5:
                 print(f'WARN: Figure5.compute_session_time_bin_occupancy_contrib_df_from_pipeline: measured-position helper failed for {epoch_query_name}: {e}')
                 continue
 
+            a_decoded_marginal_posterior_df = a_decoded_marginal_posterior_df.copy()
+            ## FAT-matching join keys: copy verbatim from the same posterior DF FAT exports (do not synthesize parent_epoch_label from ripple_idx/lap_idx/label).
+            _fat_join_passthrough_cols: List[str] = [
+                'parent_epoch_df_idx', 'result_t_bin_idx', 'epoch_id', 'sub_epoch_time_bin_index',
+                'parent_epoch_id', 'parent_epoch_label', 'parent_epoch_start_t', 'parent_epoch_end_t', 'parent_epoch_duration',
+                'label', 'start', 'stop', 't', 't_bin_center',
+                'delta_aligned_start_t', 'pre_post_delta_category', 'time_bin_size',
+            ]
+            _fat_context_keys: List[str] = [
+                'trained_compute_epochs', 'pfND_ndim', 'decoder_identifier', 'known_named_decoding_epochs_type',
+                'masked_time_bin_fill_type', 'data_grain', 'epochs_source', 'included_qclu_values', 'minimum_inclusion_fr_Hz',
+            ]
             if 'delta_aligned_start_t' not in a_decoded_marginal_posterior_df.columns:
                 if 't_bin_center' in a_decoded_marginal_posterior_df.columns:
                     a_decoded_marginal_posterior_df['delta_aligned_start_t'] = a_decoded_marginal_posterior_df['t_bin_center'] - float(t_delta)
                 else:
                     raise KeyError(f"decoded marginal df for {epoch_query_name} missing delta_aligned_start_t and t_bin_center")
+            ## END if 'delta_aligned_start_t' not in a_decoded_marginal_posterior_df.columns...
+            if 'pre_post_delta_category' not in a_decoded_marginal_posterior_df.columns:
+                is_post_delta = (a_decoded_marginal_posterior_df['delta_aligned_start_t'].to_numpy() > 0.0)
+                a_decoded_marginal_posterior_df['pre_post_delta_category'] = np.where(is_post_delta, 'post-delta', 'pre-delta')
+            ## END if 'pre_post_delta_category' not in a_decoded_marginal_posterior_df.columns...
 
-            is_post_delta = (a_decoded_marginal_posterior_df['delta_aligned_start_t'].to_numpy() > 0.0)
-            a_decoded_marginal_posterior_df = a_decoded_marginal_posterior_df.copy()
-            a_decoded_marginal_posterior_df['pre_post_delta_category'] = np.where(is_post_delta, 'post-delta', 'pre-delta')
+            ## Stamp FAT context keys from best_matching_context onto the posterior DF when absent (same duplication FAT does).
+            _ctx_dict: Dict[str, Any] = {}
+            if best_matching_context is not None:
+                if hasattr(best_matching_context, 'to_dict'):
+                    _ctx_dict = dict(best_matching_context.to_dict() or {})
+                elif isinstance(best_matching_context, dict):
+                    _ctx_dict = dict(best_matching_context)
+            ## END if best_matching_context is not None...
+            for _ctx_key in _fat_context_keys:
+                if (_ctx_key not in a_decoded_marginal_posterior_df.columns) and (_ctx_key in _ctx_dict) and (_ctx_dict[_ctx_key] is not None):
+                    a_decoded_marginal_posterior_df[_ctx_key] = _ctx_dict[_ctx_key]
+                ## END if (_ctx_key not in a_decoded_marginal_posterior_df.columns) and (_ctx_key in _ctx_dict) and (_ctx_dict[_ctx_key] is not None)...
+            ## END for _ctx_key in _fat_context_keys...
 
             try:
                 n_timebins, flat_time_bin_containers, timebins_p_x_given_n = a_result.flatten()
@@ -8897,24 +8932,10 @@ class Figure5:
                 xbin_centers = np.arange(n_pos, dtype=float) + 0.5
             xbin_centers_json: str = json.dumps([float(x) for x in xbin_centers])
 
-            if 'parent_epoch_label' in a_decoded_marginal_posterior_df.columns:
-                parent_epoch_labels = a_decoded_marginal_posterior_df['parent_epoch_label'].to_numpy()
-            elif epoch_query_name == 'pbe' and ('ripple_idx' in a_decoded_marginal_posterior_df.columns):
-                parent_epoch_labels = a_decoded_marginal_posterior_df['ripple_idx'].to_numpy()
-            elif 'lap_idx' in a_decoded_marginal_posterior_df.columns:
-                parent_epoch_labels = a_decoded_marginal_posterior_df['lap_idx'].to_numpy()
-            elif 'label' in a_decoded_marginal_posterior_df.columns:
-                parent_epoch_labels = a_decoded_marginal_posterior_df['label'].to_numpy()
-            else:
-                parent_epoch_labels = np.arange(n_t)
-
-            t_bin_centers = a_decoded_marginal_posterior_df['t_bin_center'].to_numpy(dtype=float) if ('t_bin_center' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
-            delta_aligned = a_decoded_marginal_posterior_df['delta_aligned_start_t'].to_numpy(dtype=float)
-            pre_post_cats = a_decoded_marginal_posterior_df['pre_post_delta_category'].to_numpy()
+            _present_fat_cols: List[str] = [c for c in (_fat_join_passthrough_cols + _fat_context_keys) if c in a_decoded_marginal_posterior_df.columns]
             binned_x_meas = a_decoded_marginal_posterior_df[measured_x_col].to_numpy() if (measured_x_col in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
             binned_x_ml = a_decoded_marginal_posterior_df['binned_x_decoded_most_likely'].to_numpy() if ('binned_x_decoded_most_likely' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
             ml_pos = a_decoded_marginal_posterior_df['most_likely_positions_1D'].to_numpy() if ('most_likely_positions_1D' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), np.nan)
-            row_time_bin_sizes = a_decoded_marginal_posterior_df['time_bin_size'].to_numpy(dtype=float) if ('time_bin_size' in a_decoded_marginal_posterior_df.columns) else np.full((n_t,), float(time_bin_size))
 
             soft_occ_scaled = timebins_p_x_given_n * float(time_bin_size)  # (n_pos, n_decoders, n_t)
 
@@ -8927,18 +8948,27 @@ class Figure5:
                     'exper_name': exper_name,
                     'custom_replay_name': custom_replay_name,
                     't_delta': float(t_delta) if t_delta is not None else np.nan,
-                    'time_bin_size': float(row_time_bin_sizes[t_idx]),
                     'n_pos': int(n_pos),
                     'epoch_type': epoch_panel_name,
-                    'parent_epoch_label': parent_epoch_labels[t_idx],
-                    't_bin_center': float(t_bin_centers[t_idx]),
-                    'delta_aligned_start_t': float(delta_aligned[t_idx]),
-                    'pre_post_delta_category': str(pre_post_cats[t_idx]),
                     'binned_x_meas': (float(binned_x_meas[t_idx]) if pd.notna(binned_x_meas[t_idx]) else np.nan),
                     'binned_x_decoded_most_likely': (float(binned_x_ml[t_idx]) if pd.notna(binned_x_ml[t_idx]) else np.nan),
                     'most_likely_positions_1D': (float(ml_pos[t_idx]) if pd.notna(ml_pos[t_idx]) else np.nan),
                     'xbin_centers_json': xbin_centers_json,
                 }
+                ## Copy FAT join/identity/context cols verbatim from the posterior DF row (same definitions as FAT export).
+                for _col in _present_fat_cols:
+                    _val = a_decoded_marginal_posterior_df[_col].iloc[t_idx]
+                    row[_col] = np.nan if pd.isna(_val) else _val
+                ## END for _col in _present_fat_cols...
+                ## Ensure required join keys exist even when absent on the posterior DF (time_bin_size always; t_bin_center NaN if missing — never invent `t`).
+                if 'time_bin_size' not in row:
+                    row['time_bin_size'] = float(time_bin_size)
+                else:
+                    row['time_bin_size'] = float(row['time_bin_size']) if pd.notna(row['time_bin_size']) else float(time_bin_size)
+                if 't_bin_center' not in row:
+                    row['t_bin_center'] = np.nan
+                elif pd.notna(row['t_bin_center']):
+                    row['t_bin_center'] = float(row['t_bin_center'])
                 for d_idx, decoder_name in enumerate(decoder_names):
                     row[soft_occ_col_by_decoder[decoder_name]] = json.dumps(soft_occ_scaled[:, d_idx, t_idx].astype(float).tolist())
                 ## END for d_idx, decoder_name in enumerate(decoder_names)...
