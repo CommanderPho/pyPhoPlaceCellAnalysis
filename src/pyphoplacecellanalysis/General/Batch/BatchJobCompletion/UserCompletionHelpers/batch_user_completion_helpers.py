@@ -5589,7 +5589,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 18.0, dpi: int = 150, max_chunk_width_px: int = 30000,
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
-    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, and limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold).
+    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5610,9 +5610,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     import matplotlib
     matplotlib.use('Agg', force=False)
     import matplotlib.pyplot as plt
+    import matplotlib.patheffects as pe
     from matplotlib.collections import LineCollection
     from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.gridspec import GridSpec
+    from matplotlib.lines import Line2D
     from matplotlib.patches import Rectangle
     plt.ioff()
 
@@ -6072,6 +6074,36 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         ## END for ei in range(event_i0, event_i1)...
 
+        ## Prominent full-height vertical bar at Long↔Short `t_delta` (mapped into concatenated display-x):
+        gs_top_frac: float = 0.952
+        gs_bottom_frac: float = 0.048
+        if (plot_delta_display_x is not None) and (chunk_x0 <= float(plot_delta_display_x) <= chunk_x1):
+            delta_x_fig: float = gs_left_frac + ((float(plot_delta_display_x) - chunk_x0) / max(chunk_x1 - chunk_x0, 1e-9)) * (gs_right_frac - gs_left_frac)
+            delta_bar_line = Line2D(
+                [delta_x_fig, delta_x_fig],
+                [gs_bottom_frac, gs_top_frac],
+                transform=fig.transFigure,
+                color='#000000',
+                linewidth=4.5,
+                solid_capstyle='butt',
+                zorder=100.0,
+            )
+            delta_bar_line.set_path_effects([pe.withStroke(linewidth=7.5, foreground='white')])
+            fig.add_artist(delta_bar_line)
+            if (chunk_x0 < float(plot_delta_display_x) < chunk_x1) or (total_chunks == 1):
+                fig.text(
+                    delta_x_fig,
+                    gs_top_frac + 0.004,
+                    '\u0394t',
+                    ha='center',
+                    va='bottom',
+                    fontsize=8.5,
+                    fontweight='bold',
+                    color='white',
+                    bbox=dict(boxstyle='round,pad=0.20', facecolor='#000000', edgecolor='white', linewidth=0.9),
+                    zorder=110.0,
+                )
+
         buf = io.BytesIO()
         fig.savefig(buf, format='png', dpi=int(dpi), facecolor=fig.get_facecolor(), edgecolor='none')
         plt.close(fig)
@@ -6146,6 +6178,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             active_decoders_dict = dict(tmpl_decoders_dict)
 
         long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
+        t_delta: Optional[float] = None
         if curr_active_pipeline.is_kdiba_session():
             t_start, t_delta, t_end = curr_active_pipeline.find_LongShortDelta_times()
         else:
@@ -6242,6 +6275,19 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         is_shuffle_significant, shuffle_significance_available = _subfn_resolve_shuffle_significance(curr_active_pipeline, pbe_starts=pbe_starts, shuffle_z_thresh=float(shuffle_z_threshold), decoder_names_list=decoder_names)
         n_significant_pbes: int = int(np.sum(is_shuffle_significant))
 
+        ## Map wall-clock `t_delta` into concatenated display-x (gap between last pre-Δ and first post-Δ PBE):
+        has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        plot_delta_display_x: Optional[float] = None
+        first_post_delta_event_idx: Optional[int] = None
+        if has_t_delta and (n_total_pbes > 0):
+            first_post_delta_event_idx = int(np.searchsorted(pbe_starts, float(t_delta), side='left'))
+            if first_post_delta_event_idx <= 0:
+                plot_delta_display_x = float(display_x0s[0])
+            elif first_post_delta_event_idx >= n_total_pbes:
+                plot_delta_display_x = float(display_x1s[-1])
+            else:
+                plot_delta_display_x = 0.5 * (float(display_x1s[first_post_delta_event_idx - 1]) + float(display_x0s[first_post_delta_event_idx]))
+
         posterior_cmap = get_heatmap_cmap(cmap=posterior_cmap_name, bad_color='black', under_color='black', over_color='white')
         if context_cmap_name == 'Oranges':
             _vivid_oranges_base = LinearSegmentedColormap.from_list('Oranges_vivid', plt.get_cmap('Oranges')(np.linspace(0.0, 0.82, 256)))
@@ -6272,6 +6318,23 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             chunk_event_ranges.append((ei0, ei1))
             ei0 = ei1
         ## END while ei0 < n_total_pbes...
+
+        ## Keep Δt off interior chunk seams (same intent as continuous_4decoder_gt_boxed):
+        if (first_post_delta_event_idx is not None) and (len(chunk_event_ranges) > 1):
+            for seam_k in range(1, len(chunk_event_ranges)):
+                seam_event_idx: int = int(chunk_event_ranges[seam_k][0])
+                if seam_event_idx != int(first_post_delta_event_idx):
+                    continue
+                prev_i0, prev_i1 = chunk_event_ranges[seam_k - 1]
+                curr_i0, curr_i1 = chunk_event_ranges[seam_k]
+                ## Prefer nudging the seam one event later so the pre/post gap sits inside the previous chunk:
+                if (curr_i1 > (curr_i0 + 1)) and ((curr_i0 + 1) < n_total_pbes):
+                    chunk_event_ranges[seam_k - 1] = (prev_i0, curr_i0 + 1)
+                    chunk_event_ranges[seam_k] = (curr_i0 + 1, curr_i1)
+                elif (prev_i1 > (prev_i0 + 1)):
+                    chunk_event_ranges[seam_k - 1] = (prev_i0, prev_i1 - 1)
+                    chunk_event_ranges[seam_k] = (prev_i1 - 1, curr_i1)
+            ## END for seam_k in range(1, len(chunk_event_ranges))...
 
         n_chunks: int = int(len(chunk_event_ranges))
         _sess_ctx = curr_active_pipeline.get_session_context()
