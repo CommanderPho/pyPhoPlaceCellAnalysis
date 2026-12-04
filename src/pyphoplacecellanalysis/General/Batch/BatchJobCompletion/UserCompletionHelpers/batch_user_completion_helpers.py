@@ -5589,7 +5589,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 18.0, dpi: int = 150, max_chunk_width_px: int = 30000,
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
-    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, and limegreen shuffle-significance borders.
+    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, and limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold).
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5799,25 +5799,36 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         return prepared_dict
 
     def _subfn_resolve_shuffle_significance(pipeline_obj, pbe_starts: NDArray, shuffle_z_thresh: float, decoder_names_list: List[str]) -> Tuple[NDArray, bool]:
-        """Join PBE starts to SequenceBased EpochScoreShuffle z-columns; return boolean significance mask."""
+        """Join PBE starts to SequenceBased EpochScoreShuffle **heuristic** z-columns; return boolean significance mask.
+
+        Uses shuffled heuristic metrics (not wcorr): mseq_tcov / forwardicity / mseq_len* / mseq_dtrav / travel / coverage.
+        An event is significant if any available `|heuristic_z| >= shuffle_z_thresh` (same abs-z rule as paper `sig_*_z`).
+        """
         n_ev: int = int(len(pbe_starts))
         is_sig = np.zeros((n_ev,), dtype=bool)
         if n_ev == 0:
             return is_sig, False
+        ## Heuristic shuffle metrics from EpochScoreShuffle (exclude wcorr / spearman / pearsonr / radon):
+        heuristic_metric_names: List[str] = ['mseq_tcov', 'forwardicity', 'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_dtrav', 'travel', 'coverage']
         try:
             seq_results = pipeline_obj.global_computation_results.computed_data.get('SequenceBased', None)
             shuffle_obj = getattr(seq_results, 'ripple_score_shuffle', None) if (seq_results is not None) else None
             if shuffle_obj is None:
-                print('WARN: SequenceBased.ripple_score_shuffle unavailable; skipping shuffle-significance green borders.', flush=True)
+                print('WARN: SequenceBased.ripple_score_shuffle unavailable; skipping heuristic-shuffle-significance green borders.', flush=True)
                 return is_sig, False
             shuffle_df, _ = shuffle_obj.build_all_shuffles_dataframes(decoder_names=list(decoder_names_list))
             if (shuffle_df is None) or (len(shuffle_df) == 0) or ('start' not in shuffle_df.columns):
                 print('WARN: shuffle DF empty / missing start; skipping significance borders.', flush=True)
                 return is_sig, False
-            z_col_candidates: List[str] = [f'wcorr_z_{dn}' for dn in decoder_names_list] + ['wcorr_z_long', 'wcorr_z_short', 'best_overall_wcorr_z']
+            z_col_candidates: List[str] = []
+            for metric_name in heuristic_metric_names:
+                z_col_candidates.extend([f'{metric_name}_z_{dn}' for dn in decoder_names_list])
+                z_col_candidates.append(f'best_overall_{metric_name}_z')
+            ## END for metric_name in heuristic_metric_names...
+
             z_cols_present: List[str] = [c for c in z_col_candidates if c in shuffle_df.columns]
             if len(z_cols_present) == 0:
-                print(f'WARN: no wcorr_z columns found in shuffle DF (cols sample={list(shuffle_df.columns)[:20]}); skipping significance borders.', flush=True)
+                print(f'WARN: no heuristic *_z columns found in shuffle DF (looked for mseq_tcov/forwardicity/mseq_len/...; cols sample={list(shuffle_df.columns)[:30]}); skipping significance borders.', flush=True)
                 return is_sig, False
             shuf_starts = pd.to_numeric(shuffle_df['start'], errors='coerce').to_numpy(dtype=float)
             z_mat = shuffle_df[z_cols_present].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
@@ -5831,9 +5842,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 is_sig[ei] = bool(np.any(np.isfinite(abs_z_max[match_idx]) & (abs_z_max[match_idx] >= float(shuffle_z_thresh))))
             ## END for ei, st in enumerate(pbe_starts)...
 
+            print(f'\theuristic-shuffle significance: {int(np.sum(is_sig))}/{n_ev} PBEs with |z|>={float(shuffle_z_thresh)} using cols={z_cols_present[:8]}{"..." if len(z_cols_present) > 8 else ""}', flush=True)
             return is_sig, True
         except Exception as sig_err:
-            print(f'WARN: shuffle significance resolve failed ({sig_err}); skipping green borders.', flush=True)
+            print(f'WARN: heuristic shuffle significance resolve failed ({sig_err}); skipping green borders.', flush=True)
             return np.zeros((n_ev,), dtype=bool), False
 
     def _subfn_stack_pseudo2d_raw(p_x_given_n: NDArray) -> NDArray:
@@ -6046,7 +6058,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if not is_last_chunk:
             ax_marg.spines['right'].set_visible(False)
 
-        ## Limegreen full-column borders for shuffle-significant events in this chunk:
+        ## Limegreen full-column borders for heuristic-shuffle-significant events in this chunk:
         for ei in range(event_i0, event_i1):
             if not bool(is_shuffle_significant[ei]):
                 continue

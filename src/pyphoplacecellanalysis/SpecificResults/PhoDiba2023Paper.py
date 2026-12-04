@@ -7708,12 +7708,14 @@ class Figure5:
     @classmethod
     def _process_result(cls, p_x_given_n_dict: Dict[types.DecoderName, List[NDArray]], t_bin_centers_flat: Optional[NDArray]=None, curr_session_t_delta: Optional[float]=None, 
             use_all_decoders_simultaneously_occupancy: bool = True, use_most_likely_pos_only_pseudo_occupancy: bool = False, 
-            debug_print: bool = False):
+            use_joint_P_x_d_given_t_occupancy: bool = False, debug_print: bool = False):
         """ compute occupancy by summing posteriors over time. Does not handle most_likely_positions.
 
-        When `use_all_decoders_simultaneously_occupancy == True`: don't pick a most-likely decoder per bin. Keep occupancy decoder-split: for each decoder, optionally collapse to its MAP position, then sum over time. Returns {'pre-delta'|'post-delta'|'all': {decoder_name: (n_pos,)}} when t_delta is provided.
+        When `use_joint_P_x_d_given_t_occupancy == True`: jointly normalize stacked 1D posteriors to P(x, d | t), then soft-sum over time per decoder (decoder-split leaves). Takes precedence over the winner-decoder branch.
 
-        When `use_all_decoders_simultaneously_occupancy == False`: jointly normalize to P(x, d | t), pick the most-likely decoder per time bin, and occupancy-sum that decoder's 1D posterior.
+        When `use_all_decoders_simultaneously_occupancy == True` (and joint flag False): don't pick a most-likely decoder per bin. Keep occupancy decoder-split: for each decoder, optionally collapse to its MAP position, then sum over time. Returns {'pre-delta'|'post-delta'|'all': {decoder_name: (n_pos,)}} when t_delta is provided.
+
+        When `use_all_decoders_simultaneously_occupancy == False` (and joint flag False): jointly normalize to P(x, d | t), pick the most-likely decoder per time bin, and occupancy-sum that decoder's 1D posterior.
 
         """
         # p_x_given_n_dict
@@ -7738,7 +7740,40 @@ class Figure5:
             n_t_bins = n_t
             is_pre_delta_t_bin = None
 
-        if use_all_decoders_simultaneously_occupancy:
+        if use_joint_P_x_d_given_t_occupancy:
+            if debug_print:
+                print(f'use_joint_P_x_d_given_t_occupancy: TRUE')
+            assert (is_pre_delta_t_bin is not None)
+            ## Pseudo2D-style joint P(x, d | t): normalize over (decoder, pos) per time bin, then soft-sum per decoder.
+            _joint_flat = p_x_given_n_flat.copy()
+            _joint_denom = np.nansum(_joint_flat, axis=(0, 1), keepdims=True)  # (1, 1, n_t)
+            _joint_denom = np.where(_joint_denom == 0, np.nan, _joint_denom)
+            _joint_flat = _joint_flat / _joint_denom
+            is_valid_t = np.isfinite(_joint_denom).reshape(-1)
+            assert np.any(is_valid_t), f"no valid time bins after joint normalization; n_t: {n_t}"
+            _joint_mass = np.nansum(_joint_flat, axis=(0, 1))
+            assert np.all(np.isclose(_joint_mass[is_valid_t], 1.0, rtol=1e-3, atol=1e-3)), f"joint P(x, d | t) must sum to 1 over (decoder, pos) per time bin; got min={np.nanmin(_joint_mass[is_valid_t])}, max={np.nanmax(_joint_mass[is_valid_t])}"
+
+            _temp_occupancy = {
+                'pre-delta': {}, 'post-delta': {}, 'all': {},
+            }
+            for d_idx, decoder_name in enumerate(decoder_names):
+                active_p_x_given_n_flat = _joint_flat[d_idx, :, :]  # (n_pos, n_t)
+                if use_most_likely_pos_only_pseudo_occupancy:
+                    most_likely_pos_idxs = np.nanargmax(active_p_x_given_n_flat, axis=0) ## MAP on this decoder's joint slice
+                    _active_map_only = np.zeros_like(active_p_x_given_n_flat)
+                    t_idx = np.arange(n_t_bins)
+                    _active_map_only[most_likely_pos_idxs, t_idx] = 1.0
+                    _active_map_only[:, ~is_valid_t] = 0.0
+                    active_p_x_given_n_flat = _active_map_only
+                ## END if use_most_likely_pos_only_pseudo_occupancy...
+
+                _temp_occupancy['pre-delta'][decoder_name] = np.nansum(active_p_x_given_n_flat[:, is_pre_delta_t_bin & is_valid_t], axis=-1)
+                _temp_occupancy['post-delta'][decoder_name] = np.nansum(active_p_x_given_n_flat[:, (~is_pre_delta_t_bin) & is_valid_t], axis=-1)
+                _temp_occupancy['all'][decoder_name] = np.nansum(active_p_x_given_n_flat[:, is_valid_t], axis=-1)
+            ## END for d_idx, decoder_name in enumerate(decoder_names)...
+
+        elif use_all_decoders_simultaneously_occupancy:
             if debug_print:
                 print(f'use_all_decoders_simultaneously_occupancy: TRUE')
             assert (is_pre_delta_t_bin is not None)
@@ -7906,7 +7941,7 @@ class Figure5:
 
     @classmethod
     def compute_decoded_occupancy(cls, all_sessions_exported_posteriors_dict, all_sessions_exported_ripple_data_only_dict, all_sessions_exported_laps_data_only_dict, t_delta_dict, 
-            time_bin_size: float = 0.025, use_all_decoders_simultaneously_occupancy: bool = True, use_most_likely_pos_only_pseudo_occupancy: bool = False, split_by_session: bool = False, **kwargs):
+            time_bin_size: float = 0.025, use_all_decoders_simultaneously_occupancy: bool = True, use_most_likely_pos_only_pseudo_occupancy: bool = False, use_joint_P_x_d_given_t_occupancy: bool = False, split_by_session: bool = False, **kwargs):
         ## INPUTS: time_bin_size, 
         # a_posterior_container: LoadedPosteriorContainer = all_sessions_exported_posteriors_dict['/kdiba/gor01/two/2006-6-12_16-53-46']
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionIdentityDataframeAccessor  # for `df.across_session_identity.split_session_key_col_to_fmt_animal_exper_cols(...)`
@@ -7944,7 +7979,7 @@ class Figure5:
                     ## build occupancy by summing over the 'most_likely_positions':
                     t_bin_centers_flat: NDArray = np.concatenate(list(a_result['t_bin_centers'].values())[0]) ## they're all the same for each decoder, so just get the first decoder's values
                     # print(f'np.shape(t_bin_centers_flat): {np.shape(t_bin_centers_flat)}, t_bin_centers_flat: {t_bin_centers_flat}')
-                    _temp_occupancy = cls._process_result(p_x_given_n_dict=a_result['p_x_given_n'], t_bin_centers_flat=t_bin_centers_flat, curr_session_t_delta=curr_session_t_delta, use_most_likely_pos_only_pseudo_occupancy=use_most_likely_pos_only_pseudo_occupancy, use_all_decoders_simultaneously_occupancy=use_all_decoders_simultaneously_occupancy, **kwargs)
+                    _temp_occupancy = cls._process_result(p_x_given_n_dict=a_result['p_x_given_n'], t_bin_centers_flat=t_bin_centers_flat, curr_session_t_delta=curr_session_t_delta, use_most_likely_pos_only_pseudo_occupancy=use_most_likely_pos_only_pseudo_occupancy, use_all_decoders_simultaneously_occupancy=use_all_decoders_simultaneously_occupancy, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, **kwargs)
                     _temp_out_occupancy_result_dict[an_epoch_name][a_sess_name] = _temp_occupancy
             ## END for an_epoch....
 
@@ -8092,7 +8127,7 @@ class Figure5:
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         _PERIOD_KEYS = set(pre_post_all_epoch_names)
         _plot_period_names = ['pre-delta', 'post-delta'] if skip_plotting_all else list(pre_post_all_epoch_names)
-        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays', 'SpearmanReplays': 'spearman-Passing'}
+        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays\n(heuristic-passing)', 'SpearmanReplays': 'Replays\n(spearman-passing)'}
         _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
         decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
@@ -8299,6 +8334,7 @@ class Figure5:
                 patch.set_facecolor('none')
                 patch.set_linestyle(linestyle)
                 patch.set_alpha(alpha)
+                patch.set_zorder(3)  # above track-bounds vlines (zorder=0)
                 _lw = linewidth if (linewidth is not None) else _pub_line_lw
                 if _lw is not None:
                     patch.set_linewidth(_lw)
@@ -8497,11 +8533,17 @@ class Figure5:
                                 if isinstance(_bounds_row, pd.DataFrame):
                                     _bounds_row = _bounds_row.iloc[0]
                                 for _ax_key in _data_ax_keys:
-                                    perform_add_vertical_track_bounds_lines(
+                                    _long_lc, _short_lc = perform_add_vertical_track_bounds_lines(
                                         long_notable_x_platform_positions=tuple(_bounds_row.long_notable_x),
                                         short_notable_x_platform_positions=tuple(_bounds_row.short_notable_x),
                                         ax=ax_dict[_ax_key], include_long=True, include_short=True, include_labels=False,
                                     )
+                                    for _bounds_lc in (_long_lc, _short_lc):
+                                        if _bounds_lc is not None:
+                                            _bounds_lc.set_linewidths(np.asarray(_bounds_lc.get_linewidths(), dtype=float) * 0.5)
+                                            _bounds_lc.set_zorder(0)  # behind occupancy stairs (zorder=3)
+                                        ## END if _bounds_lc is not None...
+                                    ## END for _bounds_lc in (_long_lc, _short_lc)...
                                 ## END for _ax_key in _data_ax_keys...
                         # Skip figure-level title when left spanning label already names the group (e.g. "Animal: gor01")
                         if _outer_label is None:
@@ -9123,10 +9165,11 @@ class Figure5:
 
 
     @classmethod
-    def time_bin_contrib_df_to_occupancy_long_df(cls, contrib_df: pd.DataFrame, filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, measured_x_col: str = 'binned_x_meas') -> pd.DataFrame:
+    def time_bin_contrib_df_to_occupancy_long_df(cls, contrib_df: pd.DataFrame, filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, measured_x_col: str = 'binned_x_meas', use_joint_P_x_d_given_t_occupancy: bool = False) -> pd.DataFrame:
         """Aggregate ``fig5_time_bin_occupancy_contrib`` rows into the legacy ``(fig5_occupancy)`` long schema.
 
         Optional ``filter_predicate(df) -> bool mask`` is applied before summation (e.g. ``additional_filter_predicates['is_heuristic_passing']``).
+        When ``use_joint_P_x_d_given_t_occupancy=True``, each time-bin row's four soft vectors are jointly renormalized over (decoder, pos) so total mass equals that row's ``time_bin_size`` before summing across rows (decoder-split leaves preserved).
         """
         import json
         if decoder_names is None:
@@ -9185,16 +9228,33 @@ class Figure5:
             }
             for pre_post in pre_post_all_epoch_names:
                 period_df = period_dfs[pre_post]
-                for decoder_name in decoder_names:
-                    soft_col = soft_occ_col_by_decoder[decoder_name]
-                    if len(period_df) == 0:
-                        occ_seconds = np.zeros((n_pos,), dtype=float)
-                    else:
+                if len(period_df) == 0:
+                    for decoder_name in decoder_names:
+                        _subfn_append_source_rows(identity, str(epoch_type), pre_post, decoder_name, np.zeros((n_pos,), dtype=float), xbin_bin_ids, xbin_centers)
+                    ## END for decoder_name in decoder_names...
+                elif use_joint_P_x_d_given_t_occupancy:
+                    ## Per-row joint P(x,d|t): stack soft vectors, divide by sum over (decoder, pos), rescale to row time_bin_size, then sum over rows.
+                    soft_stack = np.stack([np.vstack([np.asarray(json.loads(s), dtype=float) for s in period_df[soft_occ_col_by_decoder[d]].tolist()]) for d in decoder_names], axis=1)  # (n_rows, n_decoders, n_pos)
+                    assert soft_stack.shape[2] == n_pos, f"soft occ width {soft_stack.shape[2]} != n_pos={n_pos}"
+                    denoms = np.nansum(soft_stack, axis=(1, 2))  # (n_rows,)
+                    row_dts = period_df['time_bin_size'].astype(float).to_numpy()
+                    scale = np.zeros_like(denoms, dtype=float)
+                    valid = np.isfinite(denoms) & (denoms > 0) & np.isfinite(row_dts)
+                    scale[valid] = row_dts[valid] / denoms[valid]
+                    renormed = soft_stack * scale[:, None, None]
+                    for d_idx, decoder_name in enumerate(decoder_names):
+                        occ_seconds = np.nansum(renormed[:, d_idx, :], axis=0)
+                        _subfn_append_source_rows(identity, str(epoch_type), pre_post, decoder_name, occ_seconds, xbin_bin_ids, xbin_centers)
+                    ## END for d_idx, decoder_name in enumerate(decoder_names)...
+                else:
+                    for decoder_name in decoder_names:
+                        soft_col = soft_occ_col_by_decoder[decoder_name]
                         soft_mat = np.vstack([np.asarray(json.loads(s), dtype=float) for s in period_df[soft_col].tolist()])
                         assert soft_mat.shape[1] == n_pos, f"soft occ width {soft_mat.shape[1]} != n_pos={n_pos}"
                         occ_seconds = np.nansum(soft_mat, axis=0)
-                    _subfn_append_source_rows(identity, str(epoch_type), pre_post, decoder_name, occ_seconds, xbin_bin_ids, xbin_centers)
-                ## END for decoder_name in decoder_names...
+                        _subfn_append_source_rows(identity, str(epoch_type), pre_post, decoder_name, occ_seconds, xbin_bin_ids, xbin_centers)
+                    ## END for decoder_name in decoder_names...
+                ## END if len(period_df) == 0 / use_joint_P_x_d_given_t_occupancy...
 
                 if len(period_df) == 0:
                     measured_occ = np.zeros((n_pos,), dtype=float)
@@ -9220,21 +9280,21 @@ class Figure5:
 
 
     @classmethod
-    def time_bin_contrib_df_to_session_nested_dicts(cls, contrib_df: pd.DataFrame, filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, time_bin_size: Optional[float] = None, decoded_occupancy_source: Optional[str] = None, measured_x_col: str = 'binned_x_meas') -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, NDArray]]]]:
+    def time_bin_contrib_df_to_session_nested_dicts(cls, contrib_df: pd.DataFrame, filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, time_bin_size: Optional[float] = None, decoded_occupancy_source: Optional[str] = None, measured_x_col: str = 'binned_x_meas', use_joint_P_x_d_given_t_occupancy: bool = False) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, NDArray]]]]:
         """Filterable contrib → legacy occupancy long DF → session-nested dicts for ``Figure5.main``."""
-        occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(contrib_df, filter_predicate=filter_predicate, decoder_names=decoder_names, measured_x_col=measured_x_col)
+        occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(contrib_df, filter_predicate=filter_predicate, decoder_names=decoder_names, measured_x_col=measured_x_col, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
         return cls.occupancy_long_df_to_session_nested_dicts(occ_df, decoder_names=decoder_names, time_bin_size=time_bin_size, decoded_occupancy_source=decoded_occupancy_source)
 
 
     @classmethod
-    def load_time_bin_occupancy_contrib_csvs_to_session_nested_dicts(cls, csv_paths: Sequence[Union[str, Path]], filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, time_bin_size: Optional[float] = None, decoded_occupancy_source: Optional[str] = None) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, NDArray]]]]:
+    def load_time_bin_occupancy_contrib_csvs_to_session_nested_dicts(cls, csv_paths: Sequence[Union[str, Path]], filter_predicate: Optional[Callable] = None, decoder_names: Optional[Sequence[str]] = None, time_bin_size: Optional[float] = None, decoded_occupancy_source: Optional[str] = None, use_joint_P_x_d_given_t_occupancy: bool = False) -> Tuple[Dict[str, Dict[str, Dict[str, Any]]], Dict[str, Dict[str, Dict[str, NDArray]]]]:
         """Load one-or-more ``(fig5_time_bin_occupancy_contrib)`` CSVs, optionally filter, aggregate to nested dicts."""
         frames: List[pd.DataFrame] = []
         for csv_path in csv_paths:
             frames.append(pd.read_csv(Path(csv_path)))
         ## END for csv_path in csv_paths...
         assert len(frames) > 0, "no csv_paths provided"
-        return cls.time_bin_contrib_df_to_session_nested_dicts(pd.concat(frames, ignore_index=True), filter_predicate=filter_predicate, decoder_names=decoder_names, time_bin_size=time_bin_size, decoded_occupancy_source=decoded_occupancy_source)
+        return cls.time_bin_contrib_df_to_session_nested_dicts(pd.concat(frames, ignore_index=True), filter_predicate=filter_predicate, decoder_names=decoder_names, time_bin_size=time_bin_size, decoded_occupancy_source=decoded_occupancy_source, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
 
 
     @classmethod
@@ -9271,10 +9331,11 @@ class Figure5:
 
 
     @classmethod
-    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None, pbe_filtered_configs: Sequence[Tuple[str, str]] = (('heuristic-filtered', 'is_heuristic_passing'),)) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame, Dict[str, pd.DataFrame]]:
+    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None, pbe_filtered_configs: Sequence[Tuple[str, str]] = (('heuristic-filtered', 'is_heuristic_passing'),), use_joint_P_x_d_given_t_occupancy: bool = False) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame, Dict[str, pd.DataFrame]]:
         """Load ``fig5_time_bin_occupancy_contrib`` CSVs from a parsed-files table, strict PBE predicate join(s), aggregate to nested dicts.
 
         Laps contrib rows are copied through unchanged; each ``pbe_filtered_configs`` entry keeps only PBE time bins passing that predicate on joined ripple time-bin rows.
+        Pass ``use_joint_P_x_d_given_t_occupancy=True`` to jointly renormalize each time bin over (decoder, pos) before soft occupancy summation.
         """
         _fig5_source_kind: str = file_type
         decoding_time_bin_size_str: str = str(time_bin_size)
@@ -9384,12 +9445,12 @@ class Figure5:
             fig5_contrib_heuristic_df = next(iter(fig5_contrib_filtered_dfs.values()))
 
         decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
-        decoded_seconds_by_session_dict['all'], measured_seconds_by_session = cls.time_bin_contrib_df_to_session_nested_dicts(fig5_contrib_df, filter_predicate=None, time_bin_size=time_bin_size)
+        decoded_seconds_by_session_dict['all'], measured_seconds_by_session = cls.time_bin_contrib_df_to_session_nested_dicts(fig5_contrib_df, filter_predicate=None, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
         for config_key, filtered_contrib_df in fig5_contrib_filtered_dfs.items():
-            decoded_seconds_by_session_dict[config_key], _filtered_measured = cls.time_bin_contrib_df_to_session_nested_dicts(filtered_contrib_df, filter_predicate=None, time_bin_size=time_bin_size)
+            decoded_seconds_by_session_dict[config_key], _filtered_measured = cls.time_bin_contrib_df_to_session_nested_dicts(filtered_contrib_df, filter_predicate=None, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
         ## END for config_key, filtered_contrib_df in fig5_contrib_filtered_dfs.items()...
-        fig5_occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(fig5_contrib_df, filter_predicate=None)
-        print(f'Figure5: source={_fig5_source_kind}; configs={list(decoded_seconds_by_session_dict.keys())}; n_sessions={len(decoded_seconds_by_session_dict["all"])}')
+        fig5_occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(fig5_contrib_df, filter_predicate=None, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+        print(f'Figure5: source={_fig5_source_kind}; configs={list(decoded_seconds_by_session_dict.keys())}; n_sessions={len(decoded_seconds_by_session_dict["all"])}; use_joint_P_x_d_given_t_occupancy={use_joint_P_x_d_given_t_occupancy}')
         return decoded_seconds_by_session_dict, measured_seconds_by_session, fig5_occ_df, xbin_centers_by_session, fig5_contrib_df, fig5_contrib_heuristic_df, fig5_contrib_filtered_dfs
 
 
@@ -9658,6 +9719,62 @@ class Figure5:
             cls._merge_period_epoch_occupancy_dicts(out, occupancy_by_group[group_name])
         ## END for group_name in group_names[1:]...
         print(f'Figure5.sum_group_nested_occupancy: groups={group_names} → summed profile (n_groups={len(group_names)})')
+        return out
+
+
+    @classmethod
+    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, export_heuristic_spearman_rows: bool = True, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False, session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False) -> Dict[str, Any]:
+        """Build 3- or 4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
+
+        When ``export_heuristic_spearman_rows=True``, expects ``decoded_seconds_by_session_dict['spearman-filtered']`` from
+        ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` with ``spearman-filtered`` / ``sig_spearman_z`` in ``pbe_filtered_configs``.
+        Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
+        When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
+        """
+        assert 'all' in decoded_seconds_by_session_dict and 'heuristic-filtered' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all' and 'heuristic-filtered'"
+        export_folder = Path(export_folder)
+
+        def _subfn_export_path(filename: str) -> Path:
+            path = export_folder / filename
+            if use_joint_P_x_d_given_t_occupancy:
+                return path.with_name(f'{path.stem}_soft_Pr{path.suffix}')
+            return path
+
+
+        decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = cls.merge_heuristic_replays_into_occupancy_dict(
+            decoded_seconds_by_session_dict['all'], decoded_seconds_by_session_dict['heuristic-filtered'], replays_key='Replays')
+        if export_heuristic_spearman_rows:
+            assert 'spearman-filtered' in decoded_seconds_by_session_dict, "load Figure5 with pbe_filtered_configs including spearman-filtered"
+            decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
+                decoded_seconds_by_session, decoded_seconds_by_session_dict['spearman-filtered'], replays_key='SpearmanReplays')
+            epoch_row_names: Tuple[str, ...] = ('laps', 'PBEs', 'Replays', 'SpearmanReplays')
+            title_suffix = ' (heuristic + spearman)'
+        else:
+            epoch_row_names = ('laps', 'PBEs', 'Replays')
+            title_suffix = ''
+        ## END if export_heuristic_spearman_rows...
+
+        decoded_seconds_by_animal, measured_seconds_by_animal = cls.aggregate_session_nested_occupancy_by_animal(decoded_seconds_by_session, measured_seconds_by_session)
+        decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
+        _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
+                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names)
+        out: Dict[str, Any] = dict(export_heuristic_spearman_rows=export_heuristic_spearman_rows, epoch_row_names=epoch_row_names,
+                                   decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
+                                   decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
+                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+
+        if export_by_session:
+            out['by_session'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_session, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_session,
+                                         split_by_session=True, num=f'Figure 5 - measured vs most_likely_positions_1D - by session{title_suffix}',
+                                         pdf_export_path=_subfn_export_path('Figure5_by_session.pdf'), session_track_bounds=session_track_bounds, xbin_centers_by_session=xbin_centers_by_session, **_main_common)
+        if export_by_animal:
+            out['by_animal'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_animal, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_animal,
+                                        split_by_session=True, outer_group_label_prefix='Animal', num=f'Figure 5 - measured vs most_likely_positions_1D - by animal{title_suffix}',
+                                        pdf_export_path=_subfn_export_path('Figure5_by_animal.pdf'), **_main_common)
+        if export_across_all_animals:
+            out['sum_across_animals'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_summed_across_animals, split_by_session=False,
+                                                 num=f'Figure 5 - measured vs most_likely_positions_1D - sum across animals{title_suffix}',
+                                                 pdf_export_path=_subfn_export_path('Figure5_sum_across_animals.pdf'), **_main_common)
         return out
 
 
