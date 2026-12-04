@@ -5581,7 +5581,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_render_event_chunk_figure'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_render_event_chunk_figure'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5624,10 +5624,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, DecodedFilterEpochsResult, is_clusterless_position_decoder
     from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import PlottingHelpers
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrackTemplates, TrainTestLapsSplitting, DirectionalPseudo2DDecodersResult, get_proper_global_spikes_df
+    from pyphoplacecellanalysis.Pho2D.track_shape_drawing import resolve_1D_track_boundary_x_positions, perform_add_1D_track_bounds_lines
 
     combined_image_basename: Optional[str] = kwargs.pop('combined_image_basename', None)
     export_filename_extra_suffix_parts: Optional[List[str]] = kwargs.pop('export_filename_extra_suffix_parts', None)
     raster_bg_color: str = str(kwargs.pop('raster_bg_color', '#111318'))
+    enable_track_endcap_overlays: bool = bool(kwargs.pop('enable_track_endcap_overlays', True))
+    endcap_platform_side_length: float = float(kwargs.pop('endcap_platform_side_length', 22.0))
     posterior_cmap_name: str = str(kwargs.pop('cmap', 'viridis'))
     context_cmap_name: str = str(kwargs.pop('context_cmap', 'Oranges'))
     pbe_epochs_source = str(kwargs.pop('pbe_epochs_source', pbe_epochs_source)) if ('pbe_epochs_source' in kwargs) else str(pbe_epochs_source)
@@ -5953,6 +5956,42 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## Stack decoder bands for imshow (same convention as pseudo2D raw: first decoder at bottom with origin='lower'):
         return np.concatenate([soft_seconds[di, :, :] for di in range(soft_seconds.shape[0])], axis=0)
 
+    def _subfn_resolve_track_boundary_positions(pipeline_obj, platform_side_length: float) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[Tuple[float, float, float, float]]]:
+        """(long_notable_x, short_notable_x) 4-tuples in cm via the existing track_shape_drawing `resolve_1D_track_boundary_x_positions`; (None, None) if unavailable."""
+        try:
+            long_xs, short_xs = resolve_1D_track_boundary_x_positions(sess_config=pipeline_obj.sess.config, platform_side_length=float(platform_side_length))
+            if (long_xs is None) and (short_xs is None):
+                print('WARN: resolve_1D_track_boundary_x_positions returned (None, None); skipping track endcap overlays.', flush=True)
+            return long_xs, short_xs
+        except Exception as endcap_err:
+            print(f'WARN: track boundary positions resolve failed ({endcap_err}); skipping track endcap overlays.', flush=True)
+            return None, None
+
+
+    def _subfn_draw_track_endcap_overlay(ax, notable_x_by_track: Dict[str, Optional[Tuple[float, float, float, float]]], track_key: str, xbin_edges: NDArray, band_y0: float, band_y1: float) -> None:
+        """Track endcap indicator lines for one band of the vertically stacked pseudo-y position axis (bottom→top bands: long, long, short, short).
+
+        Delegates to the existing `perform_add_1D_track_bounds_lines(..., is_vertical=False)` (dashed platform-bound hlines, standard long/short colors);
+        notable cm positions are pre-mapped from `xbin_edges` cm-space onto `[band_y0, band_y1]` (identity for the native-cm posterior rows).
+        """
+        notable_xs = notable_x_by_track.get(track_key, None)
+        if notable_xs is None:
+            return
+        edges = np.asarray(xbin_edges, dtype=float).reshape(-1)
+        cm0, cm1 = float(edges[0]), float(edges[-1])
+        cm_span: float = float(max(cm1 - cm0, 1e-9))
+        band_span: float = float(band_y1) - float(band_y0)
+        mapped_xs: Tuple[float, float, float, float] = tuple(float(band_y0) + ((float(v) - cm0) / cm_span) * band_span for v in notable_xs)
+        long_lc, short_lc = perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=mapped_xs if (track_key == 'long') else None,
+                                                              short_notable_x_platform_positions=mapped_xs if (track_key == 'short') else None,
+                                                              ax=ax, is_vertical=False, include_labels=False)
+        for lc in (long_lc, short_lc):
+            if lc is not None:
+                lc.set_zorder(3.5)  # default zorder=-98 would hide the lines behind the opaque imshow heatmaps (zorder=2.0)
+                lc.set_alpha(0.8)
+        ## END for lc in (long_lc, short_lc)...
+
+
     def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int) -> Image.Image:
         """Render contiguous event indices `[event_i0, event_i1)` across all tracks into one Agg PIL image."""
         is_first_chunk: bool = (chunk_idx == 0)
@@ -6025,6 +6064,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_post.set_ylim(*post_ylim)
             ax_rast.set_xlim(chunk_x0, chunk_x1)
             ax_rast.set_ylim(*rast_ylim)
+            ## Add track endcap overlays, arranged vertically: indicator lines on the stack of separate 1D tracks on the pseudo-y axis (bottom→top: long, long, short, short across the 4 rows):
+            if (long_notable_xs is not None) or (short_notable_xs is not None):
+                track_key: str = 'short' if str(a_name).startswith('short') else 'long'
+                _subfn_draw_track_endcap_overlay(ax_post, notable_x_by_track, track_key, xbin_d, band_y0=post_ylim[0], band_y1=post_ylim[1])
             ax_post.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             ax_rast.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             if is_first_chunk:
@@ -6060,6 +6103,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         ax_raw.set_xlim(chunk_x0, chunk_x1)
         ax_raw.set_ylim(*raw_ylim)
+        ## Track endcap overlays per context band (bottom→top: long_LR, long_RL, short_LR, short_RL — stack of separate 1D tracks on the pseudo-y axis):
+        if (long_notable_xs is not None) or (short_notable_xs is not None):
+            for ctx_i, ctx_name in enumerate(decoder_names):
+                ctx_track_key: str = 'short' if str(ctx_name).startswith('short') else 'long'
+                _subfn_draw_track_endcap_overlay(ax_raw, notable_x_by_track, ctx_track_key, pseudo2d_xbin_edges, band_y0=float(ctx_i * n_x_ref), band_y1=float((ctx_i + 1) * n_x_ref))
+            ## END for ctx_i, ctx_name in enumerate(decoder_names)...
+
         ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
         if is_first_chunk:
             ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7.5, fontweight='bold')
@@ -6159,6 +6209,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         ax_occ.set_xlim(chunk_x0, chunk_x1)
         ax_occ.set_ylim(*occ_ylim)
+        ## Track endcap overlays per decoder band (bottom→top: long_LR, long_RL, short_LR, short_RL — stack of separate 1D tracks on the pseudo-y axis):
+        if (long_notable_xs is not None) or (short_notable_xs is not None):
+            for occ_di, occ_name in enumerate(decoder_names):
+                occ_track_key: str = 'short' if str(occ_name).startswith('short') else 'long'
+                _subfn_draw_track_endcap_overlay(ax_occ, notable_x_by_track, occ_track_key, decoder_xbins[decoder_names[0]], band_y0=float(occ_di * n_occ_pos), band_y1=float((occ_di + 1) * n_occ_pos))
+            ## END for occ_di, occ_name in enumerate(decoder_names)...
+
         if is_first_chunk:
             ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
             ax_occ.tick_params(axis='y', left=False, labelleft=False)
@@ -6345,6 +6402,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             a_dec = active_decoders_dict[a_name]
             decoder_xbins[a_name] = np.asarray(a_dec.xbin if (getattr(a_dec, 'xbin', None) is not None) else tmpl_decoders_dict[a_name].xbin, dtype=float).reshape(-1)
         ## END for a_name in decoder_names...
+
+        ## Track endcap overlays: notable long/short platform boundary cm positions via the existing track_shape_drawing implementation; indicator lines drawn per band of the vertically stacked pseudo-y position axes:
+        long_notable_xs, short_notable_xs = _subfn_resolve_track_boundary_positions(curr_active_pipeline, platform_side_length=endcap_platform_side_length) if enable_track_endcap_overlays else (None, None)
+        notable_x_by_track: Dict[str, Optional[Tuple[float, float, float, float]]] = {'long': long_notable_xs, 'short': short_notable_xs}
+        ## pseudo2D raw band bin edges (cm) from the merged all-directional decoder:
+        pseudo2d_xbin_edges: NDArray = np.asarray(getattr(pseudo2D_decoder, 'xbin', None) if (getattr(pseudo2D_decoder, 'xbin', None) is not None) else decoder_xbins[decoder_names[0]], dtype=float).reshape(-1)
 
         per_event_1d_posteriors: Dict[str, List[Optional[NDArray]]] = {dn: [] for dn in decoder_names}
         per_event_n_bins: List[int] = []
