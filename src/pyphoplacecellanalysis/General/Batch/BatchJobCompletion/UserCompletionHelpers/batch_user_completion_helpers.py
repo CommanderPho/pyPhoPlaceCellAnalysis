@@ -5573,6 +5573,729 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
     return across_session_results_extended_dict
 
 
+@function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_render_event_chunk_figure'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
+                                                                      active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
+                                                                      should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
+                                                                      min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
+                                                                      px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 18.0, dpi: int = 150, max_chunk_width_px: int = 30000,
+                                                                      shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
+                                                                      fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
+    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, and limegreen shuffle-significance borders.
+
+    Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
+    Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
+    """
+    import io
+    import math
+    import os
+    import traceback
+    from copy import deepcopy
+    from pathlib import Path
+    from typing import Dict, List, Tuple, Optional, Any
+    os.environ.setdefault('MPLBACKEND', 'Agg')
+    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    import numpy as np
+    import pandas as pd
+    from numpy.typing import NDArray
+    from PIL import Image
+    import matplotlib
+    matplotlib.use('Agg', force=False)
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+    from matplotlib.colors import LinearSegmentedColormap
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import Rectangle
+    plt.ioff()
+
+    from neuropy.core.epoch import ensure_dataframe, ensure_Epoch
+    from neuropy.utils.matplotlib_helpers import get_heatmap_cmap
+    from pyphocorehelpers.plotting.media_output_helpers import horizontal_image_stack
+    from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, DecodedFilterEpochsResult, is_clusterless_position_decoder
+    from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import PlottingHelpers
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrackTemplates, TrainTestLapsSplitting, DirectionalPseudo2DDecodersResult, get_proper_global_spikes_df
+
+    combined_image_basename: Optional[str] = kwargs.pop('combined_image_basename', None)
+    export_filename_extra_suffix_parts: Optional[List[str]] = kwargs.pop('export_filename_extra_suffix_parts', None)
+    raster_bg_color: str = str(kwargs.pop('raster_bg_color', '#111318'))
+    posterior_cmap_name: str = str(kwargs.pop('cmap', 'viridis'))
+    context_cmap_name: str = str(kwargs.pop('context_cmap', 'Oranges'))
+    pbe_epochs_source = str(kwargs.pop('pbe_epochs_source', pbe_epochs_source)) if ('pbe_epochs_source' in kwargs) else str(pbe_epochs_source)
+
+    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, ...)', flush=True)
+    callback_outputs: Dict[str, Any] = {
+        'out_path': None, 'output_dir': None, 'n_chunks': None, 'n_pbes': None, 'n_significant_pbes': None, 'pbe_source': None,
+        'image_size_px': None, 'active_ripple_decoding_time_bin_size': float(active_ripple_decoding_time_bin_size),
+        'used_heldout_train_decoders': False, 'shuffle_significance_available': False, 'error': None,
+    }
+    across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
+
+    def _subfn_format_publication_decoder_label(raw_name: str) -> str:
+        """Map internal decoder names to publication labels with Unicode arrows."""
+        pub_map = {
+            'long_LR': 'Long \u2192', 'long_RL': 'Long \u2190', 'short_LR': 'Short \u2192', 'short_RL': 'Short \u2190',
+            'long': 'Long', 'short': 'Short',
+        }
+        key_str: str = str(raw_name)
+        if key_str in pub_map:
+            return pub_map[key_str]
+        out_str: str = key_str.replace('_LR', ' \u2192').replace('_RL', ' \u2190')
+        if out_str.startswith('long'):
+            out_str = 'Long' + out_str[4:]
+        elif out_str.startswith('short'):
+            out_str = 'Short' + out_str[5:]
+        return out_str
+
+    def _subfn_build_pbe_epochs_df(pipeline_obj, global_epoch_name_str: str, t_bound_start: float, t_bound_end: float, preferred_source: str = 'pbe', merged_decoders_res=None) -> Tuple[pd.DataFrame, str]:
+        """Resolve detected session PBE epochs clipped to `[t_bound_start, t_bound_end]`."""
+        empty_df = pd.DataFrame(columns=['start', 'stop', 'mid', 'duration'])
+        candidates: List[Tuple[str, Any]] = []
+        filt_sess = pipeline_obj.filtered_sessions.get(global_epoch_name_str, None) if hasattr(pipeline_obj, 'filtered_sessions') else None
+        base_sess = getattr(pipeline_obj, 'sess', None)
+        pref_norm: str = str(preferred_source).strip().lower()
+        attr_order: List[str] = ['replay', 'pbe'] if (pref_norm == 'replay') else ['pbe', 'replay']
+        for attr_name in attr_order:
+            if filt_sess is not None:
+                candidates.append((f'filtered_sessions[{global_epoch_name_str}].{attr_name}', getattr(filt_sess, attr_name, None)))
+            if base_sess is not None:
+                candidates.append((f'sess.{attr_name}', getattr(base_sess, attr_name, None)))
+        ## END for attr_name in attr_order...
+
+        if merged_decoders_res is not None:
+            rip_res = getattr(merged_decoders_res, 'all_directional_ripple_filter_epochs_decoder_result', None)
+            if rip_res is not None:
+                candidates.append(('DirectionalMergedDecoders.filter_epochs', getattr(rip_res, 'filter_epochs', None)))
+
+        for src_label, cand_obj in candidates:
+            if cand_obj is None:
+                continue
+            try:
+                cand_df = ensure_dataframe(deepcopy(cand_obj))
+            except Exception:
+                continue
+            if (cand_df is None) or (len(cand_df) == 0):
+                continue
+            if ('stop' not in cand_df.columns) and ('end' in cand_df.columns):
+                cand_df = cand_df.copy()
+                cand_df['stop'] = cand_df['end']
+            if ('start' not in cand_df.columns) or ('stop' not in cand_df.columns):
+                continue
+            st_arr = pd.to_numeric(cand_df['start'], errors='coerce').to_numpy(dtype=float)
+            en_arr = pd.to_numeric(cand_df['stop'], errors='coerce').to_numpy(dtype=float)
+            valid_mask = np.isfinite(st_arr) & np.isfinite(en_arr) & (en_arr > st_arr) & (en_arr > float(t_bound_start)) & (st_arr < float(t_bound_end))
+            if not np.any(valid_mask):
+                continue
+            st_valid = np.maximum(st_arr[valid_mask], float(t_bound_start))
+            en_valid = np.minimum(en_arr[valid_mask], float(t_bound_end))
+            keep_pos = en_valid > st_valid
+            st_valid = st_valid[keep_pos]
+            en_valid = en_valid[keep_pos]
+            if len(st_valid) == 0:
+                continue
+            order_idx = np.argsort(st_valid, kind='mergesort')
+            st_valid = st_valid[order_idx]
+            en_valid = en_valid[order_idx]
+            out_df = pd.DataFrame({'start': st_valid, 'stop': en_valid, 'mid': 0.5 * (st_valid + en_valid), 'duration': en_valid - st_valid})
+            return out_df, src_label
+        ## END for src_label, cand_obj in candidates...
+
+        return empty_df, 'none'
+
+    def _subfn_extract_time_bin_edges(time_bin_container, time_window_centers: NDArray) -> NDArray:
+        """Return `(n_bins + 1,)` time-bin edges from container edges or reconstructed from centers."""
+        centers_arr = np.asarray(time_window_centers, dtype=float).reshape(-1)
+        n_bins: int = int(len(centers_arr))
+        if n_bins == 0:
+            return np.zeros((0,), dtype=float)
+        raw_edges = getattr(time_bin_container, 'edges', None)
+        if raw_edges is not None:
+            edges_arr = np.asarray(raw_edges, dtype=float).reshape(-1)
+            if len(edges_arr) == (n_bins + 1):
+                return edges_arr
+        dt: float = float(np.nanmedian(np.diff(centers_arr))) if (n_bins > 1) else float(active_ripple_decoding_time_bin_size)
+        half_dt: float = 0.5 * dt
+        edges_arr = np.empty((n_bins + 1,), dtype=float)
+        edges_arr[:-1] = centers_arr - half_dt
+        edges_arr[-1] = centers_arr[-1] + half_dt
+        return edges_arr
+
+    def _subfn_prepare_decoder_sorted_spikes(decoders_map: Dict[str, BasePositionDecoder], decoder_names_list: List[str], spikes_df_in: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
+        """Sort each decoder's `neuron_IDs` ascending by placefield CoM and precompute chronological spike `(t, y_idx, rgba)` arrays."""
+        neuron_ids_lists: List[NDArray] = []
+        for a_name in decoder_names_list:
+            a_dec = decoders_map.get(a_name, None)
+            if (a_dec is not None) and (not is_clusterless_position_decoder(a_dec)) and (getattr(a_dec, 'neuron_IDs', None) is not None):
+                neuron_ids_lists.append(np.asarray(a_dec.neuron_IDs, dtype=int))
+        ## END for a_name in decoder_names_list...
+
+        all_union_ids: NDArray = np.unique(np.concatenate(neuron_ids_lists)) if (len(neuron_ids_lists) > 0) else np.zeros((0,), dtype=int)
+        unit_rgba_map: Dict[int, NDArray] = {}
+        if len(all_union_ids) > 1:
+            try:
+                from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.SpikeRasters import build_shared_sorted_neuron_color_maps
+                _, _raw_color_map = build_shared_sorted_neuron_color_maps([all_union_ids], return_255_array=False)
+                for aclu_id, raw_rgba in _raw_color_map.items():
+                    rgba_arr = np.clip(np.asarray(raw_rgba, dtype=float).reshape(-1)[:4], 0.0, 1.0)
+                    if len(rgba_arr) < 4:
+                        rgba_arr = np.array([rgba_arr[0], rgba_arr[1], rgba_arr[2], 0.92], dtype=float)
+                    else:
+                        rgba_arr = np.array([rgba_arr[0], rgba_arr[1], rgba_arr[2], 0.92], dtype=float)
+                    unit_rgba_map[int(aclu_id)] = rgba_arr
+                ## END for aclu_id, raw_rgba in _raw_color_map.items()...
+
+            except Exception:
+                unit_rgba_map = {}
+        if (len(unit_rgba_map) == 0) and (len(all_union_ids) > 0):
+            fallback_cmap = plt.get_cmap('turbo')
+            denom: float = float(max(1, len(all_union_ids) - 1))
+            for idx_u, aclu_id in enumerate(all_union_ids):
+                c_rgba = fallback_cmap(float(idx_u) / denom if (len(all_union_ids) > 1) else 0.5)
+                unit_rgba_map[int(aclu_id)] = np.array([c_rgba[0], c_rgba[1], c_rgba[2], 0.92], dtype=float)
+            ## END for idx_u, aclu_id in enumerate(all_union_ids)...
+
+        spk_time_col: str = spikes_df_in.spikes.time_variable_name if ((spikes_df_in is not None) and (len(spikes_df_in) > 0)) else 't_rel_seconds'
+        if (spikes_df_in is not None) and (len(spikes_df_in) > 0) and (spk_time_col in spikes_df_in.columns) and ('aclu' in spikes_df_in.columns):
+            all_spk_t = spikes_df_in[spk_time_col].to_numpy(dtype=float, copy=False)
+            all_spk_aclu = spikes_df_in['aclu'].to_numpy(dtype=int, copy=False)
+            time_sort_idx = np.argsort(all_spk_t, kind='mergesort')
+            all_spk_t = all_spk_t[time_sort_idx]
+            all_spk_aclu = all_spk_aclu[time_sort_idx]
+        else:
+            all_spk_t = np.zeros((0,), dtype=float)
+            all_spk_aclu = np.zeros((0,), dtype=int)
+
+        prepared_dict: Dict[str, Dict[str, Any]] = {}
+        for a_name in decoder_names_list:
+            a_dec = decoders_map.get(a_name, None)
+            if (a_dec is None) or is_clusterless_position_decoder(a_dec) or (getattr(a_dec, 'neuron_IDs', None) is None):
+                prepared_dict[a_name] = dict(sorted_neuron_ids=np.zeros((0,), dtype=int), n_cells=0, spk_t=np.zeros((0,), dtype=float), spk_y=np.zeros((0,), dtype=float), spk_rgba=np.zeros((0, 4), dtype=float))
+                continue
+            dec_ids = np.asarray(a_dec.neuron_IDs, dtype=int)
+            peak_coms = np.asarray(a_dec.pf.ratemap.peak_tuning_curve_center_of_masses, dtype=float)
+            sort_idx = np.argsort(peak_coms, kind='mergesort')
+            sorted_ids = dec_ids[sort_idx]
+            n_cells: int = int(len(sorted_ids))
+            if (n_cells == 0) or (len(all_spk_t) == 0):
+                prepared_dict[a_name] = dict(sorted_neuron_ids=sorted_ids, n_cells=n_cells, spk_t=np.zeros((0,), dtype=float), spk_y=np.zeros((0,), dtype=float), spk_rgba=np.zeros((0, 4), dtype=float))
+                continue
+            in_dec_mask = np.isin(all_spk_aclu, sorted_ids)
+            dec_t = all_spk_t[in_dec_mask]
+            dec_aclu = all_spk_aclu[in_dec_mask]
+            aclu_to_y = {int(aclu_id): float(y_i) for y_i, aclu_id in enumerate(sorted_ids)}
+            dec_y = np.array([aclu_to_y[int(a)] for a in dec_aclu], dtype=float) if (len(dec_aclu) > 0) else np.zeros((0,), dtype=float)
+            default_rgba = np.array([0.85, 0.85, 0.85, 0.90], dtype=float)
+            dec_rgba = np.vstack([unit_rgba_map.get(int(a), default_rgba) for a in dec_aclu]) if (len(dec_aclu) > 0) else np.zeros((0, 4), dtype=float)
+            prepared_dict[a_name] = dict(sorted_neuron_ids=sorted_ids, n_cells=n_cells, spk_t=dec_t, spk_y=dec_y, spk_rgba=dec_rgba)
+        ## END for a_name in decoder_names_list...
+
+        return prepared_dict
+
+    def _subfn_resolve_shuffle_significance(pipeline_obj, pbe_starts: NDArray, shuffle_z_thresh: float, decoder_names_list: List[str]) -> Tuple[NDArray, bool]:
+        """Join PBE starts to SequenceBased EpochScoreShuffle z-columns; return boolean significance mask."""
+        n_ev: int = int(len(pbe_starts))
+        is_sig = np.zeros((n_ev,), dtype=bool)
+        if n_ev == 0:
+            return is_sig, False
+        try:
+            seq_results = pipeline_obj.global_computation_results.computed_data.get('SequenceBased', None)
+            shuffle_obj = getattr(seq_results, 'ripple_score_shuffle', None) if (seq_results is not None) else None
+            if shuffle_obj is None:
+                print('WARN: SequenceBased.ripple_score_shuffle unavailable; skipping shuffle-significance green borders.', flush=True)
+                return is_sig, False
+            shuffle_df, _ = shuffle_obj.build_all_shuffles_dataframes(decoder_names=list(decoder_names_list))
+            if (shuffle_df is None) or (len(shuffle_df) == 0) or ('start' not in shuffle_df.columns):
+                print('WARN: shuffle DF empty / missing start; skipping significance borders.', flush=True)
+                return is_sig, False
+            z_col_candidates: List[str] = [f'wcorr_z_{dn}' for dn in decoder_names_list] + ['wcorr_z_long', 'wcorr_z_short', 'best_overall_wcorr_z']
+            z_cols_present: List[str] = [c for c in z_col_candidates if c in shuffle_df.columns]
+            if len(z_cols_present) == 0:
+                print(f'WARN: no wcorr_z columns found in shuffle DF (cols sample={list(shuffle_df.columns)[:20]}); skipping significance borders.', flush=True)
+                return is_sig, False
+            shuf_starts = pd.to_numeric(shuffle_df['start'], errors='coerce').to_numpy(dtype=float)
+            z_mat = shuffle_df[z_cols_present].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+            abs_z_max = np.nanmax(np.abs(z_mat), axis=1)
+            for ei, st in enumerate(pbe_starts):
+                if not np.isfinite(st):
+                    continue
+                match_idx = np.where(np.isfinite(shuf_starts) & (np.abs(shuf_starts - float(st)) <= 0.01))[0]
+                if len(match_idx) == 0:
+                    continue
+                is_sig[ei] = bool(np.any(np.isfinite(abs_z_max[match_idx]) & (abs_z_max[match_idx] >= float(shuffle_z_thresh))))
+            ## END for ei, st in enumerate(pbe_starts)...
+
+            return is_sig, True
+        except Exception as sig_err:
+            print(f'WARN: shuffle significance resolve failed ({sig_err}); skipping green borders.', flush=True)
+            return np.zeros((n_ev,), dtype=bool), False
+
+    def _subfn_stack_pseudo2d_raw(p_x_given_n: NDArray) -> NDArray:
+        """Stack `(n_x, 4, T)` raw pseudo2D posterior into `(4*n_x, T)` for imshow."""
+        arr = np.asarray(p_x_given_n, dtype=float)
+        if arr.ndim == 2:
+            return arr
+        if arr.ndim != 3:
+            raise ValueError(f'expected pseudo2D p_x_given_n ndim 2 or 3, got shape={np.shape(arr)}')
+        ## Prefer (n_x, n_ctx, T); fall back to (n_x, T, n_ctx):
+        if arr.shape[1] == 4:
+            n_x, n_ctx, n_t = arr.shape
+            return np.concatenate([arr[:, ci, :] for ci in range(n_ctx)], axis=0)
+        if arr.shape[2] == 4:
+            n_x, n_t, n_ctx = arr.shape
+            return np.concatenate([arr[:, :, ci] for ci in range(n_ctx)], axis=0)
+        raise ValueError(f'cannot locate context axis of size 4 in shape={np.shape(arr)}')
+
+    def _subfn_build_display_bin_axis(n_bins_per_event: NDArray, gap_display_units: float) -> Tuple[NDArray, NDArray, float]:
+        """Cumulative display-x `[x0, x1)` per event in bin-index units; returns (x0s, x1s, total_span)."""
+        n_ev: int = int(len(n_bins_per_event))
+        x0s = np.zeros((n_ev,), dtype=float)
+        x1s = np.zeros((n_ev,), dtype=float)
+        cursor: float = 0.0
+        for ei in range(n_ev):
+            n_b = int(max(0, int(n_bins_per_event[ei])))
+            x0s[ei] = cursor
+            x1s[ei] = cursor + float(max(n_b, 1))
+            cursor = float(x1s[ei]) + float(gap_display_units)
+        ## END for ei in range(n_ev)...
+
+        total_span: float = float(x1s[-1]) if (n_ev > 0) else 1.0
+        return x0s, x1s, total_span
+
+    def _subfn_map_spikes_to_display_x(spk_t: NDArray, spk_y: NDArray, spk_rgba: NDArray, event_t0: float, event_t1: float, display_x0: float, display_x1: float) -> Tuple[NDArray, NDArray, NDArray]:
+        """Map wall-clock spikes inside `[event_t0, event_t1]` into display-x `[display_x0, display_x1]`."""
+        if (len(spk_t) == 0) or (not np.isfinite(event_t0)) or (not np.isfinite(event_t1)) or (event_t1 <= event_t0):
+            return np.zeros((0,), dtype=float), np.zeros((0,), dtype=float), np.zeros((0, 4), dtype=float)
+        s0 = int(np.searchsorted(spk_t, event_t0, side='left'))
+        s1 = int(np.searchsorted(spk_t, event_t1, side='right'))
+        if s1 <= s0:
+            return np.zeros((0,), dtype=float), np.zeros((0,), dtype=float), np.zeros((0, 4), dtype=float)
+        sub_t = spk_t[s0:s1]
+        frac = (sub_t - float(event_t0)) / max(float(event_t1) - float(event_t0), 1e-9)
+        disp_x = float(display_x0) + frac * (float(display_x1) - float(display_x0))
+        return disp_x, spk_y[s0:s1], spk_rgba[s0:s1]
+
+    def _subfn_extract_1d_posterior_mat(dec_res: DecodedFilterEpochsResult, epoch_idx: int) -> NDArray:
+        """Extract `(n_pos, n_t)` posterior for one epoch from a 1D DecodedFilterEpochsResult."""
+        if hasattr(dec_res, 'marginal_x_list') and (dec_res.marginal_x_list is not None) and (epoch_idx < len(dec_res.marginal_x_list)):
+            marg_x = dec_res.marginal_x_list[epoch_idx]
+            return np.asarray(marg_x.p_x_given_n if hasattr(marg_x, 'p_x_given_n') else marg_x['p_x_given_n'], dtype=float)
+        p_list = getattr(dec_res, 'p_x_given_n_list', None)
+        if (p_list is not None) and (epoch_idx < len(p_list)):
+            arr = np.asarray(p_list[epoch_idx], dtype=float)
+            if arr.ndim == 3:
+                arr = np.squeeze(arr)
+            return arr
+        return np.zeros((1, 0), dtype=float)
+
+    def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int) -> Image.Image:
+        """Render contiguous event indices `[event_i0, event_i1)` across all 10 tracks into one Agg PIL image."""
+        is_first_chunk: bool = (chunk_idx == 0)
+        is_last_chunk: bool = (chunk_idx == (total_chunks - 1))
+        chunk_x0: float = float(display_x0s[event_i0]) if (event_i1 > event_i0) else 0.0
+        chunk_x1: float = float(display_x1s[event_i1 - 1]) if (event_i1 > event_i0) else 1.0
+        data_w_in: float = max((chunk_x1 - chunk_x0) * inches_per_bin, 1.5)
+        left_pad_in: float = 1.35 if is_first_chunk else 0.0
+        right_pad_in: float = 0.30 if is_last_chunk else 0.0
+        fig_w_in: float = left_pad_in + data_w_in + right_pad_in
+        fig_h_in: float = float(figsize_height)
+
+        fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=int(dpi), facecolor='white')
+        gs_height_ratios = [
+            2.2, 1.5, 0.32,
+            2.2, 1.5, 0.32,
+            2.2, 1.5, 0.32,
+            2.2, 1.5, 0.28,
+            2.6, 0.14,
+            1.1,
+        ]
+        slot_raw: int = 12
+        slot_marg: int = 14
+        gs_left_frac: float = left_pad_in / fig_w_in
+        gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
+        gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
+                      left=gs_left_frac, right=gs_right_frac, top=0.952, bottom=0.048)
+
+        axes_for_borders: List[Any] = []
+        for dec_i, a_name in enumerate(decoder_names):
+            slot_post: int = dec_i * 3
+            slot_rast: int = slot_post + 1
+            ax_post = fig.add_subplot(gs[slot_post, 0])
+            ax_rast = fig.add_subplot(gs[slot_rast, 0])
+            ax_post.set_facecolor('black')
+            ax_rast.set_facecolor(raster_bg_color)
+            axes_for_borders.extend([ax_post, ax_rast])
+
+            xbin_d: NDArray = decoder_xbins[a_name]
+            post_ylim = (float(xbin_d[0]), float(xbin_d[-1]))
+            rast_info = sorted_rasters_data[a_name]
+            n_cells_d: int = int(rast_info['n_cells'])
+            rast_ylim = (-0.5, float(max(n_cells_d, 1)) - 0.5)
+
+            for ei in range(event_i0, event_i1):
+                dx0 = float(display_x0s[ei])
+                dx1 = float(display_x1s[ei])
+                post_mat = per_event_1d_posteriors[a_name][ei]
+                if (post_mat is not None) and (np.size(post_mat) > 0) and (post_mat.shape[1] > 0):
+                    ax_post.imshow(post_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, post_ylim[0], post_ylim[1]), animated=False, zorder=2.0)
+                ev_t0 = float(pbe_epochs_df['start'].iloc[ei])
+                ev_t1 = float(pbe_epochs_df['stop'].iloc[ei])
+                disp_spk_x, disp_spk_y, disp_spk_rgba = _subfn_map_spikes_to_display_x(rast_info['spk_t'], rast_info['spk_y'], rast_info['spk_rgba'], ev_t0, ev_t1, dx0, dx1)
+                if len(disp_spk_x) > 0:
+                    segs = np.empty((len(disp_spk_x), 2, 2), dtype=float)
+                    segs[:, 0, 0] = disp_spk_x
+                    segs[:, 1, 0] = disp_spk_x
+                    segs[:, 0, 1] = disp_spk_y - 0.42
+                    segs[:, 1, 1] = disp_spk_y + 0.42
+                    ax_rast.add_collection(LineCollection(segs, colors=disp_spk_rgba, linewidths=0.72, zorder=5.0))
+            ## END for ei in range(event_i0, event_i1)...
+
+            ax_post.set_xlim(chunk_x0, chunk_x1)
+            ax_post.set_ylim(*post_ylim)
+            ax_rast.set_xlim(chunk_x0, chunk_x1)
+            ax_rast.set_ylim(*rast_ylim)
+            ax_post.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            ax_rast.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            if is_first_chunk:
+                pub_dec_label: str = _subfn_format_publication_decoder_label(a_name)
+                ax_post.set_ylabel(f'{pub_dec_label}\nPos. (cm)', fontsize=8.0, fontweight='bold')
+                ax_post.tick_params(axis='y', labelsize=6.5)
+                ax_rast.set_ylabel(f'{pub_dec_label}\nUnits ({n_cells_d})', fontsize=7.0)
+                ax_rast.tick_params(axis='y', labelsize=6.0)
+            else:
+                ax_post.tick_params(axis='y', left=False, labelleft=False)
+                ax_rast.tick_params(axis='y', left=False, labelleft=False)
+                ax_post.spines['left'].set_visible(False)
+                ax_rast.spines['left'].set_visible(False)
+            if not is_last_chunk:
+                ax_post.spines['right'].set_visible(False)
+                ax_rast.spines['right'].set_visible(False)
+        ## END for dec_i, a_name in enumerate(decoder_names)...
+
+        ax_raw = fig.add_subplot(gs[slot_raw, 0])
+        ax_raw.set_facecolor('black')
+        axes_for_borders.append(ax_raw)
+        n_x_ref: int = int(max(1, int(pseudo2d_n_x)))
+        raw_ylim = (0.0, float(4 * n_x_ref))
+        for ei in range(event_i0, event_i1):
+            dx0 = float(display_x0s[ei])
+            dx1 = float(display_x1s[ei])
+            raw_mat = per_event_pseudo2d_raw[ei]
+            if (raw_mat is not None) and (np.size(raw_mat) > 0) and (raw_mat.shape[1] > 0):
+                ax_raw.imshow(raw_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, 0.0, float(raw_mat.shape[0])), animated=False, zorder=2.0)
+                for ci in range(1, 4):
+                    ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
+        ## END for ei in range(event_i0, event_i1)...
+
+        ax_raw.set_xlim(chunk_x0, chunk_x1)
+        ax_raw.set_ylim(*raw_ylim)
+        ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+        if is_first_chunk:
+            ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7.5, fontweight='bold')
+            try:
+                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=['long_LR', 'long_RL', 'short_LR', 'short_RL'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True)
+            except Exception:
+                ax_raw.set_yticks([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref])
+                ax_raw.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5)
+        else:
+            ax_raw.tick_params(axis='y', left=False, labelleft=False)
+            ax_raw.spines['left'].set_visible(False)
+        if not is_last_chunk:
+            ax_raw.spines['right'].set_visible(False)
+
+        ax_marg = fig.add_subplot(gs[slot_marg, 0])
+        ax_marg.set_facecolor('white')
+        axes_for_borders.append(ax_marg)
+        for ei in range(event_i0, event_i1):
+            dx0 = float(display_x0s[ei])
+            dx1 = float(display_x1s[ei])
+            marg_mat = per_event_context_marginals[ei]
+            if (marg_mat is not None) and (np.size(marg_mat) > 0) and (marg_mat.shape[1] > 0):
+                ax_marg.imshow(marg_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=context_cmap, vmin=0.0, vmax=1.0, extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0)
+        ## END for ei in range(event_i0, event_i1)...
+
+        for yi in (1.0, 2.0, 3.0):
+            ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
+        ## END for yi in (1.0, 2.0, 3.0)...
+
+        ax_marg.set_xlim(chunk_x0, chunk_x1)
+        ax_marg.set_ylim(0.0, 4.0)
+        ax_marg.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+        if is_first_chunk:
+            ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7.5, fontweight='bold')
+            ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
+            ax_marg.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5, fontweight='bold')
+            ax_marg.set_xlabel('PBE display bins (fixed px/bin; events concatenated)', fontsize=8.0, fontweight='bold', loc='left')
+            fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D raw/marginals ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
+        else:
+            ax_marg.tick_params(axis='y', left=False, labelleft=False)
+            ax_marg.spines['left'].set_visible(False)
+        if not is_last_chunk:
+            ax_marg.spines['right'].set_visible(False)
+
+        ## Limegreen full-column borders for shuffle-significant events in this chunk:
+        for ei in range(event_i0, event_i1):
+            if not bool(is_shuffle_significant[ei]):
+                continue
+            dx0 = float(display_x0s[ei])
+            dx1 = float(display_x1s[ei])
+            for ax in axes_for_borders:
+                y0, y1 = ax.get_ylim()
+                ypad = 0.01 * abs(y1 - y0)
+                ax.add_patch(Rectangle((dx0, min(y0, y1) + ypad), max(dx1 - dx0, 1e-6), max(abs(y1 - y0) - (2.0 * ypad), 1e-6), fill=False, edgecolor='limegreen', linewidth=2.0, zorder=30.0, clip_on=True))
+            ## END for ax in axes_for_borders...
+
+        ## END for ei in range(event_i0, event_i1)...
+
+        buf = io.BytesIO()
+        fig.savefig(buf, format='png', dpi=int(dpi), facecolor=fig.get_facecolor(), edgecolor='none')
+        plt.close(fig)
+        buf.seek(0)
+        return Image.open(buf).convert('RGBA')
+
+    try:
+        assert self.collected_outputs_path.exists(), f"collected_outputs_path: '{self.collected_outputs_path}' does not exist!"
+        global_computation_results = curr_active_pipeline.global_computation_results
+
+        missing_prereqs: List[str] = []
+        if 'DirectionalLaps' not in global_computation_results.computed_data:
+            missing_prereqs.append('split_to_directional_laps')
+        if 'DirectionalMergedDecoders' not in global_computation_results.computed_data:
+            missing_prereqs.append('merged_directional_placefields')
+        if len(missing_prereqs) > 0:
+            print(f'\tcomputing missing global prerequisites: {missing_prereqs}', flush=True)
+            curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=missing_prereqs, enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+
+        _requested_tt: Dict[str, Any] = {
+            'laps_decoding_time_bin_size': float(active_ripple_decoding_time_bin_size),
+            'should_filter_inactive_bins_before_split': bool(should_filter_inactive_bins_before_split),
+            'min_num_spikes_per_bin_to_be_considered_active': int(min_num_spikes_per_bin_to_be_considered_active),
+            'min_num_unique_active_neurons_per_time_bin': min_num_unique_active_neurons_per_time_bin,
+        }
+        if train_test_full_lap is not None:
+            _requested_tt['train_test_full_lap'] = bool(train_test_full_lap)
+        _needs_tt_recompute, _tt_comp_kwargs = TrainTestLapsSplitting.resolve_needs_train_test_split_recompute(curr_active_pipeline, requested=_requested_tt)
+        if _needs_tt_recompute or ('TrainTestSplit' not in global_computation_results.computed_data):
+            print(f'\trecomputing directional_train_test_split (needs_recompute={_needs_tt_recompute}, kwargs={_tt_comp_kwargs})', flush=True)
+            try:
+                curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_train_test_split'], computation_kwargs_list=[dict(_tt_comp_kwargs)], enabled_filter_names=None, fail_on_exception=False, debug_print=False)
+            except Exception as tt_err:
+                print(f'WARN: directional_train_test_split recompute failed: {tt_err}', flush=True)
+
+        rank_order_results = global_computation_results.computed_data.get('RankOrder', None)
+        if rank_order_results is not None:
+            minimum_inclusion_fr_Hz: float = rank_order_results.minimum_inclusion_fr_Hz
+            included_qclu_values: List[int] = rank_order_results.included_qclu_values
+        else:
+            minimum_inclusion_fr_Hz = global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
+            included_qclu_values = global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values
+
+        directional_laps_results = global_computation_results.computed_data['DirectionalLaps']
+        track_templates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+        tmpl_decoders_dict: Dict[str, BasePositionDecoder] = track_templates.get_decoders_dict()
+        decoder_names: List[str] = list(TrackTemplates.get_decoder_names())
+
+        train_test_split_result = global_computation_results.computed_data.get('TrainTestSplit', None)
+        active_decoders_dict: Optional[Dict[str, BasePositionDecoder]] = None
+        used_heldout_train_decoders: bool = False
+        if (train_test_split_result is not None) and (train_test_split_result.train_lap_specific_pf1D_Decoder_dict is not None) and (len(train_test_split_result.train_lap_specific_pf1D_Decoder_dict) > 0):
+            heldout_raw = train_test_split_result.train_lap_specific_pf1D_Decoder_dict
+            if curr_active_pipeline.is_kdiba_session():
+                cleaned_heldout: Dict[str, BasePositionDecoder] = {}
+                for dec_name, a_dec in heldout_raw.items():
+                    if (dec_name in tmpl_decoders_dict) and (a_dec is not None) and (getattr(a_dec, 'neuron_IDs', None) is not None) and (getattr(tmpl_decoders_dict[dec_name], 'neuron_IDs', None) is not None):
+                        allowed_ids = np.asarray(tmpl_decoders_dict[dec_name].neuron_IDs)
+                        curr_ids = np.asarray(a_dec.neuron_IDs)
+                        keep_ids = allowed_ids[np.isin(allowed_ids, curr_ids)]
+                        if not np.array_equal(curr_ids, keep_ids):
+                            a_dec = a_dec.get_by_id(keep_ids)
+                    cleaned_heldout[dec_name] = a_dec
+                ## END for dec_name, a_dec in heldout_raw.items()...
+
+                active_decoders_dict = cleaned_heldout
+            else:
+                active_decoders_dict = dict(heldout_raw)
+            used_heldout_train_decoders = True
+        else:
+            print('WARN: held-out TrainTestSplit decoders unavailable; falling back to TrackTemplates.get_decoders_dict() for PBE concat export', flush=True)
+            active_decoders_dict = dict(tmpl_decoders_dict)
+
+        long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
+        if curr_active_pipeline.is_kdiba_session():
+            t_start, t_delta, t_end = curr_active_pipeline.find_LongShortDelta_times()
+        else:
+            global_pos_df: pd.DataFrame = deepcopy(curr_active_pipeline.filtered_sessions[global_epoch_name].position.to_dataframe())
+            t_start = float(np.nanmin(global_pos_df['t'].to_numpy(dtype=float)))
+            t_end = float(np.nanmax(global_pos_df['t'].to_numpy(dtype=float)))
+        t_start = float(t_start)
+        t_end = float(t_end)
+
+        directional_merged_decoders_result = global_computation_results.computed_data['DirectionalMergedDecoders']
+        pbe_epochs_df, resolved_pbe_source = _subfn_build_pbe_epochs_df(curr_active_pipeline, global_epoch_name_str=global_epoch_name, t_bound_start=t_start, t_bound_end=t_end, preferred_source=pbe_epochs_source, merged_decoders_res=directional_merged_decoders_result)
+        ## Drop PBEs shorter than one decoding bin:
+        if len(pbe_epochs_df) > 0:
+            pbe_epochs_df = pbe_epochs_df[pbe_epochs_df['duration'] > float(active_ripple_decoding_time_bin_size)].reset_index(drop=True)
+        n_total_pbes: int = int(len(pbe_epochs_df))
+        if n_total_pbes == 0:
+            raise ValueError(f'No PBE epochs found (source={resolved_pbe_source}) after duration filter for session export.')
+
+        global_spikes_df: pd.DataFrame = deepcopy(get_proper_global_spikes_df(curr_active_pipeline, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values))
+        sorted_rasters_data: Dict[str, Dict[str, Any]] = _subfn_prepare_decoder_sorted_spikes(decoders_map=active_decoders_dict, decoder_names_list=decoder_names, spikes_df_in=global_spikes_df)
+
+        pbe_filter_epochs = ensure_Epoch(pbe_epochs_df[['start', 'stop']].copy())
+        eff_tbin: float = float(active_ripple_decoding_time_bin_size)
+        print(f'\tdecoding {n_total_pbes} PBEs across 4 1D decoders + pseudo2D at dt={eff_tbin}s (heldout={used_heldout_train_decoders}, source={resolved_pbe_source})...', flush=True)
+
+        ## Always decode on the resolved PBE epoch set so posterior indices, rasters, and significance joins share the same start/stop order:
+        decoder_1d_results: Dict[str, DecodedFilterEpochsResult] = {}
+        for a_name in decoder_names:
+            a_decoder = active_decoders_dict[a_name]
+            dec_spikes_arg = None if is_clusterless_position_decoder(a_decoder) else deepcopy(global_spikes_df)
+            decoder_1d_results[a_name] = a_decoder.decode_specific_epochs(spikes_df=dec_spikes_arg, filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+        ## END for a_name in decoder_names...
+
+        pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
+        pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+
+        context_marginal_containers = DirectionalPseudo2DDecodersResult.build_non_marginalized_raw_posteriors(pseudo2d_result)
+
+        decoder_xbins: Dict[str, NDArray] = {}
+        for a_name in decoder_names:
+            a_dec = active_decoders_dict[a_name]
+            decoder_xbins[a_name] = np.asarray(a_dec.xbin if (getattr(a_dec, 'xbin', None) is not None) else tmpl_decoders_dict[a_name].xbin, dtype=float).reshape(-1)
+        ## END for a_name in decoder_names...
+
+        per_event_1d_posteriors: Dict[str, List[Optional[NDArray]]] = {dn: [] for dn in decoder_names}
+        per_event_n_bins: List[int] = []
+        per_event_pseudo2d_raw: List[Optional[NDArray]] = []
+        per_event_context_marginals: List[Optional[NDArray]] = []
+        pseudo2d_n_x: int = int(decoder_xbins[decoder_names[0]].size - 1) if (len(decoder_xbins[decoder_names[0]]) > 1) else 1
+
+        for ei in range(n_total_pbes):
+            n_bins_ei: int = 0
+            for a_name in decoder_names:
+                post_mat = _subfn_extract_1d_posterior_mat(decoder_1d_results[a_name], ei)
+                per_event_1d_posteriors[a_name].append(post_mat)
+                if post_mat is not None:
+                    n_bins_ei = max(n_bins_ei, int(post_mat.shape[1]) if (post_mat.ndim >= 2) else 0)
+            ## END for a_name in decoder_names...
+
+            raw_px = None
+            if (pseudo2d_result.p_x_given_n_list is not None) and (ei < len(pseudo2d_result.p_x_given_n_list)):
+                try:
+                    raw_px = _subfn_stack_pseudo2d_raw(pseudo2d_result.p_x_given_n_list[ei])
+                    pseudo2d_n_x = max(1, int(raw_px.shape[0] // 4))
+                    n_bins_ei = max(n_bins_ei, int(raw_px.shape[1]))
+                except Exception as raw_err:
+                    if debug_print:
+                        print(f'WARN: pseudo2D raw stack failed for epoch {ei}: {raw_err}', flush=True)
+                    raw_px = None
+            per_event_pseudo2d_raw.append(raw_px)
+
+            marg_mat = None
+            if ei < len(context_marginal_containers):
+                cont = context_marginal_containers[ei]
+                marg_arr = np.asarray(cont.p_x_given_n if hasattr(cont, 'p_x_given_n') else cont['p_x_given_n'], dtype=float)
+                if marg_arr.ndim == 1:
+                    marg_arr = marg_arr.reshape(-1, 1)
+                if marg_arr.shape[0] != 4 and marg_arr.shape[1] == 4:
+                    marg_arr = marg_arr.T
+                marg_mat = marg_arr
+                n_bins_ei = max(n_bins_ei, int(marg_mat.shape[1]))
+            per_event_context_marginals.append(marg_mat)
+            per_event_n_bins.append(int(max(n_bins_ei, 1)))
+        ## END for ei in range(n_total_pbes)...
+
+        n_bins_arr = np.asarray(per_event_n_bins, dtype=int)
+        gap_display_units: float = float(event_gap_px) / float(max(px_per_bin, 1))
+        display_x0s, display_x1s, total_display_span = _subfn_build_display_bin_axis(n_bins_arr, gap_display_units=gap_display_units)
+        inches_per_bin: float = float(px_per_bin) / float(dpi)
+
+        pbe_starts = pbe_epochs_df['start'].to_numpy(dtype=float)
+        is_shuffle_significant, shuffle_significance_available = _subfn_resolve_shuffle_significance(curr_active_pipeline, pbe_starts=pbe_starts, shuffle_z_thresh=float(shuffle_z_threshold), decoder_names_list=decoder_names)
+        n_significant_pbes: int = int(np.sum(is_shuffle_significant))
+
+        posterior_cmap = get_heatmap_cmap(cmap=posterior_cmap_name, bad_color='black', under_color='black', over_color='white')
+        if context_cmap_name == 'Oranges':
+            _vivid_oranges_base = LinearSegmentedColormap.from_list('Oranges_vivid', plt.get_cmap('Oranges')(np.linspace(0.0, 0.82, 256)))
+            context_cmap = get_heatmap_cmap(cmap=_vivid_oranges_base, bad_color='black', under_color='white', over_color='#d94801')
+        else:
+            context_cmap = get_heatmap_cmap(cmap=context_cmap_name, bad_color='black', under_color='white', over_color='white')
+
+        ## Chunk by cumulative display width (px):
+        total_width_px: float = total_display_span * float(px_per_bin)
+        eff_max_chunk_px: int = max(2000, min(int(max_chunk_width_px), 60000))
+        chunk_event_ranges: List[Tuple[int, int]] = []
+        ei0 = 0
+        while ei0 < n_total_pbes:
+            ei1 = ei0
+            chunk_span = 0.0
+            while ei1 < n_total_pbes:
+                next_span = float(display_x1s[ei1] - display_x0s[ei0]) * float(px_per_bin)
+                if (ei1 > ei0) and (next_span > float(eff_max_chunk_px)):
+                    break
+                chunk_span = next_span
+                ei1 += 1
+                if chunk_span >= float(eff_max_chunk_px):
+                    break
+            ## END while ei1 < n_total_pbes...
+
+            if ei1 <= ei0:
+                ei1 = ei0 + 1
+            chunk_event_ranges.append((ei0, ei1))
+            ei0 = ei1
+        ## END while ei0 < n_total_pbes...
+
+        n_chunks: int = int(len(chunk_event_ranges))
+        _sess_ctx = curr_active_pipeline.get_session_context()
+        animal_exper_session: str = '_'.join([str(v) for v in _sess_ctx.to_dict(subset_includelist=['animal', 'exper_name', 'session_name']).values() if v is not None])
+        if len(animal_exper_session.strip()) == 0:
+            animal_exper_session = str(curr_active_pipeline.session_name)
+        extra_suffix_str: str = f"_{'_'.join([str(s) for s in export_filename_extra_suffix_parts if s])}" if export_filename_extra_suffix_parts else ''
+        pos_ms_tok: int = int(round(eff_tbin * 1000.0))
+        if combined_image_basename is None:
+            combined_image_basename = f'{self.BATCH_DATE_TO_USE}-{animal_exper_session}{extra_suffix_str}_tbin_{pos_ms_tok}ms_pbe_4decoder_pseudo2D_concat'
+
+        output_dir: Path = self.collected_outputs_path.resolve().joinpath('pbe_4decoder_pseudo2D_concat')
+        output_dir.mkdir(parents=True, exist_ok=True)
+        out_path: Path = output_dir.joinpath(f'{combined_image_basename}.png')
+
+        chunk_imgs: List[Image.Image] = []
+        for chunk_i, (c_i0, c_i1) in enumerate(chunk_event_ranges):
+            if debug_print or (n_chunks > 1):
+                print(f'\trendering chunk {chunk_i + 1}/{n_chunks}: events [{c_i0}, {c_i1})...', flush=True)
+            chunk_imgs.append(_subfn_render_event_chunk_figure(chunk_idx=chunk_i, total_chunks=n_chunks, event_i0=c_i0, event_i1=c_i1))
+        ## END for chunk_i, (c_i0, c_i1) in enumerate(chunk_event_ranges)...
+
+        combined_img: Image.Image = chunk_imgs[0] if (len(chunk_imgs) == 1) else horizontal_image_stack(chunk_imgs, padding=0)
+        final_rgb_img: Image.Image = combined_img.convert('RGB')
+        final_rgb_img.save(out_path, format='PNG', compress_level=4)
+        img_w_px, img_h_px = final_rgb_img.size
+        plt.close('all')
+
+        callback_outputs.update(dict(
+            out_path=out_path,
+            output_dir=output_dir,
+            n_chunks=int(n_chunks),
+            n_pbes=int(n_total_pbes),
+            n_significant_pbes=int(n_significant_pbes),
+            pbe_source=str(resolved_pbe_source),
+            image_size_px=(int(img_w_px), int(img_h_px)),
+            used_heldout_train_decoders=bool(used_heldout_train_decoders),
+            shuffle_significance_available=bool(shuffle_significance_available),
+        ))
+        print(f'\tsaved PBE 4-decoder concat figure ({img_w_px}x{img_h_px} px, {n_chunks} chunk(s), {n_total_pbes} PBEs, {n_significant_pbes} sig [{resolved_pbe_source}]) -> {out_path.resolve().as_uri()}', flush=True)
+    except Exception as e:
+        callback_outputs['error'] = str(e)
+        print(f'WARN: figures_export_pbe_4decoder_pseudo2D_concat_completion_function failed: {e}', flush=True)
+        print(traceback.format_exc(), flush=True)
+        if fail_on_exception_for_debugging or getattr(self, 'fail_on_exception', False):
+            raise
+    ## END try...
+
+    across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
+    return across_session_results_extended_dict
+
+
 @function_attributes(short_name=None, tags=['figure', 'batch', 'position', '2D', 'trajectory', 'time-gradient', 'Agg', 'shuffles-indep', 'pure'], input_requires=[], output_provides=['figures_export_2d_position_over_time_completion_function'], uses=['plot_2d_xy_position_over_time'], used_by=[], creation_date='2026-11-23 20:15', related_items=['figures_export_laps_correct_decoder_side_by_side_completion_function'])
 def figures_export_2d_position_over_time_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict, dpi: int = 150, max_points: Optional[int] = 50000, figsize=(10, 8), cmap: str = 'viridis', fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: maze-plane (x, y) trajectory colored by time → collected_outputs PNG."""
@@ -6436,6 +7159,7 @@ def MAIN_get_template_string(BATCH_DATE_TO_USE: str, collected_outputs_path:Path
                                     'figures_plot_generalized_decode_epochs_dict_and_export_results_completion_function': figures_plot_generalized_decode_epochs_dict_and_export_results_completion_function,
                                     'figures_export_laps_correct_decoder_side_by_side_completion_function': figures_export_laps_correct_decoder_side_by_side_completion_function,
                                     'figures_export_continuous_4decoder_rasters_and_context_completion_function': figures_export_continuous_4decoder_rasters_and_context_completion_function,
+                                    'figures_export_pbe_4decoder_pseudo2D_concat_completion_function': figures_export_pbe_4decoder_pseudo2D_concat_completion_function,
                                     'figures_export_2d_position_over_time_completion_function': figures_export_2d_position_over_time_completion_function,
                                     # 'generalized_export_figures_customizazble_completion_function': generalized_export_figures_customizazble_completion_function,
                                     'compute_and_export_bapun_train_test_decoder_error_distance_completion_function': compute_and_export_bapun_train_test_decoder_error_distance_completion_function,
