@@ -5586,10 +5586,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
                                                                       min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
-                                                                      px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 18.0, dpi: int = 150, max_chunk_width_px: int = 30000,
+                                                                      px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 20.0, dpi: int = 150, max_chunk_width_px: int = 30000,
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
-    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
+    """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative joint soft occupancy (seconds; P(x|t)=Σ_d P(x,d|t)), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5908,8 +5908,50 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             return arr
         return np.zeros((1, 0), dtype=float)
 
+    def _subfn_align_posterior_pos_rows(post_mat: NDArray, n_pos_target: int) -> NDArray:
+        """Crop/pad posterior rows to `n_pos_target` (pad with NaN at the end if short)."""
+        arr = np.asarray(post_mat, dtype=float)
+        if arr.ndim != 2:
+            return np.full((int(n_pos_target), 0), np.nan, dtype=float)
+        n_pos, n_t = int(arr.shape[0]), int(arr.shape[1])
+        if n_pos == int(n_pos_target):
+            return arr
+        out = np.full((int(n_pos_target), n_t), np.nan, dtype=float)
+        n_copy = int(min(n_pos, int(n_pos_target)))
+        if n_copy > 0:
+            out[:n_copy, :] = arr[:n_copy, :]
+        return out
+
+    def _subfn_event_joint_soft_occupancy_seconds(posts_by_decoder: Dict[str, Optional[NDArray]], decoder_names_list: List[str], time_bin_size: float, n_pos_target: int) -> Optional[NDArray]:
+        """Joint soft occupancy seconds `(n_pos, n_t)`: normalize stacked 1D posteriors to P(x,d|t), sum over d → P(x|t)*dt."""
+        mats: List[NDArray] = []
+        n_t_common: Optional[int] = None
+        for dn in decoder_names_list:
+            post_mat = posts_by_decoder.get(dn, None)
+            if (post_mat is None) or (np.size(post_mat) == 0):
+                return None
+            aligned = _subfn_align_posterior_pos_rows(post_mat, n_pos_target=int(n_pos_target))
+            if aligned.shape[1] <= 0:
+                return None
+            if n_t_common is None:
+                n_t_common = int(aligned.shape[1])
+            else:
+                n_t_common = int(min(n_t_common, int(aligned.shape[1])))
+            mats.append(aligned)
+        ## END for dn in decoder_names_list...
+
+        if (n_t_common is None) or (n_t_common <= 0) or (len(mats) != len(decoder_names_list)):
+            return None
+        stack = np.stack([m[:, :n_t_common] for m in mats], axis=0)  # (n_decoders, n_pos, n_t)
+        joint_denom = np.nansum(stack, axis=(0, 1), keepdims=True)
+        joint_denom = np.where(joint_denom == 0, np.nan, joint_denom)
+        joint = stack / joint_denom
+        p_x_given_t = np.nansum(joint, axis=0)  # (n_pos, n_t); Σ_d P(x,d|t)
+        p_x_given_t = np.where(np.isfinite(p_x_given_t), p_x_given_t, 0.0)
+        return p_x_given_t * float(time_bin_size)
+
     def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int) -> Image.Image:
-        """Render contiguous event indices `[event_i0, event_i1)` across all 10 tracks into one Agg PIL image."""
+        """Render contiguous event indices `[event_i0, event_i1)` across all tracks into one Agg PIL image."""
         is_first_chunk: bool = (chunk_idx == 0)
         is_last_chunk: bool = (chunk_idx == (total_chunks - 1))
         chunk_x0: float = float(display_x0s[event_i0]) if (event_i1 > event_i0) else 0.0
@@ -5927,10 +5969,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             2.2, 1.5, 0.32,
             2.2, 1.5, 0.28,
             2.6, 0.14,
-            1.1,
+            1.1, 0.14,
+            2.2,
         ]
         slot_raw: int = 12
         slot_marg: int = 14
+        slot_occ: int = 16
         gs_left_frac: float = left_pad_in / fig_w_in
         gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
         gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
@@ -6052,13 +6096,42 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7.5, fontweight='bold')
             ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
             ax_marg.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5, fontweight='bold')
-            ax_marg.set_xlabel('PBE display bins (fixed px/bin; events concatenated)', fontsize=8.0, fontweight='bold', loc='left')
-            fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D raw/marginals ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
+            fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D raw/marginals + cum soft occ ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
         else:
             ax_marg.tick_params(axis='y', left=False, labelleft=False)
             ax_marg.spines['left'].set_visible(False)
         if not is_last_chunk:
             ax_marg.spines['right'].set_visible(False)
+
+        ## Running-cumulative joint soft occupancy (seconds): Σ_d P(x,d|t)·dt accumulated left→right across concatenated PBEs:
+        ax_occ = fig.add_subplot(gs[slot_occ, 0])
+        ax_occ.set_facecolor('black')
+        axes_for_borders.append(ax_occ)
+        occ_xbin: NDArray = decoder_xbins[decoder_names[0]]
+        occ_ylim = (float(occ_xbin[0]), float(occ_xbin[-1]))
+        for ei in range(event_i0, event_i1):
+            dx0 = float(display_x0s[ei])
+            dx1 = float(display_x1s[ei])
+            cum_mat = per_event_cum_soft_occupancy_seconds[ei]
+            if (cum_mat is not None) and (np.size(cum_mat) > 0) and (cum_mat.shape[1] > 0):
+                ax_occ.imshow(cum_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=(dx0, dx1, occ_ylim[0], occ_ylim[1]), animated=False, zorder=2.0)
+        ## END for ei in range(event_i0, event_i1)...
+
+        ax_occ.set_xlim(chunk_x0, chunk_x1)
+        ax_occ.set_ylim(*occ_ylim)
+        if is_first_chunk:
+            ax_occ.set_ylabel('Cum. soft occ.\n(s; joint Σ_d)', fontsize=7.5, fontweight='bold')
+            ax_occ.tick_params(axis='y', labelsize=6.5)
+            ax_occ.set_xlabel('PBE display bins (fixed px/bin; events concatenated)', fontsize=8.0, fontweight='bold', loc='left')
+        else:
+            ax_occ.tick_params(axis='y', left=False, labelleft=False)
+            ax_occ.spines['left'].set_visible(False)
+            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+        if not is_last_chunk:
+            ax_occ.spines['right'].set_visible(False)
+            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+        else:
+            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
 
         ## Limegreen full-column borders for heuristic-shuffle-significant events in this chunk:
         for ei in range(event_i0, event_i1):
@@ -6266,6 +6339,36 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             per_event_n_bins.append(int(max(n_bins_ei, 1)))
         ## END for ei in range(n_total_pbes)...
 
+        ## Joint soft occupancy seconds per event, then running cumulative along concatenated PBE order:
+        occ_n_pos: int = int(max(1, int(decoder_xbins[decoder_names[0]].size - 1))) if (len(decoder_xbins[decoder_names[0]]) > 1) else 1
+        per_event_soft_occupancy_seconds: List[Optional[NDArray]] = []
+        per_event_cum_soft_occupancy_seconds: List[Optional[NDArray]] = []
+        running_occ: NDArray = np.zeros((occ_n_pos,), dtype=float)
+        occupancy_cum_vmax: float = 0.0
+        for ei in range(n_total_pbes):
+            posts_ei: Dict[str, Optional[NDArray]] = {dn: per_event_1d_posteriors[dn][ei] for dn in decoder_names}
+            soft_ei = _subfn_event_joint_soft_occupancy_seconds(posts_by_decoder=posts_ei, decoder_names_list=decoder_names, time_bin_size=eff_tbin, n_pos_target=occ_n_pos)
+            n_bins_disp_ei: int = int(per_event_n_bins[ei])
+            if (soft_ei is not None) and (np.size(soft_ei) > 0) and (soft_ei.shape[1] > 0) and (n_bins_disp_ei > 0):
+                if int(soft_ei.shape[1]) < n_bins_disp_ei:
+                    soft_ei = np.concatenate([soft_ei, np.zeros((occ_n_pos, n_bins_disp_ei - int(soft_ei.shape[1])), dtype=float)], axis=1)
+                elif int(soft_ei.shape[1]) > n_bins_disp_ei:
+                    soft_ei = soft_ei[:, :n_bins_disp_ei]
+            per_event_soft_occupancy_seconds.append(soft_ei)
+            if (soft_ei is None) or (np.size(soft_ei) == 0) or (soft_ei.shape[1] <= 0):
+                ## Carry forward a flat cumulative panel so green borders / gaps still align:
+                flat_cum = np.repeat(running_occ.reshape(-1, 1), int(max(n_bins_disp_ei, 1)), axis=1)
+                per_event_cum_soft_occupancy_seconds.append(flat_cum)
+                occupancy_cum_vmax = float(max(occupancy_cum_vmax, float(np.nanmax(flat_cum)) if np.size(flat_cum) > 0 else 0.0))
+                continue
+            cum_ei = running_occ.reshape(-1, 1) + np.nancumsum(np.where(np.isfinite(soft_ei), soft_ei, 0.0), axis=1)
+            per_event_cum_soft_occupancy_seconds.append(cum_ei)
+            running_occ = np.asarray(cum_ei[:, -1], dtype=float)
+            occupancy_cum_vmax = float(max(occupancy_cum_vmax, float(np.nanmax(cum_ei)) if np.size(cum_ei) > 0 else 0.0))
+        ## END for ei in range(n_total_pbes)...
+
+        print(f'\tjoint soft cum. occupancy track: n_pos={occ_n_pos}, final_total_s={float(np.nansum(running_occ)):.4f}, vmax_s={occupancy_cum_vmax:.4f}', flush=True)
+
         n_bins_arr = np.asarray(per_event_n_bins, dtype=int)
         gap_display_units: float = float(event_gap_px) / float(max(px_per_bin, 1))
         display_x0s, display_x1s, total_display_span = _subfn_build_display_bin_axis(n_bins_arr, gap_display_units=gap_display_units)
@@ -6294,6 +6397,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             context_cmap = get_heatmap_cmap(cmap=_vivid_oranges_base, bad_color='black', under_color='white', over_color='#d94801')
         else:
             context_cmap = get_heatmap_cmap(cmap=context_cmap_name, bad_color='black', under_color='white', over_color='white')
+        occupancy_cmap_name: str = str(kwargs.get('occupancy_cmap', 'magma'))
+        occupancy_cmap = get_heatmap_cmap(cmap=occupancy_cmap_name, bad_color='black', under_color='black', over_color='white')
 
         ## Chunk by cumulative display width (px):
         total_width_px: float = total_display_span * float(px_per_bin)
