@@ -1072,7 +1072,8 @@ def perform_add_vertical_track_bounds_lines(long_notable_x_platform_positions=No
 
 
 @function_attributes(short_name=None, tags=['grid_bin_bounds', 'matplotlib'], input_requires=[], output_provides=[], uses=[], used_by=['perform_add_vertical_track_bounds_lines'], creation_date='2025-01-20 07:50', related_items=[])
-def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, ax=None, include_long:bool=True, include_short:bool=True, is_vertical:bool=True, long_and_short_labels_opposite_side: bool=True, include_labels: bool=True):
+def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, ax=None, include_long:bool=True, include_short:bool=True, is_vertical:bool=True, long_and_short_labels_opposite_side: bool=True, include_labels: bool=True, 
+        long_override_kwargs: Optional[Dict]=None, short_override_kwargs: Optional[Dict]=None, **kwargs):
     """ Plots eight vertical lines across ax representing the (start, stop) of each platform (long_left, short_left, short_right, long_right)
         2025-02-11 - also now plots small labels next to each of the lines with their appropriate text name
         
@@ -1116,6 +1117,9 @@ def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, sh
     if (include_long and (long_notable_x_platform_positions is not None)):
         long_epoch_matplotlib_config = long_short_display_config_manager.long_epoch_config.as_matplotlib_kwargs()
         long_kwargs = deepcopy(long_epoch_matplotlib_config)
+        if long_override_kwargs is not None:
+            long_kwargs = overriding_dict_with(lhs_dict=long_kwargs, **long_override_kwargs)
+
         assert len(long_notable_x_platform_label_names) == len(long_notable_x_platform_positions)
         long_const_alt_ax_pos: float = alt_axis_pos_list[0]
         
@@ -1145,6 +1149,11 @@ def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, sh
     if (include_short and (short_notable_x_platform_positions is not None)):
         short_epoch_matplotlib_config = long_short_display_config_manager.short_epoch_config.as_matplotlib_kwargs()
         short_kwargs = deepcopy(short_epoch_matplotlib_config)
+        if short_override_kwargs is not None:
+            short_kwargs = overriding_dict_with(lhs_dict=short_kwargs, **short_override_kwargs)
+
+        
+
         assert len(short_notable_x_platform_label_names) == len(short_notable_x_platform_positions)
         short_const_alt_ax_pos: float = alt_axis_pos_list[1]
         

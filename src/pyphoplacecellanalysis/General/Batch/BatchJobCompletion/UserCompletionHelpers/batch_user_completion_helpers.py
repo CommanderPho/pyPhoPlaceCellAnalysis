@@ -4674,14 +4674,14 @@ def figures_export_laps_correct_decoder_side_by_side_completion_function(self, g
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'continuous', 'posterior', 'raster', 'four-decoder', 'groundtruth', 'pbe', 'context', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_continuous_4decoder_rasters_and_context_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_laps_gt_df', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_compute_low_firing_mask_rgba', '_subfn_draw_lap_gt_boxes_and_non_gt_dimming', '_subfn_draw_pbe_indicators_on_decoder_pair', '_subfn_draw_pbe_barcode_strip', '_subfn_render_time_chunk_figure'], used_by=[], creation_date='2026-11-27 10:25', related_items=['figures_export_laps_correct_decoder_side_by_side_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_laps_gt_df', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_compute_low_firing_mask_rgba', '_subfn_draw_lap_gt_boxes_and_non_gt_dimming', '_subfn_draw_pbe_indicators_on_decoder_pair', '_subfn_draw_pbe_barcode_strip', '_subfn_align_posterior_pos_rows', '_subfn_event_joint_soft_occupancy_seconds', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_cumsum_seconds_with_delta_reset', '_subfn_render_time_chunk_figure'], used_by=[], creation_date='2026-11-27 10:25', related_items=['figures_export_laps_correct_decoder_side_by_side_completion_function', 'figures_export_pbe_4decoder_pseudo2D_concat_completion_function'])
 def figures_export_continuous_4decoder_rasters_and_context_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                                active_laps_decoding_time_bin_size: float = 0.025, context_decoding_time_bin_size: float = 0.075, posterior_masking_value: float = 0.0,
                                                                                should_dim_low_firing_bins: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
                                                                                should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None, should_show_pbes: bool = True,
                                                                                inches_per_second: float = 0.15, figsize_height: float = 16.0, dpi: int = 150, max_chunk_width_px: int = 30000,
                                                                                fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
-    """Batch/SLURM headless Agg export: full-session continuous 4-decoder posteriors + decoder-sorted spike rasters + low-firing dimming + green GT lap boxes + non-occluding PBE indicators + bottom 75ms continuous track_ID (long vs short) marginal.
+    """Batch/SLURM headless Agg export: full-session continuous 4-decoder posteriors + decoder-sorted spike rasters + low-firing dimming + green GT lap boxes + non-occluding PBE indicators + optional running-cumulative 4-context / joint soft occupancy (all decoded positions; resets at Δt) + bottom 75ms continuous track_ID (long vs short) marginal.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Automatically splits ultra-wide full-session timelines into fixed-geometry horizontal chunks when pixel width exceeds `max_chunk_width_px` (capped below Agg's 65,535 px limit) and stitches them seamlessly via PIL `horizontal_image_stack`.
@@ -4717,6 +4717,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
     from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, DecodedFilterEpochsResult, is_clusterless_position_decoder
     from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import PlottingHelpers
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrackTemplates, TrainTestLapsSplitting, DirectionalPseudo2DDecodersResult, add_laps_groundtruth_information_to_dataframe, get_proper_global_spikes_df, decoding_continuous_cache_key
+    from pyphoplacecellanalysis.Pho2D.track_shape_drawing import resolve_1D_track_boundary_x_positions, perform_add_1D_track_bounds_lines
 
     def _subfn_format_publication_decoder_label(raw_name: str) -> str:
         """Map internal decoder names (`long_LR`, `long_RL`, `short_LR`, `short_RL`) to publication labels with Unicode arrows (`Long →`, `Long ←`, `Short →`, `Short ←`)."""
@@ -5073,6 +5074,121 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
             ctx_ticks[:, 1, 1] = 2.13
             ax_ctx.add_collection(LineCollection(ctx_ticks, colors=pbe_accent_color, linewidths=1.0, clip_on=False, zorder=25.0))
 
+
+    def _subfn_align_posterior_pos_rows(post_mat: NDArray, n_pos_target: int) -> NDArray:
+        """Crop/pad posterior rows to `n_pos_target` (pad with NaN at the end if short)."""
+        arr = np.asarray(post_mat, dtype=float)
+        if arr.ndim != 2:
+            return np.full((int(n_pos_target), 0), np.nan, dtype=float)
+        n_pos, n_t = int(arr.shape[0]), int(arr.shape[1])
+        if n_pos == int(n_pos_target):
+            return arr
+        out = np.full((int(n_pos_target), n_t), np.nan, dtype=float)
+        n_copy = int(min(n_pos, int(n_pos_target)))
+        if n_copy > 0:
+            out[:n_copy, :] = arr[:n_copy, :]
+        return out
+
+
+    def _subfn_event_joint_soft_occupancy_seconds(posts_by_decoder: Dict[str, Optional[NDArray]], decoder_names_list: List[str], time_bin_size: float, n_pos_target: int) -> Optional[NDArray]:
+        """Joint soft occupancy seconds stacked as `(4*n_pos, n_t)` (decoder bands bottom→top = decoder_names_list order).
+
+        Normalize stacked 1D posteriors to P(x,d|t) over (decoder, pos), keep decoder-split leaves, scale by dt.
+        """
+        mats: List[NDArray] = []
+        n_t_common: Optional[int] = None
+        for dn in decoder_names_list:
+            post_mat = posts_by_decoder.get(dn, None)
+            if (post_mat is None) or (np.size(post_mat) == 0):
+                return None
+            aligned = _subfn_align_posterior_pos_rows(post_mat, n_pos_target=int(n_pos_target))
+            if aligned.shape[1] <= 0:
+                return None
+            if n_t_common is None:
+                n_t_common = int(aligned.shape[1])
+            else:
+                n_t_common = int(min(n_t_common, int(aligned.shape[1])))
+            mats.append(aligned)
+        ## END for dn in decoder_names_list...
+
+        if (n_t_common is None) or (n_t_common <= 0) or (len(mats) != len(decoder_names_list)):
+            return None
+        stack = np.stack([m[:, :n_t_common] for m in mats], axis=0)  # (n_decoders, n_pos, n_t)
+        joint_denom = np.nansum(stack, axis=(0, 1), keepdims=True)
+        joint_denom = np.where(joint_denom == 0, np.nan, joint_denom)
+        joint = stack / joint_denom
+        soft_seconds = np.where(np.isfinite(joint), joint, 0.0) * float(time_bin_size)  # (n_decoders, n_pos, n_t)
+        ## Stack decoder bands for imshow (same convention as pseudo2D raw: first decoder at bottom with origin='lower'):
+        return np.concatenate([soft_seconds[di, :, :] for di in range(soft_seconds.shape[0])], axis=0)
+
+
+    def _subfn_resolve_track_boundary_positions(pipeline_obj, platform_side_length: float) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[Tuple[float, float, float, float]]]:
+        """(long_notable_x, short_notable_x) 4-tuples in cm via the existing track_shape_drawing `resolve_1D_track_boundary_x_positions`; (None, None) if unavailable."""
+        try:
+            long_xs, short_xs = resolve_1D_track_boundary_x_positions(sess_config=pipeline_obj.sess.config, platform_side_length=float(platform_side_length))
+            if (long_xs is None) and (short_xs is None):
+                print('WARN: resolve_1D_track_boundary_x_positions returned (None, None); skipping track endcap overlays.', flush=True)
+            return long_xs, short_xs
+        except Exception as endcap_err:
+            print(f'WARN: track boundary positions resolve failed ({endcap_err}); skipping track endcap overlays.', flush=True)
+            return None, None
+
+
+    def _subfn_draw_track_endcap_overlay(ax, notable_x_by_track: Dict[str, Optional[Tuple[float, float, float, float]]], track_key: str, xbin_edges: NDArray, band_y0: float, band_y1: float) -> None:
+        """Track endcap indicator lines for one band of the vertically stacked pseudo-y position axis (bottom→top bands: long, long, short, short).
+
+        Delegates to the existing `perform_add_1D_track_bounds_lines(..., is_vertical=False)` (dashed platform-bound hlines, standard long/short colors);
+        notable cm positions are pre-mapped from `xbin_edges` cm-space onto `[band_y0, band_y1]` (identity for the native-cm posterior rows).
+        """
+        notable_xs = notable_x_by_track.get(track_key, None)
+        if notable_xs is None:
+            return
+        edges = np.asarray(xbin_edges, dtype=float).reshape(-1)
+        cm0, cm1 = float(edges[0]), float(edges[-1])
+        cm_span: float = float(max(cm1 - cm0, 1e-9))
+        band_span: float = float(band_y1) - float(band_y0)
+        mapped_xs: Tuple[float, float, float, float] = tuple(float(band_y0) + ((float(v) - cm0) / cm_span) * band_span for v in notable_xs)
+        long_lc, short_lc = perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=mapped_xs if (track_key == 'long') else None,
+                                                              short_notable_x_platform_positions=mapped_xs if (track_key == 'short') else None,
+                                                              ax=ax, is_vertical=False, include_labels=False,
+                                                             long_override_kwargs=dict(edgecolor='#0099FFAA'), short_override_kwargs=dict(edgecolor='#F51616AA'), ## lighter colors
+                                                            )
+        for lc in (long_lc, short_lc):
+            if lc is not None:
+                lc.set_linewidths(np.asarray(lc.get_linewidths(), dtype=float) * 0.5) # default is 1.0, this sets it to 0.5
+                lc.set_zorder(3.5)  # default zorder=-98 would hide the lines behind the opaque imshow heatmaps (zorder=2.0)
+                lc.set_alpha(0.8)
+        ## END for lc in (long_lc, short_lc)...
+
+
+    def _subfn_cumsum_seconds_with_delta_reset(soft_mat: Optional[NDArray], t_centers: NDArray, reset_t: Optional[float] = 0.0) -> Tuple[Optional[NDArray], Optional[int], float]:
+        """Running nancumsum along time with accumulator zeroed at first bin center >= `reset_t`; returns `(cum_mat, reset_bin_idx, vmax)`."""
+        if (soft_mat is None) or (np.size(soft_mat) == 0) or (soft_mat.ndim != 2) or (soft_mat.shape[1] <= 0):
+            return None, None, 0.0
+        soft_arr = np.asarray(soft_mat, dtype=float)
+        centers = np.asarray(t_centers, dtype=float).reshape(-1)
+        n_t: int = int(min(soft_arr.shape[1], len(centers))) if (len(centers) > 0) else int(soft_arr.shape[1])
+        if n_t <= 0:
+            return None, None, 0.0
+        soft_arr = soft_arr[:, :n_t]
+        centers = centers[:n_t] if (len(centers) >= n_t) else centers
+        reset_bin_idx: Optional[int] = None
+        if (reset_t is not None) and np.isfinite(float(reset_t)) and (len(centers) == n_t):
+            reset_bin_idx = int(np.searchsorted(centers, float(reset_t), side='left'))
+            if reset_bin_idx >= n_t:
+                reset_bin_idx = None
+        if (reset_bin_idx is None) or (reset_bin_idx <= 0):
+            cum_mat = np.nancumsum(np.where(np.isfinite(soft_arr), soft_arr, 0.0), axis=1)
+        else:
+            pre = soft_arr[:, :reset_bin_idx]
+            post = soft_arr[:, reset_bin_idx:]
+            cum_pre = np.nancumsum(np.where(np.isfinite(pre), pre, 0.0), axis=1)
+            cum_post = np.nancumsum(np.where(np.isfinite(post), post, 0.0), axis=1)
+            cum_mat = np.concatenate([cum_pre, cum_post], axis=1)
+        vmax: float = float(np.nanmax(cum_mat)) if np.size(cum_mat) > 0 else 0.0
+        return cum_mat, reset_bin_idx, vmax
+
+
     def _subfn_render_time_chunk_figure(chunk_idx: int, total_chunks: int, c_t0: float, c_t1: float) -> Image.Image:
         """Render one contiguous `[c_t0, c_t1]` horizontal slice across all tracks with exact fixed vertical geometry."""
         is_first_chunk: bool = (chunk_idx == 0)
@@ -5081,32 +5197,29 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
         left_pad_in: float = 1.25 if is_first_chunk else 0.0
         right_pad_in: float = 0.35 if is_last_chunk else 0.0
         fig_w_in: float = left_pad_in + data_w_in + right_pad_in
-        fig_h_in: float = float(figsize_height)
+        fig_h_in: float = float(eff_figsize_height)
 
         fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=int(dpi), facecolor='white')
+        ## Base 4x (posterior=2.2, raster=1.5) rows; optional PBE barcode; optional cum ctx + soft occ; bottom 75ms Track ID:
+        gs_height_ratios: List[float] = [
+            2.2, 1.5, 0.32,
+            2.2, 1.5, 0.32,
+            2.2, 1.5, 0.32,
+            2.2, 1.5, 0.28,
+        ]
+        slot_pbe: Optional[int] = None
         if eff_show_pbes:
-            ## 15-slot GridSpec: 4x (posterior=2.2, raster=1.5) separated by 0.32 spacers + 0.28 spacer + PBE barcode=0.60 + 0.14 spacer + 75ms context=1.1:
-            gs_height_ratios = [
-                2.2, 1.5, 0.32,
-                2.2, 1.5, 0.32,
-                2.2, 1.5, 0.32,
-                2.2, 1.5, 0.28,
-                0.60, 0.14,
-                1.1,
-            ]
-            slot_pbe: Optional[int] = 12
-            slot_ctx: int = 14
-        else:
-            ## 13-slot GridSpec: 4x (posterior=2.2, raster=1.5) separated by 0.30 spacers + 0.35 spacer + bottom 75ms context=1.1:
-            gs_height_ratios = [
-                2.2, 1.5, 0.30,
-                2.2, 1.5, 0.30,
-                2.2, 1.5, 0.30,
-                2.2, 1.5, 0.35,
-                1.1,
-            ]
-            slot_pbe = None
-            slot_ctx = 12
+            slot_pbe = len(gs_height_ratios)
+            gs_height_ratios.extend([0.60, 0.14])
+        slot_cum_ctx: Optional[int] = None
+        slot_occ: Optional[int] = None
+        if eff_show_cum_tracks:
+            slot_cum_ctx = len(gs_height_ratios)
+            gs_height_ratios.extend([1.1, 0.14])
+            slot_occ = len(gs_height_ratios)
+            gs_height_ratios.extend([2.8, 0.14])
+        slot_ctx: int = len(gs_height_ratios)
+        gs_height_ratios.append(1.1)
         gs_left_frac: float = left_pad_in / fig_w_in
         gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
         gs_top_frac: float = 0.952
@@ -5179,6 +5292,10 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
             ax_post.set_ylim(*post_ylim)
             ax_rast.set_xlim(c_t0, c_t1)
             ax_rast.set_ylim(*rast_ylim)
+            ## Track endcap overlays on each 1D posterior band (native cm y-axis):
+            if (long_notable_xs is not None) or (short_notable_xs is not None):
+                track_key: str = 'short' if str(a_name).startswith('short') else 'long'
+                _subfn_draw_track_endcap_overlay(ax_post, notable_x_by_track, track_key, xbin_d, band_y0=post_ylim[0], band_y1=post_ylim[1])
 
             ## GT green boxes + non-GT lap dimming on both posterior and paired raster:
             _subfn_draw_lap_gt_boxes_and_non_gt_dimming(ax_post=ax_post, ax_rast=ax_rast, laps_gt_df=laps_gt_df, decoder_name_str=a_name, chunk_t0=c_t0, chunk_t1=c_t1, post_ylim=post_ylim, rast_ylim=rast_ylim, non_gt_dim_alpha=non_gt_lap_dim_alpha)
@@ -5205,6 +5322,77 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
                 ax_post.spines['right'].set_visible(False)
                 ax_rast.spines['right'].set_visible(False)
         ## END for dec_i, a_name in enumerate(decoder_names)...
+
+        ## Optional running-cumulative 4-context / joint soft occupancy panels (all continuous decoded bins; reset at Δt):
+        if eff_show_cum_tracks and (slot_cum_ctx is not None) and (slot_occ is not None) and ((cum_context_seconds is not None) or (cum_soft_occ_seconds is not None)):
+            pos_t_edges_ref: NDArray = continuous_4dec_data[decoder_names[0]]['t_edges']
+            n_pos_bins_ref: int = int(cum_soft_occ_seconds.shape[1]) if (cum_soft_occ_seconds is not None) else int(cum_context_seconds.shape[1])
+            pb0: int = max(0, int(np.searchsorted(pos_t_edges_ref, c_t0, side='right')) - 1)
+            pb1: int = min(n_pos_bins_ref, int(np.searchsorted(pos_t_edges_ref, c_t1, side='left')) + 1)
+            if (pb1 > pb0) and (len(pos_t_edges_ref) >= (n_pos_bins_ref + 1)):
+                if cum_context_seconds is not None:
+                    cum_ext = (float(pos_t_edges_ref[pb0]), float(pos_t_edges_ref[pb1]), 0.0, 4.0)
+                    ax_cum_ctx = fig.add_subplot(gs[slot_cum_ctx, 0])
+                    ax_cum_ctx.set_facecolor('black')
+                    ax_cum_ctx.imshow(cum_context_seconds[:, pb0:pb1], origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), extent=cum_ext, animated=False, zorder=2.0)
+                    for yi in (1.0, 2.0, 3.0):
+                        ax_cum_ctx.axhline(yi, color='white', linewidth=0.7, alpha=0.65, zorder=8.0)
+                    ## END for yi in (1.0, 2.0, 3.0)...
+
+                    ax_cum_ctx.set_xlim(c_t0, c_t1)
+                    ax_cum_ctx.set_ylim(0.0, 4.0)
+                    ax_cum_ctx.xaxis.set_major_locator(MultipleLocator(major_tick_step))
+                    ax_cum_ctx.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+                    if is_first_chunk:
+                        ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
+                        ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
+                        ax_cum_ctx.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5, fontweight='bold', color='white')
+                        ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
+                    else:
+                        ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
+                        ax_cum_ctx.spines['left'].set_visible(False)
+                    if not is_last_chunk:
+                        ax_cum_ctx.spines['right'].set_visible(False)
+
+                if cum_soft_occ_seconds is not None:
+                    ax_occ = fig.add_subplot(gs[slot_occ, 0])
+                    ax_occ.set_facecolor('black')
+                    n_occ_pos_local: int = int(max(1, int(occ_n_pos)))
+                    n_occ_dec_local: int = int(len(decoder_names))
+                    occ_ylim = (0.0, float(n_occ_dec_local * n_occ_pos_local))
+                    occ_ext = (float(pos_t_edges_ref[pb0]), float(pos_t_edges_ref[pb1]), 0.0, float(cum_soft_occ_seconds.shape[0]))
+                    ax_occ.imshow(cum_soft_occ_seconds[:, pb0:pb1], origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=occ_ext, animated=False, zorder=2.0)
+                    for ci in range(1, n_occ_dec_local):
+                        ax_occ.axhline(float(ci * n_occ_pos_local), color='white', linewidth=0.7, alpha=0.65, zorder=8.0)
+                    ## END for ci in range(1, n_occ_dec_local)...
+
+                    ax_occ.set_xlim(c_t0, c_t1)
+                    ax_occ.set_ylim(*occ_ylim)
+                    ## Track endcap overlays per decoder band (bottom→top: long_LR, long_RL, short_LR, short_RL):
+                    if (long_notable_xs is not None) or (short_notable_xs is not None):
+                        for occ_di, occ_name in enumerate(decoder_names):
+                            occ_track_key: str = 'short' if str(occ_name).startswith('short') else 'long'
+                            _subfn_draw_track_endcap_overlay(ax_occ, notable_x_by_track, occ_track_key, continuous_4dec_data[decoder_names[0]]['xbin'], band_y0=float(occ_di * n_occ_pos_local), band_y1=float((occ_di + 1) * n_occ_pos_local))
+                        ## END for occ_di, occ_name in enumerate(decoder_names)...
+
+                    ax_occ.xaxis.set_major_locator(MultipleLocator(major_tick_step))
+                    ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+                    if is_first_chunk:
+                        ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
+                        ax_occ.tick_params(axis='y', left=False, labelleft=False)
+                        try:
+                            PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                                                                                          additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
+                        except Exception:
+                            for _yi, _lab in zip([0.5 * n_occ_pos_local, 1.5 * n_occ_pos_local, 2.5 * n_occ_pos_local, 3.5 * n_occ_pos_local], ['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190']):
+                                ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
+                            ## END for _yi, _lab in zip(...)...
+
+                    else:
+                        ax_occ.tick_params(axis='y', left=False, labelleft=False)
+                        ax_occ.spines['left'].set_visible(False)
+                    if not is_last_chunk:
+                        ax_occ.spines['right'].set_visible(False)
 
         ## Bottom row (`slot_ctx`): 75ms continuous `track_ID` marginal (`Long` vs `Short`, orange cmap), plus optional `PBEs` stem-and-pin barcode strip (`slot_pbe`):
         ax_ctx = fig.add_subplot(gs[slot_ctx, 0])
@@ -5283,7 +5471,8 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
             ax_ctx.set_xlabel(x_axis_label_str, fontsize=8.5, fontweight='bold', loc='left')
             pos_ms_label: int = int(round(eff_pos_tbin * 1000.0))
             pbe_title_tok: str = f' + PBEs (n={n_total_pbes})' if eff_show_pbes else ''
-            fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | Continuous 4-Decoder ({pos_ms_label}ms, {'held-out TrainTestSplit' if used_heldout_train_decoders else 'TrackTemplates'}) + Sorted Rasters{pbe_title_tok} + {ctx_ms_label}ms Track ID Marginal", ha='left', va='bottom', fontsize=10.0, fontweight='bold')
+            cum_title_tok: str = ' + cum ctx/soft occ' if eff_show_cum_tracks else ''
+            fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | Continuous 4-Decoder ({pos_ms_label}ms, {'held-out TrainTestSplit' if used_heldout_train_decoders else 'TrackTemplates'}) + Sorted Rasters{pbe_title_tok}{cum_title_tok} + {ctx_ms_label}ms Track ID Marginal", ha='left', va='bottom', fontsize=10.0, fontweight='bold')
         else:
             ax_ctx.tick_params(axis='y', left=False, labelleft=False)
             ax_ctx.spines['left'].set_visible(False)
@@ -5307,6 +5496,11 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
     if 'should_show_pbes' in kwargs:
         should_show_pbes = bool(kwargs.pop('should_show_pbes'))
     eff_show_pbes: bool = bool(should_show_pbes)
+    should_show_cumulative_occupancy_tracks: bool = bool(kwargs.pop('should_show_cumulative_occupancy_tracks', True))
+    eff_show_cum_tracks: bool = bool(should_show_cumulative_occupancy_tracks)
+    enable_track_endcap_overlays: bool = bool(kwargs.pop('enable_track_endcap_overlays', True))
+    endcap_platform_side_length: float = float(kwargs.pop('endcap_platform_side_length', 22.0))
+    occupancy_cmap_name: str = str(kwargs.pop('occupancy_cmap', 'magma'))
     pbe_epochs_source: str = str(kwargs.pop('pbe_epochs_source', 'pbe'))
     pbe_bar_color: str = str(kwargs.pop('pbe_color', '#ff2dac'))
     pbe_accent_color: str = str(kwargs.pop('pbe_accent_color', '#e11d8f'))
@@ -5319,12 +5513,17 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
     raster_bg_color: str = str(kwargs.pop('raster_bg_color', '#111318'))
     posterior_cmap_name: str = str(kwargs.pop('cmap', 'viridis'))
     context_cmap_name: str = str(kwargs.pop('context_cmap', 'Oranges'))
+    ## Taller default canvas when cum tracks are enabled so new panels stay readable:
+    eff_figsize_height: float = float(figsize_height)
+    if eff_show_cum_tracks and (eff_figsize_height <= 16.0):
+        eff_figsize_height = 21.0
 
     print(f'figures_export_continuous_4decoder_rasters_and_context_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_laps_decoding_time_bin_size={active_laps_decoding_time_bin_size}, context_decoding_time_bin_size={context_decoding_time_bin_size}, ...)', flush=True)
     callback_outputs: Dict[str, Any] = {
         'out_path': None, 'output_dir': None, 'n_chunks': None, 'n_laps': None, 'n_pbes': None, 'pbe_source': None, 'image_size_px': None,
         'session_time_bounds': None, 'active_laps_decoding_time_bin_size': float(active_laps_decoding_time_bin_size),
-        'context_decoding_time_bin_size': float(context_decoding_time_bin_size), 'used_heldout_train_decoders': False, 'error': None,
+        'context_decoding_time_bin_size': float(context_decoding_time_bin_size), 'used_heldout_train_decoders': False,
+        'should_show_cumulative_occupancy_tracks': bool(eff_show_cum_tracks), 'occupancy_cum_vmax': None, 'context_cum_vmax': None, 'error': None,
     }
     across_session_results_extended_dict['figures_export_continuous_4decoder_rasters_and_context_completion_function'] = callback_outputs
 
@@ -5496,6 +5695,61 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
             ctx_t_edges = ctx_t_edges - t_offset
             pos_t_all = pos_t_all - t_offset
 
+        ## Optional full-session cumulative occupancy tracks (all continuous decoded bins, not PBE-only) + track endcap overlays:
+        cum_context_seconds: Optional[NDArray] = None
+        cum_soft_occ_seconds: Optional[NDArray] = None
+        occupancy_cum_vmax: float = 0.0
+        context_cum_vmax: float = 0.0
+        occ_n_pos: int = 1
+        long_notable_xs: Optional[Tuple[float, float, float, float]] = None
+        short_notable_xs: Optional[Tuple[float, float, float, float]] = None
+        notable_x_by_track: Dict[str, Optional[Tuple[float, float, float, float]]] = {'long': None, 'short': None}
+        occupancy_cmap = get_heatmap_cmap(cmap=occupancy_cmap_name, bad_color='black', under_color='black', over_color='white')
+        if eff_show_cum_tracks:
+            posts_by_decoder: Dict[str, Optional[NDArray]] = {dn: continuous_4dec_data[dn]['posterior'] for dn in decoder_names}
+            xbin0: NDArray = np.asarray(continuous_4dec_data[decoder_names[0]]['xbin'], dtype=float).reshape(-1)
+            occ_n_pos = int(max(1, int(xbin0.size - 1))) if (len(xbin0) > 1) else 1
+            soft_occ = _subfn_event_joint_soft_occupancy_seconds(posts_by_decoder=posts_by_decoder, decoder_names_list=decoder_names, time_bin_size=eff_pos_tbin, n_pos_target=occ_n_pos)
+            pos_t_edges0: NDArray = np.asarray(continuous_4dec_data[decoder_names[0]]['t_edges'], dtype=float).reshape(-1)
+            pos_t_centers0: NDArray = 0.5 * (pos_t_edges0[:-1] + pos_t_edges0[1:]) if (len(pos_t_edges0) > 1) else np.zeros((0,), dtype=float)
+            reset_t_for_cum: Optional[float] = float(plot_t_delta) if (plot_t_delta is not None) else None
+            cum_soft_occ_seconds, soft_reset_bin_idx, occupancy_cum_vmax = _subfn_cumsum_seconds_with_delta_reset(soft_occ, pos_t_centers0, reset_t=reset_t_for_cum)
+            print(f'\tjoint soft cum. occupancy track: n_pos={occ_n_pos}, n_dec={len(decoder_names)}, reset_bin={soft_reset_bin_idx}, vmax_s={occupancy_cum_vmax:.4f}', flush=True)
+
+            ## 4-way context marginal at position decoding dt (not the 75ms Track ID row):
+            print(f'\tdecoding full-session pseudo2D 4-way context at dt={eff_pos_tbin}s for cum. occupancy tracks...', flush=True)
+            pseudo2D_pos_tbin_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=eff_pos_tbin, debug_print=False)
+            context4_containers = DirectionalPseudo2DDecodersResult.build_non_marginalized_raw_posteriors(pseudo2D_pos_tbin_result)
+            marg4_arr = np.asarray(context4_containers[0].p_x_given_n if hasattr(context4_containers[0], 'p_x_given_n') else context4_containers[0]['p_x_given_n'], dtype=float)
+            if marg4_arr.ndim == 1:
+                marg4_arr = marg4_arr.reshape(-1, 1)
+            if marg4_arr.shape[0] != 4 and marg4_arr.shape[1] == 4:
+                marg4_arr = marg4_arr.T
+            if marg4_arr.shape[0] != 4:
+                ctx_pad = np.zeros((4, int(marg4_arr.shape[1])), dtype=float)
+                n_row_copy = int(min(4, int(marg4_arr.shape[0])))
+                ctx_pad[:n_row_copy, :] = marg4_arr[:n_row_copy, :]
+                marg4_arr = ctx_pad
+            ## Align time length to continuous 1D bins:
+            n_t_common: int = int(min(int(marg4_arr.shape[1]), int(len(pos_t_centers0)), int(cum_soft_occ_seconds.shape[1]) if (cum_soft_occ_seconds is not None) else int(marg4_arr.shape[1])))
+            if n_t_common > 0:
+                marg4_arr = marg4_arr[:, :n_t_common]
+                if (cum_soft_occ_seconds is not None) and (int(cum_soft_occ_seconds.shape[1]) > n_t_common):
+                    cum_soft_occ_seconds = cum_soft_occ_seconds[:, :n_t_common]
+                    occupancy_cum_vmax = float(np.nanmax(cum_soft_occ_seconds)) if np.size(cum_soft_occ_seconds) > 0 else 0.0
+                pos_t_centers0 = pos_t_centers0[:n_t_common]
+                ctx_denom = np.nansum(marg4_arr, axis=0, keepdims=True)
+                ctx_denom = np.where(ctx_denom == 0, np.nan, ctx_denom)
+                soft_ctx = np.where(np.isfinite(marg4_arr / ctx_denom), marg4_arr / ctx_denom, 0.0) * float(eff_pos_tbin)
+                cum_context_seconds, ctx_reset_bin_idx, context_cum_vmax = _subfn_cumsum_seconds_with_delta_reset(soft_ctx, pos_t_centers0, reset_t=reset_t_for_cum)
+                print(f'\tcum. context marginal track: reset_bin={ctx_reset_bin_idx}, vmax_s={context_cum_vmax:.4f}', flush=True)
+            else:
+                print('WARN: empty common time axis for continuous cum. context track; skipping context panel data.', flush=True)
+
+        if enable_track_endcap_overlays:
+            long_notable_xs, short_notable_xs = _subfn_resolve_track_boundary_positions(curr_active_pipeline, platform_side_length=endcap_platform_side_length)
+            notable_x_by_track = {'long': long_notable_xs, 'short': short_notable_xs}
+
         posterior_cmap = get_heatmap_cmap(cmap=posterior_cmap_name, bad_color='black', under_color='black', over_color='white')
         if context_cmap_name == 'Oranges':
             ## Trim only the muddy dark-brown tip (>0.82) of Matplotlib `Oranges` so `P=1.0` renders as vivid saturated orange:
@@ -5566,6 +5820,9 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
             image_size_px=(int(img_w_px), int(img_h_px)),
             session_time_bounds=(float(t_start), float(t_end)),
             used_heldout_train_decoders=bool(used_heldout_train_decoders),
+            should_show_cumulative_occupancy_tracks=bool(eff_show_cum_tracks),
+            occupancy_cum_vmax=float(occupancy_cum_vmax),
+            context_cum_vmax=float(context_cum_vmax),
         ))
         print(f'\tsaved continuous 4-decoder figure ({img_w_px}x{img_h_px} px, {n_chunks} chunk(s), {len(laps_gt_df)} laps, {n_total_pbes} PBEs [{resolved_pbe_source}]) -> {out_path.resolve().as_uri()}', flush=True)
     except Exception as e:
@@ -5984,9 +6241,15 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         mapped_xs: Tuple[float, float, float, float] = tuple(float(band_y0) + ((float(v) - cm0) / cm_span) * band_span for v in notable_xs)
         long_lc, short_lc = perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=mapped_xs if (track_key == 'long') else None,
                                                               short_notable_x_platform_positions=mapped_xs if (track_key == 'short') else None,
-                                                              ax=ax, is_vertical=False, include_labels=False)
+                                                              ax=ax, is_vertical=False, include_labels=False, 
+                                                            #   long_override_kwargs=dict(edgecolor='#0000FFAA'), short_override_kwargs=dict(edgecolor='#FF0000AA'), 
+                                                             long_override_kwargs=dict(edgecolor='#0099FFAA'), short_override_kwargs=dict(edgecolor='#F51616AA'), ## lighter colors
+                                                            )
         for lc in (long_lc, short_lc):
             if lc is not None:
+                # print(f'np.asarray(lc.get_linewidths(), dtype=float): {np.asarray(lc.get_linewidths(), dtype=float)}')
+                # lc.set_linewidths(np.asarray(lc.get_linewidths(), dtype=float) * 0.5)
+                lc.set_linewidths(np.asarray(lc.get_linewidths(), dtype=float) * 0.5) # default is 1.0, this sets it to 0.5
                 lc.set_zorder(3.5)  # default zorder=-98 would hide the lines behind the opaque imshow heatmaps (zorder=2.0)
                 lc.set_alpha(0.8)
         ## END for lc in (long_lc, short_lc)...
