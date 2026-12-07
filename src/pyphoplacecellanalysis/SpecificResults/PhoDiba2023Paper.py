@@ -8688,7 +8688,7 @@ class Figure5:
                             ## END if show_only_track_body and (session_name in _track_body_xlim_by_session)...
                             sess_stem: str = str(session_name).replace('/', '_').replace('\\', '_').replace('|', '_').replace(':', '_')
                             sess_svg_path = per_session_svg_dir.joinpath(f'{sess_stem}.svg')
-                            savefig_svg_semantic(sess_fig, sess_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi)
+                            savefig_svg_semantic(sess_fig, sess_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, clear_clips=False)
                             per_session_svg_paths.append(sess_svg_path)
                         ## END for session_name, sess_fig in session_figs.items()....
                     merged_svg_path = SVGHelpers.concatenate_svgs_vertically(per_session_svg_paths, merged_svg_path, padding=8)
@@ -8744,7 +8744,7 @@ class Figure5:
                 if 'svg.fonttype' not in _savefig_rc:
                     _savefig_rc['svg.fonttype'] = 'none'
                 with mpl.rc_context(_savefig_rc):
-                    savefig_svg_semantic(fig, merged_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi)
+                    savefig_svg_semantic(fig, merged_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, clear_clips=False)
             if export_legend_separately and (_captured_legend_handles is not None):
                 if legend_export_path is not None:
                     _leg_out = Path(legend_export_path)

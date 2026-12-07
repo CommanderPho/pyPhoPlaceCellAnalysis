@@ -1389,12 +1389,14 @@ def _svg_safe_gid(gid: str) -> str:
 
 
 @function_attributes(short_name=None, tags=['file','export','output','matplotlib','SVG','Illustrator','gid'], input_requires=[], output_provides=[], uses=[], used_by=['savefig_svg_semantic'], creation_date='2026-11-17 01:41', related_items=['matplotlib SVG Histogram gallery'])
-def prepare_figure_artists_for_semantic_svg(fig, a_fig_container=None) -> None:
-    """Assign hierarchical SVG-safe gids and clear clips so Illustrator can select subplot layers.
+def prepare_figure_artists_for_semantic_svg(fig, a_fig_container=None, clear_clips: bool = True) -> None:
+    """Assign hierarchical SVG-safe gids (and optionally clear clips) for Illustrator-friendly SVG layers.
 
     Naming convention (``__`` separators) enables post-save regrouping in ``savefig_svg_semantic``:
       ``{ax_gid}``, ``{ax_gid}__ticks__x_0``, ``{ax_gid}__axes__spine_left``,
       ``{ax_gid}__labels__xlabel``, ``{ax_gid}__data__line_0``, twin roots ``{primary}__twin``.
+
+    Pass ``clear_clips=False`` to keep matplotlib axes clipping (needed when ``xlim``/``ylim`` crop data that still exists outside the view, e.g. Figure5 ``show_only_track_body``).
     """
     fig.patch.set_visible(False)
     fig.patch.set_facecolor('none')
@@ -1505,13 +1507,15 @@ def prepare_figure_artists_for_semantic_svg(fig, a_fig_container=None) -> None:
                 pass
         ## END for i, a_subfig in enumerate(...)...
 
-    for an_artist in fig.findobj():
-        try:
-            an_artist.set_clip_on(False)
-            an_artist.set_clip_path(None)
-        except Exception:
-            pass
-    ## END for an_artist in fig.findobj()...
+    if clear_clips:
+        for an_artist in fig.findobj():
+            try:
+                an_artist.set_clip_on(False)
+                an_artist.set_clip_path(None)
+            except Exception:
+                pass
+        ## END for an_artist in fig.findobj()...
+    ## END if clear_clips...
 
 
 def _restructure_svg_into_semantic_groups(svg_bytes: bytes) -> Any:
@@ -1625,11 +1629,12 @@ def _restructure_svg_into_semantic_groups(svg_bytes: bytes) -> Any:
 
 
 @function_attributes(short_name=None, tags=['file','export','output','matplotlib','SVG','Illustrator','semantic'], input_requires=[], output_provides=[], uses=['prepare_figure_artists_for_semantic_svg', 'postprocess_matplotlib_svg_for_publication'], used_by=['Figure5.main', '_perform_save_single_plotted_fig'], creation_date='2026-11-17 01:41', related_items=['matplotlib SVG Histogram gallery'])
-def savefig_svg_semantic(fig, svg_path: Union[str, Path], a_fig_container=None, transparent: bool = True, bbox_inches: Optional[str] = 'tight', pad_inches: Optional[float] = 0.02, dpi: Optional[Union[int, float]] = None, run_publication_postprocess: bool = True, **savefig_kwargs) -> Path:
+def savefig_svg_semantic(fig, svg_path: Union[str, Path], a_fig_container=None, transparent: bool = True, bbox_inches: Optional[str] = 'tight', pad_inches: Optional[float] = 0.02, dpi: Optional[Union[int, float]] = None, run_publication_postprocess: bool = True, clear_clips: bool = True, **savefig_kwargs) -> Path:
     """Save a Matplotlib figure as an Illustrator-friendly SVG with nested semantic groups.
 
     Assigns hierarchical gids, writes SVG (via BytesIO), regroups elements into
     ``subplot → ticks|axes|labels|data``, then applies ``postprocess_matplotlib_svg_for_publication``.
+    Pass ``clear_clips=False`` to preserve axes clipping (see ``prepare_figure_artists_for_semantic_svg``).
     """
     from io import BytesIO
     import xml.etree.ElementTree as ET
@@ -1640,7 +1645,7 @@ def savefig_svg_semantic(fig, svg_path: Union[str, Path], a_fig_container=None, 
         svg_path = svg_path.with_suffix('.svg')
     svg_path.parent.mkdir(parents=True, exist_ok=True)
 
-    prepare_figure_artists_for_semantic_svg(fig, a_fig_container=a_fig_container)
+    prepare_figure_artists_for_semantic_svg(fig, a_fig_container=a_fig_container, clear_clips=clear_clips)
 
     save_kw = dict(format='svg', transparent=transparent, facecolor='none', edgecolor='none', **savefig_kwargs)
     if bbox_inches is not None:
