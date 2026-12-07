@@ -710,7 +710,7 @@ class HierarchicalSessionInventory:
                 all_sessions_laps_df=all_sessions_laps_df,
                 all_sessions_laps_time_bin_df=all_sessions_laps_time_bin_df,
             ),
-            neuron_stats_df=all_neuron_stats_table,  # optional: adds long_LR/RL + short_LR/RL place-cell counts (session rowspan)
+            neuron_stats_df=all_neuron_stats_table,  # optional: adds Long◀/Long▶ + Short◀/Short▶ place-cell counts (session rowspan)
         )
         table  # Jupyter: rowspan-merged HTML table
     """
@@ -725,7 +725,7 @@ class HierarchicalSessionInventory:
     # Per-session 1D decoder place-cell counts (same for pre/post-delta; HTML rowspan merges them)
     _DECODER_N_CELLS_ORDER: Tuple[str, ...] = ('long_LR', 'long_RL', 'short_LR', 'short_RL')
     _DECODER_N_CELLS_PEAK_COL_SUFFIX: str = 'pf1D_peak'
-    _DECODER_N_CELLS_COL_LABELS: Tuple[str, ...] = tuple(f'{d} cells' for d in ('long_LR', 'long_RL', 'short_LR', 'short_RL'))
+    _DECODER_N_CELLS_COL_LABELS: Tuple[str, ...] = ('Long\u25C0 cells', 'Long\u25B6 cells', 'Short\u25C0 cells', 'Short\u25B6 cells')  # Long◀ / Long▶ / Short◀ / Short▶
     _EDGE_COLOR: str = '#c5c5c5'
     _NODE_COLORS: Tuple[str, ...] = ('#1f77b4', '#ff7f0e', '#2ca02c', '#d62728')
     _DEPTH_X_STEP: float = 1.45
@@ -1597,7 +1597,7 @@ class HierarchicalSessionInventory:
     def build_per_session_decoder_n_place_cells_df(cls, neuron_stats_df: pd.DataFrame, *, animal_col: str = 'animal', session_col: str = 'session_name', session_uid_col: str = 'session_uid', peak_col_suffix: Optional[str] = None) -> pd.DataFrame:
         """Count place cells included in each of the 4 1D decoders per animal/session (non-null ``*_pf1D_peak``).
 
-        Returns one row per animal × session with columns ``long_LR cells``, ``long_RL cells``, ``short_LR cells``, ``short_RL cells``.
+        Returns one row per animal × session with columns ``Long◀ cells``, ``Long▶ cells``, ``Short◀ cells``, ``Short▶ cells``.
         These counts are session-constant (decoders are built once and used for both pre- and post-delta).
         """
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionIdentityDataframeAccessor  # for split_session_key_col...
@@ -1631,7 +1631,7 @@ class HierarchicalSessionInventory:
             raise KeyError(f'{session_col!r} missing after identity split')
 
         grouped = work.groupby([animal_col, '_session_match'], dropna=False)[peak_cols].count().reset_index()  # count excludes NaN → # place cells per decoder
-        grouped = grouped.rename(columns={animal_col: 'animal', '_session_match': 'session', **{peak: f'{d} cells' for d, peak in zip(cls._DECODER_N_CELLS_ORDER, peak_cols)}})
+        grouped = grouped.rename(columns={animal_col: 'animal', '_session_match': 'session', **{peak: label for peak, label in zip(peak_cols, cls._DECODER_N_CELLS_COL_LABELS)}})
         for c in cls._DECODER_N_CELLS_COL_LABELS:
             grouped[c] = grouped[c].astype(int)
         ## END for c in cls._DECODER_N_CELLS_COL_LABELS...
@@ -1734,7 +1734,7 @@ class HierarchicalSessionInventory:
     def _style_hierarchy_inventory_table(cls, table_df: pd.DataFrame, *, title: Optional[str] = None) -> Any:
         """HTML table with rowspan-merged animal/session labels (vertically centered) and every-other-row zebra striping.
 
-        Session-constant numeric columns (``long_LR cells``, …) also use ``rowspan`` across pre/post rows.
+        Session-constant numeric columns (``Long◀ cells``, …) also use ``rowspan`` across pre/post rows.
         """
         from html import escape
 
@@ -1820,7 +1820,7 @@ class HierarchicalSessionInventory:
         Repeated ``animal`` / ``session`` labels are merged with ``rowspan`` and vertically centered.
 
         Optional ``neuron_stats_df`` (e.g. ``all_neuron_stats_table``) or precomputed ``decoder_n_cells_df``
-        adds four session-constant columns: ``long_LR cells``, ``long_RL cells``, ``short_LR cells``, ``short_RL cells``
+        adds four session-constant columns: ``Long◀ cells``, ``Long▶ cells``, ``Short◀ cells``, ``Short▶ cells``
         (HTML rowspan across pre/post).
 
         Returns ``(counts_df, table)``. In Jupyter, display ``table``. Use ``table.data`` for the plain DataFrame.
