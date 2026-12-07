@@ -9868,45 +9868,58 @@ class Figure5:
 
 
     @classmethod
-    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, export_heuristic_spearman_rows: bool = True, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
+    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
             session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False) -> Dict[str, Any]:
-        """Build 3- or 4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
+        """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
-        When ``export_heuristic_spearman_rows=True``, expects ``decoded_seconds_by_session_dict['spearman-filtered']`` from
-        ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` with ``spearman-filtered`` / ``sig_spearman_z`` in ``pbe_filtered_configs``.
+        Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']``.
+        When ``enable_heuristic_filtered_row=True``, adds ``Replays`` from ``decoded_seconds_by_session_dict['heuristic-filtered']``.
+        When ``enable_spearman_filtered_row=True``, adds ``SpearmanReplays`` from ``decoded_seconds_by_session_dict['spearman-filtered']``
+        (requires ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` with ``spearman-filtered`` / ``sig_spearman_z`` in ``pbe_filtered_configs``).
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
+        When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
         When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
         Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
         """
-        assert 'all' in decoded_seconds_by_session_dict and 'heuristic-filtered' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all' and 'heuristic-filtered'"
+        assert 'all' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all'"
         export_folder = Path(export_folder)
 
         def _subfn_export_path(filename: str) -> Path:
             path = export_folder / filename
+            stem = path.stem
             if use_joint_P_x_d_given_t_occupancy:
-                return path.with_name(f'{path.stem}_soft_Pr{path.suffix}')
-            return path
+                stem = f'{stem}_soft_Pr'
+            if show_only_track_body:
+                stem = f'{stem}_trackBodyOnly'
+            return path.with_name(f'{stem}{path.suffix}')
 
 
-        decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = cls.merge_heuristic_replays_into_occupancy_dict(
-            decoded_seconds_by_session_dict['all'], decoded_seconds_by_session_dict['heuristic-filtered'], replays_key='Replays')
-        if export_heuristic_spearman_rows:
-            assert 'spearman-filtered' in decoded_seconds_by_session_dict, "load Figure5 with pbe_filtered_configs including spearman-filtered"
+        decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = deepcopy(decoded_seconds_by_session_dict['all'])
+        epoch_row_names_list: List[str] = ['laps', 'PBEs']
+        title_parts: List[str] = []
+        if enable_heuristic_filtered_row:
+            assert 'heuristic-filtered' in decoded_seconds_by_session_dict, "enable_heuristic_filtered_row=True requires decoded_seconds_by_session_dict['heuristic-filtered']"
+            decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
+                decoded_seconds_by_session, decoded_seconds_by_session_dict['heuristic-filtered'], replays_key='Replays')
+            epoch_row_names_list.append('Replays')
+            title_parts.append('heuristic')
+        ## END if enable_heuristic_filtered_row...
+        if enable_spearman_filtered_row:
+            assert 'spearman-filtered' in decoded_seconds_by_session_dict, "enable_spearman_filtered_row=True requires decoded_seconds_by_session_dict['spearman-filtered'] (load Figure5 with spearman-filtered in pbe_filtered_configs)"
             decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
                 decoded_seconds_by_session, decoded_seconds_by_session_dict['spearman-filtered'], replays_key='SpearmanReplays')
-            epoch_row_names: Tuple[str, ...] = ('laps', 'PBEs', 'Replays', 'SpearmanReplays')
-            title_suffix = ' (heuristic + spearman)'
-        else:
-            epoch_row_names = ('laps', 'PBEs', 'Replays')
-            title_suffix = ''
-        ## END if export_heuristic_spearman_rows...
+            epoch_row_names_list.append('SpearmanReplays')
+            title_parts.append('spearman')
+        ## END if enable_spearman_filtered_row...
+        epoch_row_names: Tuple[str, ...] = tuple(epoch_row_names_list)
+        title_suffix = f" ({' + '.join(title_parts)})" if title_parts else ''
 
         decoded_seconds_by_animal, measured_seconds_by_animal = cls.aggregate_session_nested_occupancy_by_animal(decoded_seconds_by_session, measured_seconds_by_session)
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
                             skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body)
-        out: Dict[str, Any] = dict(export_heuristic_spearman_rows=export_heuristic_spearman_rows, epoch_row_names=epoch_row_names,
+        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
                                    use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
