@@ -8107,6 +8107,7 @@ class Figure5:
         Pass `epoch_row_names` (e.g. ``('laps','PBEs','Replays')``) to set mosaic row order; default is data keys with preferred order laps → PBEs → Replays.
         Pass `prepare_for_publication=True` to apply `PhoPublicationFigureHelper` Artboard-3 fonts/spines and 6.5" max width.
         Pass `export_legend_separately=True` to omit the on-figure legend and write a standalone legend SVG (next to `pdf_export_path`, or `legend_export_path` if given).
+        When ``export_legend_separately=True`` and ``session_track_bounds`` overlays are drawn, also writes a separate Long/Short endcap-line legend SVG (``{stem}_endcap_legend.svg`` next to the decoder legend).
         Pass `session_track_bounds` (DataFrame with ``session``, ``long_notable_x``, ``short_notable_x``) plus `xbin_centers_by_session` to overlay long/short platform/endcap vlines in cm on each session mosaic.
         Pass ``show_only_track_body=True`` (requires ``session_track_bounds``) to crop each mosaic panel's xlim to the long-track innermost endcaps (``long_inner_L``/``long_inner_R``) and autoscale ylims to the occupancy visible in that window.
         Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim on every mosaic panel across sessions/animals/exports (overrides ``show_only_track_body`` xlim when both are set); pass ``None`` to leave xlim free.
@@ -8356,6 +8357,55 @@ class Figure5:
             return out_path
 
 
+        def _export_standalone_endcap_legend(out_path: Path, long_lc=None, short_lc=None) -> Path:
+            """Write a Long/Short endcap-line legend SVG matching ``perform_add_vertical_track_bounds_lines`` styles (incl. Fig5 0.5× linewidth)."""
+            from matplotlib.figure import Figure
+            from matplotlib.lines import Line2D
+            from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import LongShortDisplayConfigManager
+            from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
+            mgr = LongShortDisplayConfigManager()
+            long_kw = mgr.long_epoch_config.as_matplotlib_kwargs()
+            short_kw = mgr.short_epoch_config.as_matplotlib_kwargs()
+            _lw_scale: float = 0.5  # matches Figure5 overlay thinning after perform_add_vertical_track_bounds_lines
+            long_color = long_kw.get('edgecolor', '#0000FFAA')
+            short_color = short_kw.get('edgecolor', '#FF0000AA')
+            long_lw = float(long_kw.get('linewidth', 1.0)) * _lw_scale
+            short_lw = float(short_kw.get('linewidth', 1.0)) * _lw_scale
+            if long_lc is not None:
+                _colors = np.asarray(long_lc.get_colors())
+                if len(_colors) > 0:
+                    long_color = _colors[0]
+                _lws = np.asarray(long_lc.get_linewidths(), dtype=float)
+                if len(_lws) > 0:
+                    long_lw = float(_lws[0])
+            ## END if long_lc is not None...
+            if short_lc is not None:
+                _colors = np.asarray(short_lc.get_colors())
+                if len(_colors) > 0:
+                    short_color = _colors[0]
+                _lws = np.asarray(short_lc.get_linewidths(), dtype=float)
+                if len(_lws) > 0:
+                    short_lw = float(_lws[0])
+            ## END if short_lc is not None...
+            proxy_handles = [
+                Line2D([0], [0], color=long_color, linestyle='dashed', linewidth=long_lw),
+                Line2D([0], [0], color=short_color, linestyle='dashed', linewidth=short_lw),
+            ]
+            proxy_labels = ['Long endcaps', 'Short endcaps']
+            out_path = Path(out_path).resolve()
+            if out_path.suffix.lower() != '.svg':
+                out_path = out_path.with_suffix('.svg')
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _leg_figsize = (2.4, 1.1) if prepare_for_publication else (3.0, 1.4)
+            with fig5_pub_style.rc_context():
+                fig_leg = Figure(figsize=_leg_figsize, dpi=dpi)
+                fig_leg.legend(proxy_handles, proxy_labels, loc='center', frameon=True, fontsize=_legend_fs)
+                savefig_svg_semantic(fig_leg, out_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, transparent=True)
+                plt.close(fig_leg)
+            print(f'exported Figure5 endcap legend SVG: {out_path}')
+            return out_path
+
+
         def _resolve_epoch_row_names(_decoded_seconds_dict_dict) -> List[str]:
             """Prefer laps → PBEs → Replays; append any other epoch keys present under pre-delta."""
             _present = list((_decoded_seconds_dict_dict.get('pre-delta') or {}).keys())
@@ -8533,7 +8583,10 @@ class Figure5:
         _include_fig_legend: bool = (not export_legend_separately)
         _captured_legend_handles = None
         _captured_legend_labels = None
+        _captured_endcap_long_lc = None
+        _captured_endcap_short_lc = None
         legend_svg_path = None
+        endcap_legend_svg_path = None
         if split_by_session:
             assert is_session_nested, "split_by_session=True requires session-nested occupancy from compute_decoded_occupancy(..., split_by_session=True)"
             session_names = list(full_epoch_occupancy_seconds_dict_dict.keys())
@@ -8640,6 +8693,10 @@ class Figure5:
                                             _bounds_lc.set_zorder(0)  # behind occupancy stairs (zorder=3)
                                         ## END if _bounds_lc is not None...
                                     ## END for _bounds_lc in (_long_lc, _short_lc)...
+                                    if (_captured_endcap_long_lc is None) and (_long_lc is not None):
+                                        _captured_endcap_long_lc = _long_lc
+                                    if (_captured_endcap_short_lc is None) and (_short_lc is not None):
+                                        _captured_endcap_short_lc = _short_lc
                                 ## END for _ax_key in _data_ax_keys...
                                 if (_global_xlim is None) and show_only_track_body:
                                     _tb_xlim = _subfn_apply_show_only_track_body(ax_dict, _data_ax_keys, _bounds_row)
@@ -8721,8 +8778,24 @@ class Figure5:
                     else:
                         _leg_out = Path('output') / 'Figure5_legend.svg'
                     legend_svg_path = _export_standalone_legend(_captured_legend_handles, _captured_legend_labels, _leg_out)
+                ## END if export_legend_separately and (_captured_legend_handles is not None)...
+                if export_legend_separately and ((_captured_endcap_long_lc is not None) or (_captured_endcap_short_lc is not None)):
+                    if pdf_export_path is not None:
+                        _merged = Path(pdf_export_path)
+                        if _merged.suffix.lower() != '.svg':
+                            _merged = _merged.with_suffix('.svg')
+                        _endcap_leg_out = _merged.with_name(f'{_merged.stem}_endcap_legend.svg')
+                    elif legend_export_path is not None:
+                        _leg_base = Path(legend_export_path)
+                        if _leg_base.suffix.lower() != '.svg':
+                            _leg_base = _leg_base.with_suffix('.svg')
+                        _endcap_leg_out = _leg_base.with_name(f'{_leg_base.stem}_endcap_legend.svg' if (not _leg_base.stem.endswith('_legend')) else f'{_leg_base.stem[:-len("_legend")]}_endcap_legend.svg')
+                    else:
+                        _endcap_leg_out = Path('output') / 'Figure5_endcap_legend.svg'
+                    endcap_legend_svg_path = _export_standalone_endcap_legend(_endcap_leg_out, long_lc=_captured_endcap_long_lc, short_lc=_captured_endcap_short_lc)
+                ## END if export_legend_separately and ((_captured_endcap_long_lc is not None) or (_captured_endcap_short_lc is not None))...
 
-            return (session_figs, session_ax_dicts), (measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict), merged_svg_path, legend_svg_path
+            return (session_figs, session_ax_dicts), (measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict), merged_svg_path, legend_svg_path, endcap_legend_svg_path
 
         assert (not is_session_nested), "session-nested occupancy requires split_by_session=True"
 
@@ -8787,12 +8860,13 @@ class Figure5:
                 else:
                     _leg_out = Path('output') / 'Figure5_legend.svg'
                 legend_svg_path = _export_standalone_legend(_captured_legend_handles, _captured_legend_labels, _leg_out)
+            ## END if export_legend_separately and (_captured_legend_handles is not None)...
             # _out_figs_dict[a_lap_pbe_epoch_name] = (fig, ax_dict)
         else:
             fig = None
             ax_dict = None
 
-        return (fig, ax_dict), (measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict), merged_svg_path, legend_svg_path
+        return (fig, ax_dict), (measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict), merged_svg_path, legend_svg_path, endcap_legend_svg_path
 
 
     @classmethod
