@@ -726,8 +726,9 @@ class HierarchicalSessionInventory:
     _DECODER_N_CELLS_ORDER: Tuple[str, ...] = ('long_LR', 'long_RL', 'short_LR', 'short_RL')
     _DECODER_N_CELLS_PEAK_COL_SUFFIX: str = 'pf1D_peak'
     _DECODER_N_CELLS_COL_LABELS: Tuple[str, ...] = ('Long\u25C0 cells', 'Long\u25B6 cells', 'Short\u25C0 cells', 'Short\u25B6 cells')  # Long◀ / Long▶ / Short◀ / Short▶ (DataFrame/HTML)
-    # Matplotlib SVG/PDF: Arial lacks U+25C0/U+25B6 → tofu boxes; mathtext black triangles embed as vector paths
-    _DECODER_N_CELLS_MPL_HEADER_LABELS: Tuple[str, ...] = (r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$')
+    # Real SVG <text> labels (no mathtext paths). Arial lacks U+25C0/U+25B6 → draw these with DejaVu Sans (see export_hierarchical_table).
+    _DECODER_N_CELLS_MPL_HEADER_LABELS: Tuple[str, ...] = ('Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6')  # Long◀ / Long▶ / Short◀ / Short▶
+    _DECODER_DIRECTION_SVG_FONT: str = 'DejaVu Sans'  # glyph-capable font so ◀/▶ stay as text under svg.fonttype='none'
     _EDGE_COLOR: str = '#c5c5c5'
     _NODE_COLORS: Tuple[str, ...] = ('#1f77b4', '#ff7f0e', '#2ca02c', '#d62728')
     _DEPTH_X_STEP: float = 1.45
@@ -1040,7 +1041,7 @@ class HierarchicalSessionInventory:
     @classmethod
     @function_attributes(short_name=None, tags=['matplotlib', 'table', 'figure', 'svg', 'output'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-11-10 03:30', related_items=[])
     def export_hierarchical_table(cls, df: pd.DataFrame,
-            output_stem="output/recording_table", save_image_extensions = [".svg"], width=6.25, row_height=0.25, fontsize=9, save_csv: bool = False, **kwargs):
+            output_stem="output/recording_table", save_image_extensions = [".svg"], width=6.25, row_height=0.25, fontsize: Optional[float] = None, header_fontsize: Optional[float] = None, save_csv: bool = False, prepare_for_publication: bool = True, **kwargs):
         """Render contiguous animal/session groups as visually merged cells.
         Input: one row per animal × session × period.
 
@@ -1060,6 +1061,10 @@ class HierarchicalSessionInventory:
             [Place cells → Long◀ / Long▶ / Short◀ / Short▶]
 
         Figure size: default width 6.25" (publication column; auto-widened when place-cell columns are present); height = (header + n_rows) * row_height.
+        When ``prepare_for_publication=True`` (default), uses Artboard-3 sizes (header ≈9.087 pt, body ≈8.077 pt) and Arial via ``PhoPublicationFigureHelper``.
+        Pass ``fontsize`` / ``header_fontsize`` to override body / header sizes.
+        SVG export uses ``svg.fonttype='none'`` so labels are real ``<text>`` objects (not path outlines). Place-cell direction
+        triangles (◀/▶) use DejaVu Sans (Arial lacks those glyphs); avoid mathtext so triangles are not converted to paths.
 
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import HierarchicalSessionInventory
@@ -1079,15 +1084,26 @@ class HierarchicalSessionInventory:
 
 
         """
+        prepare_for_publication = bool(prepare_for_publication)
+        pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': '600', 'figure.frameon': False})
+        _artboard_sizes = PhoPublicationFigureHelper.artboard3_fig3_style['sizes']
+        if prepare_for_publication:
+            body_fontsize: float = float(fontsize) if (fontsize is not None) else float(_artboard_sizes['tick_label'])  # ≈8.077
+            header_fs: float = float(header_fontsize) if (header_fontsize is not None) else float(_artboard_sizes['title_body'])  # ≈9.087
+        else:
+            body_fontsize = float(fontsize) if (fontsize is not None) else 9.0
+            header_fs = float(header_fontsize) if (header_fontsize is not None) else body_fontsize
+        ## END if prepare_for_publication...
+
         periods = ["pre-delta", "post-delta"]
-        period_display_labels = {"pre-delta": r"pre-$\Delta$", "post-delta": r"post-$\Delta$"}
+        period_display_labels = {"pre-delta": "pre-\u0394", "post-delta": "post-\u0394"}  # real Unicode Δ (not mathtext paths)
         metrics = ["lap_events", "lap_bins", "pbe_events", "pbe_bins"]
         keys = ["animal", "session"]
         _legacy_decoder_col_labels: Tuple[str, ...] = ('long_LR cells', 'long_RL cells', 'short_LR cells', 'short_RL cells')
         df = df.rename(columns={legacy: preferred for legacy, preferred in zip(_legacy_decoder_col_labels, cls._DECODER_N_CELLS_COL_LABELS) if legacy in df.columns}, inplace=False)
         decoder_cols: List[str] = [c for c in cls._DECODER_N_CELLS_COL_LABELS if c in df.columns]
         _decoder_label_to_mpl: Dict[str, str] = dict(zip(cls._DECODER_N_CELLS_COL_LABELS, cls._DECODER_N_CELLS_MPL_HEADER_LABELS))
-        decoder_header_labels: List[str] = [_decoder_label_to_mpl.get(c, c.replace(' cells', '')) for c in decoder_cols]  # mathtext triangles for SVG
+        decoder_header_labels: List[str] = [_decoder_label_to_mpl.get(c, c.replace(' cells', '')) for c in decoder_cols]  # Long◀ / … as real text
 
         required = keys + ["pre_post"] + metrics
         missing = set(required) - set(df.columns)
@@ -1176,213 +1192,228 @@ class HierarchicalSessionInventory:
         total_height = header_height + n
         fig_height = total_height * row_height  # inches; scales with session rows
 
-        fig, ax = plt.subplots(
-            figsize=(width, fig_height),
-            facecolor="white",
-        )
-        fig.subplots_adjust(left=0.01, right=0.99, top=0.99, bottom=0.01)
-        ax.set_xlim(0, edges[-1])
-        ax.set_ylim(total_height, 0)
-        ax.axis("off")
-
-        def text(x, y, label, *, ha="center", bold=False):
-            ax.text(
-                x, y, label,
-                ha=ha,
-                va="center",
-                fontsize=fontsize,
-                fontweight="bold" if bold else "normal",
-                color="#20262c",
+        with pub_style.rc_context():
+            fig, ax = plt.subplots(
+                figsize=(width, fig_height),
+                facecolor="white",
             )
+            fig.subplots_adjust(left=0.01, right=0.99, top=0.99, bottom=0.01)
+            ax.set_xlim(0, edges[-1])
+            ax.set_ylim(total_height, 0)
+            ax.axis("off")
 
-        def rule(y, left=0, right=None, color="#cdd2d7", lw=0.5):
-            ax.hlines(
-                y,
-                left,
-                edges[-1] if right is None else right,
-                color=color,
-                linewidth=lw,
-            )
+            def text(x, y, label, *, ha="center", bold=False, size: Optional[float] = None, fontfamily: Optional[str] = None):
+                _fs = float(size) if (size is not None) else (header_fs if bold else body_fontsize)
+                _label_str = str(label)
+                # ◀/▶ need a glyph-capable face under svg.fonttype='none' (Arial → tofu); keep as real <text>
+                _needs_direction_font: bool = (('\u25C0' in _label_str) or ('\u25B6' in _label_str))
+                _ff = fontfamily if (fontfamily is not None) else (cls._DECODER_DIRECTION_SVG_FONT if _needs_direction_font else None)
+                _text_kw: Dict[str, Any] = dict(
+                    ha=ha,
+                    va="center",
+                    fontsize=_fs,
+                    fontweight="bold" if bold else "normal",
+                    color="#20262c",
+                )
+                if _ff is not None:
+                    _text_kw['fontfamily'] = _ff
+                ax.text(x, y, _label_str, **_text_kw)
 
-        # Header background.
-        ax.add_patch(Rectangle(
-            (0, 0), edges[-1], header_height,
-            facecolor="#e9edf1", edgecolor="none",
-        ))
 
-        # Identifier headers span all three header tiers.
-        text(
-            (edges[0] + edges[1]) / 2,
-            header_height / 2,
-            "Animal",
-            bold=True,
-        )
-        text(
-            (edges[1] + edges[2]) / 2,
-            header_height / 2,
-            "Recording session",
-            bold=True,
-        )
+            def rule(y, left=0, right=None, color="#cdd2d7", lw=0.5):
+                ax.hlines(
+                    y,
+                    left,
+                    edges[-1] if right is None else right,
+                    color=color,
+                    linewidth=lw,
+                )
 
-        for p, period in enumerate(periods):
-            first = 2 + p * 4
-            last = first + 4
 
-            # Tier 1: pre-Δ / post-Δ (mathtext).
+            # Header background.
+            ax.add_patch(Rectangle(
+                (0, 0), edges[-1], header_height,
+                facecolor="#e9edf1", edgecolor="none",
+            ))
+
+            # Identifier headers span all three header tiers.
             text(
-                (edges[first] + edges[last]) / 2,
-                h1 / 2,
-                period_display_labels.get(period, period),
+                (edges[0] + edges[1]) / 2,
+                header_height / 2,
+                "Animal",
                 bold=True,
             )
-            rule(h1, edges[first] + 0.08, edges[last] - 0.08)
-
-            # Tier 2: Laps / PBEs.
-            for offset, label in [(0, "Laps"), (2, "PBEs")]:
-                j = first + offset
-                text(
-                    (edges[j] + edges[j + 2]) / 2,
-                    h1 + h2 / 2,
-                    label,
-                    bold=True,
-                )
-                rule(
-                    h1 + h2,
-                    edges[j] + 0.08,
-                    edges[j + 2] - 0.08,
-                )
-
-            # Tier 3: events / time bins.
-            for offset, label in enumerate(
-                ["events", "time bins", "events", "time bins"]
-            ):
-                j = first + offset
-                text(
-                    (edges[j] + edges[j + 1]) / 2,
-                    h1 + h2 + h3 / 2,
-                    label,
-                )
-
-        if len(decoder_cols) > 0:
-            first = 2 + 8
-            last = first + len(decoder_cols)
             text(
-                (edges[first] + edges[last]) / 2,
-                h1 / 2,
-                "Place cells",
+                (edges[1] + edges[2]) / 2,
+                header_height / 2,
+                "Recording session",
                 bold=True,
             )
-            rule(h1, edges[first] + 0.08, edges[last] - 0.08)
-            for offset, label in enumerate(decoder_header_labels):
-                j = first + offset
+
+            for p, period in enumerate(periods):
+                first = 2 + p * 4
+                last = first + 4
+
+                # Tier 1: pre-Δ / post-Δ (mathtext).
                 text(
-                    (edges[j] + edges[j + 1]) / 2,
-                    h1 + (h2 + h3) / 2,
-                    label,
+                    (edges[first] + edges[last]) / 2,
+                    h1 / 2,
+                    period_display_labels.get(period, period),
                     bold=True,
                 )
-            ## END for offset, label in enumerate(decoder_header_labels)...
-        ## END if len(decoder_cols) > 0...
+                rule(h1, edges[first] + 0.08, edges[last] - 0.08)
 
-        # Body: one row per recording session.
-        for i, (_, row) in enumerate(wide.iterrows()):
-            y = header_height + i
+                # Tier 2: Laps / PBEs.
+                for offset, label in [(0, "Laps"), (2, "PBEs")]:
+                    j = first + offset
+                    text(
+                        (edges[j] + edges[j + 2]) / 2,
+                        h1 + h2 / 2,
+                        label,
+                        bold=True,
+                    )
+                    rule(
+                        h1 + h2,
+                        edges[j] + 0.08,
+                        edges[j + 2] - 0.08,
+                    )
 
-            if i % 2:
-                ax.add_patch(Rectangle(
-                    (edges[1], y),
-                    edges[-1] - edges[1],
-                    1,
-                    facecolor="#f3f5f7",
-                    edgecolor="none",
-                ))
+                # Tier 3: events / time bins.
+                for offset, label in enumerate(
+                    ["events", "time bins", "events", "time bins"]
+                ):
+                    j = first + offset
+                    text(
+                        (edges[j] + edges[j + 1]) / 2,
+                        h1 + h2 + h3 / 2,
+                        label,
+                    )
 
-            text(
-                edges[1] + 0.12,
-                y + 0.5,
-                str(sessions[i]),
-                ha="left",
-            )
-
-            for j, value in enumerate(row, start=2):
-                label = "—" if pd.isna(value) else f"{int(value):,}"
+            if len(decoder_cols) > 0:
+                first = 2 + 8
+                last = first + len(decoder_cols)
                 text(
-                    edges[j + 1] - 0.12,
+                    (edges[first] + edges[last]) / 2,
+                    h1 / 2,
+                    "Place cells",
+                    bold=True,
+                )
+                rule(h1, edges[first] + 0.08, edges[last] - 0.08)
+                for offset, label in enumerate(decoder_header_labels):
+                    j = first + offset
+                    text(
+                        (edges[j] + edges[j + 1]) / 2,
+                        h1 + (h2 + h3) / 2,
+                        label,
+                        bold=True,
+                    )
+                ## END for offset, label in enumerate(decoder_header_labels)...
+            ## END if len(decoder_cols) > 0...
+
+            # Body: one row per recording session.
+            for i, (_, row) in enumerate(wide.iterrows()):
+                y = header_height + i
+
+                if i % 2:
+                    ax.add_patch(Rectangle(
+                        (edges[1], y),
+                        edges[-1] - edges[1],
+                        1,
+                        facecolor="#f3f5f7",
+                        edgecolor="none",
+                    ))
+
+                text(
+                    edges[1] + 0.12,
                     y + 0.5,
-                    label,
-                    ha="right",
+                    str(sessions[i]),
+                    ha="left",
                 )
 
-            if i < n - 1:
-                rule(y + 1, edges[1], lw=0.35)
+                for j, value in enumerate(row, start=2):
+                    label = "—" if pd.isna(value) else f"{int(value):,}"
+                    text(
+                        edges[j + 1] - 0.12,
+                        y + 0.5,
+                        label,
+                        ha="right",
+                    )
 
-        # Merged animal labels.
-        for start, stop in animal_runs:
-            text(
-                edges[0] + 0.10,
-                header_height + (start + stop) / 2,
-                str(animals[start]),
-                ha="left",
-                bold=True,
-            )
+                if i < n - 1:
+                    rule(y + 1, edges[1], lw=0.35)
 
-            if stop < n:
-                rule(
-                    header_height + stop,
-                    color="#89939d",
-                    lw=0.8,
+            # Merged animal labels.
+            for start, stop in animal_runs:
+                text(
+                    edges[0] + 0.10,
+                    header_height + (start + stop) / 2,
+                    str(animals[start]),
+                    ha="left",
+                    bold=True,
                 )
 
-        # Thin separator between pre and post column groups.
-        ax.vlines(
-            edges[6],
-            0,
-            total_height,
-            color="#b0b8c0",
-            linewidth=0.6,
-        )
-        if len(decoder_cols) > 0:
+                if stop < n:
+                    rule(
+                        header_height + stop,
+                        color="#89939d",
+                        lw=0.8,
+                    )
+
+            # Thin separator between pre and post column groups.
             ax.vlines(
-                edges[10],
+                edges[6],
                 0,
                 total_height,
                 color="#b0b8c0",
                 linewidth=0.6,
             )
-        ## END if len(decoder_cols) > 0...
+            if len(decoder_cols) > 0:
+                ax.vlines(
+                    edges[10],
+                    0,
+                    total_height,
+                    color="#b0b8c0",
+                    linewidth=0.6,
+                )
+            ## END if len(decoder_cols) > 0...
 
-        rule(0, color="#46515c", lw=0.9)
-        rule(header_height, color="#46515c", lw=0.8)
-        rule(total_height, color="#46515c", lw=0.9)
+            rule(0, color="#46515c", lw=0.9)
+            rule(header_height, color="#46515c", lw=0.8)
+            rule(total_height, color="#46515c", lw=0.9)
 
-        _out_files = []
+            _out_files = []
 
-        if output_stem is not None:
-            stem = Path(output_stem)
-            stem.parent.mkdir(parents=False, exist_ok=True)
-            # save_image_extensions = [".pdf", ".svg", ".png"]
-            if isinstance(save_image_extensions, str):
-                save_image_extensions = [save_image_extensions] ## make single element list
+            if output_stem is not None:
+                stem = Path(output_stem)
+                stem.parent.mkdir(parents=False, exist_ok=True)
+                # save_image_extensions = [".pdf", ".svg", ".png"]
+                if isinstance(save_image_extensions, str):
+                    save_image_extensions = [save_image_extensions] ## make single element list
 
             
-            for extension in save_image_extensions:
-                save_path = stem.with_suffix(extension)
-                # Keep exact figsize (default 6.25" × auto height); avoid bbox_inches='tight' resizing the SVG.
-                fig.savefig(save_path, dpi=600, bbox_inches=None, pad_inches=0, facecolor="white")
-                print(f'saved to "{save_path.as_posix()}"')
-                _out_files.append(save_path)
-            ## END for extension in save_image_extensions...
+                for extension in save_image_extensions:
+                    save_path = stem.with_suffix(extension)
+                    # Keep exact figsize (default 6.25" × auto height); avoid bbox_inches='tight' resizing the SVG.
+                    # Force svg.fonttype='none' so labels stay editable <text> (mathtext/path mode converts to outlines).
+                    _savefig_rc = dict(pub_style.mpl_rc)
+                    if str(extension).lower() == '.svg':
+                        _savefig_rc['svg.fonttype'] = 'none'
+                    with mpl.rc_context(_savefig_rc):
+                        fig.savefig(save_path, dpi=600, bbox_inches=None, pad_inches=0, facecolor="white")
+                    print(f'saved to "{save_path.as_posix()}"')
+                    _out_files.append(save_path)
+                ## END for extension in save_image_extensions...
 
 
-            if save_csv:
-                # Preserve the hierarchical column headers in the CSV.
-                save_path = stem.with_suffix(".csv")
-                wide.to_csv(save_path)
-                print(f'saved to "{save_path.as_posix()}"')
-                _out_files.append(save_path)
+                if save_csv:
+                    # Preserve the hierarchical column headers in the CSV.
+                    save_path = stem.with_suffix(".csv")
+                    wide.to_csv(save_path)
+                    print(f'saved to "{save_path.as_posix()}"')
+                    _out_files.append(save_path)
 
-        else:
-            print(f'skipping all saves because output_stem is None!')
+            else:
+                print(f'skipping all saves because output_stem is None!')
 
 
         return fig, ax, wide, _out_files
