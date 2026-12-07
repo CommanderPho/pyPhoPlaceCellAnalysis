@@ -8365,7 +8365,7 @@ class Figure5:
 
 
         def _export_standalone_legend(handles, labels, out_path: Path) -> Path:
-            """Write a legend-only SVG using Line2D proxies (semantic groups via ``savefig_svg_semantic``)."""
+            """Write a legend-only SVG using Line2D proxies in a horizontal stack (semantic groups via ``savefig_svg_semantic``)."""
             from matplotlib.figure import Figure
             from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
             proxy_handles, proxy_labels = _proxify_legend_handles(handles, labels)
@@ -8373,10 +8373,11 @@ class Figure5:
             if out_path.suffix.lower() != '.svg':
                 out_path = out_path.with_suffix('.svg')
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            _leg_figsize = (2.6, 1.5) if prepare_for_publication else (3.2, 2.0)
+            _n_items: int = max(len(proxy_handles), 1)
+            _leg_figsize = (max(2.8, 0.95 * float(_n_items)), 0.55) if prepare_for_publication else (max(3.4, 1.1 * float(_n_items)), 0.7)
             with fig5_pub_style.rc_context():
                 fig_leg = Figure(figsize=_leg_figsize, dpi=dpi)
-                fig_leg.legend(proxy_handles, proxy_labels, loc='center', frameon=True, fontsize=_legend_fs)
+                fig_leg.legend(proxy_handles, proxy_labels, loc='center', frameon=True, fontsize=_legend_fs, ncol=_n_items, columnspacing=1.0, handletextpad=0.4)
                 savefig_svg_semantic(fig_leg, out_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, transparent=True)
                 plt.close(fig_leg)
             print(f'exported Figure5 legend SVG: {out_path}')
@@ -8384,7 +8385,7 @@ class Figure5:
 
 
         def _export_standalone_endcap_legend(out_path: Path, long_lc=None, short_lc=None) -> Path:
-            """Write a Long/Short endcap-line legend SVG matching ``perform_add_vertical_track_bounds_lines`` styles (incl. Fig5 0.5× linewidth)."""
+            """Write a Long/Short endcap-line legend SVG (horizontal stack) matching ``perform_add_vertical_track_bounds_lines`` styles (incl. Fig5 0.5× linewidth)."""
             from matplotlib.figure import Figure
             from matplotlib.lines import Line2D
             from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import LongShortDisplayConfigManager
@@ -8422,10 +8423,11 @@ class Figure5:
             if out_path.suffix.lower() != '.svg':
                 out_path = out_path.with_suffix('.svg')
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            _leg_figsize = (2.4, 1.1) if prepare_for_publication else (3.0, 1.4)
+            _n_items: int = max(len(proxy_handles), 1)
+            _leg_figsize = (max(2.4, 1.15 * float(_n_items)), 0.5) if prepare_for_publication else (max(3.0, 1.35 * float(_n_items)), 0.65)
             with fig5_pub_style.rc_context():
                 fig_leg = Figure(figsize=_leg_figsize, dpi=dpi)
-                fig_leg.legend(proxy_handles, proxy_labels, loc='center', frameon=True, fontsize=_legend_fs)
+                fig_leg.legend(proxy_handles, proxy_labels, loc='center', frameon=True, fontsize=_legend_fs, ncol=_n_items, columnspacing=1.0, handletextpad=0.4)
                 savefig_svg_semantic(fig_leg, out_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, transparent=True)
                 plt.close(fig_leg)
             print(f'exported Figure5 endcap legend SVG: {out_path}')
