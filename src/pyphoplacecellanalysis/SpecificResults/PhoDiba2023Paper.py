@@ -8107,6 +8107,7 @@ class Figure5:
         Pass `prepare_for_publication=True` to apply `PhoPublicationFigureHelper` Artboard-3 fonts/spines and 6.5" max width.
         Pass `export_legend_separately=True` to omit the on-figure legend and write a standalone legend SVG (next to `pdf_export_path`, or `legend_export_path` if given).
         Pass `session_track_bounds` (DataFrame with ``session``, ``long_notable_x``, ``short_notable_x``) plus `xbin_centers_by_session` to overlay long/short platform/endcap vlines in cm on each session mosaic.
+        Pass ``show_only_track_body=True`` (requires ``session_track_bounds``) to crop each mosaic panel's xlim to the long-track innermost endcaps (``long_inner_L``/``long_inner_R``) and autoscale ylims to the occupancy visible in that window.
         """
         if enable_figure:
             import matplotlib.pyplot as plt
@@ -8161,6 +8162,87 @@ class Figure5:
             assert len(_missing_bounds_cols) == 0, f"session_track_bounds missing required columns: {_missing_bounds_cols}"
             assert xbin_centers_by_session is not None, "session_track_bounds requires xbin_centers_by_session so occupancy stairs use cm x-axis (cannot overlay cm endcaps on bin-index axes)"
             bounds_by_session = session_track_bounds.set_index('session', drop=False)
+        if show_only_track_body:
+            assert bounds_by_session is not None, "show_only_track_body=True requires session_track_bounds (long innermost endcaps define xlim)"
+
+        def _subfn_track_body_xlim_from_bounds_row(bounds_row) -> Tuple[float, float]:
+            """Long-track innermost endcaps (platform/track junctions) as ``(x_min, x_max)`` — excludes outer platforms."""
+            _x0 = bounds_row['long_inner_L'] if (hasattr(bounds_row, 'index') and ('long_inner_L' in bounds_row.index)) else getattr(bounds_row, 'long_inner_L', None)
+            _x1 = bounds_row['long_inner_R'] if (hasattr(bounds_row, 'index') and ('long_inner_R' in bounds_row.index)) else getattr(bounds_row, 'long_inner_R', None)
+            if (_x0 is not None) and (_x1 is not None) and np.isfinite(float(_x0)) and np.isfinite(float(_x1)):
+                _x0, _x1 = float(_x0), float(_x1)
+                return (min(_x0, _x1), max(_x0, _x1))
+            long_notable_x = tuple(bounds_row.long_notable_x)  # (outer_L, inner_L, inner_R, outer_R)
+            assert len(long_notable_x) >= 3, f"long_notable_x must be a 4-tuple (outer_L, inner_L, inner_R, outer_R); got {long_notable_x!r}"
+            _x0, _x1 = float(long_notable_x[1]), float(long_notable_x[2])
+            return (min(_x0, _x1), max(_x0, _x1))
+
+
+        def _subfn_autoscale_ylim_to_xlim(ax, x_min: float, x_max: float, y_pad_frac: float = 0.05) -> None:
+            """Set ylim from occupancy stairs/lines whose vertices fall inside ``[x_min, x_max]`` (floor at 0)."""
+            y_vals: List[float] = []
+            for artist in list(ax.patches) + list(ax.lines):
+                try:
+                    if hasattr(artist, 'get_path'):
+                        verts = np.asarray(artist.get_path().vertices, dtype=float)
+                    elif hasattr(artist, 'get_xydata'):
+                        verts = np.asarray(artist.get_xydata(), dtype=float)
+                    else:
+                        continue
+                except Exception:
+                    continue
+                if (verts is None) or (len(verts) == 0) or (verts.ndim != 2) or (verts.shape[1] < 2):
+                    continue
+                mask = (verts[:, 0] >= x_min) & (verts[:, 0] <= x_max) & np.isfinite(verts[:, 1])
+                if np.any(mask):
+                    y_vals.append(float(np.nanmax(verts[mask, 1])))
+            ## END for artist in list(ax.patches) + list(ax.lines)...
+            ax.set_autoscaley_on(False)
+            if len(y_vals) == 0:
+                ax.relim()
+                ax.autoscale_view(scalex=False, scaley=True)
+                _ymin, _ymax = ax.get_ylim()
+                ax.set_ylim(0.0, max(float(_ymax), 1e-6))
+                ax.set_autoscaley_on(False)
+                return
+            y_max = float(np.nanmax(y_vals))
+            if (not np.isfinite(y_max)) or (y_max <= 0):
+                y_max = 1e-6
+            ax.set_ylim(0.0, y_max * (1.0 + float(y_pad_frac)))
+
+
+        def _subfn_force_xlim(ax, x_min: float, x_max: float) -> None:
+            ax.use_sticky_edges = False
+            ax.set_autoscalex_on(False)
+            try:
+                ax.set_xlim(x_min, x_max, auto=False)
+            except TypeError:
+                ax.set_xlim(x_min, x_max)
+            ax.margins(x=0)
+
+
+        def _subfn_apply_show_only_track_body(ax_dict, data_ax_keys, bounds_row) -> Tuple[float, float]:
+            """Crop mosaic panels to long-track body; disable x-autoscale so stairs dataLim cannot reopen the platforms."""
+            x_min, x_max = _subfn_track_body_xlim_from_bounds_row(bounds_row)
+            _data_axes = [ax_dict[k] for k in data_ax_keys]
+            _data_ax_set = set(_data_axes)
+            for ax in _data_axes:
+                _subfn_force_xlim(ax, x_min, x_max)
+                _subfn_autoscale_ylim_to_xlim(ax, x_min, x_max)
+                ## rescale measured twin axes (share x with this panel but are not mosaic data axes)
+                for _twin in ax.figure.axes:
+                    if (_twin is ax) or (_twin in _data_ax_set):
+                        continue
+                    try:
+                        if not ax.get_shared_x_axes().joined(_twin, ax):
+                            continue
+                    except Exception:
+                        continue
+                    _subfn_force_xlim(_twin, x_min, x_max)
+                    _subfn_autoscale_ylim_to_xlim(_twin, x_min, x_max)
+                ## END for _twin in ax.figure.axes...
+            ## END for ax in _data_axes...
+            return (x_min, x_max)
 
         def _is_session_nested_occupancy(occupancy_dict_dict) -> bool:
             return (len(occupancy_dict_dict) > 0) and set(occupancy_dict_dict.keys()).isdisjoint(_PERIOD_KEYS)
@@ -8469,6 +8551,7 @@ class Figure5:
             measured_epoch_occupancy_fractional_dict_dict = {}
             session_figs = {}
             session_ax_dicts = {}
+            _track_body_xlim_by_session: Dict[str, Tuple[float, float]] = {}
 
             for session_name in session_names:
                 sess_decoded_seconds = full_epoch_occupancy_seconds_dict_dict[session_name]
@@ -8545,6 +8628,11 @@ class Figure5:
                                         ## END if _bounds_lc is not None...
                                     ## END for _bounds_lc in (_long_lc, _short_lc)...
                                 ## END for _ax_key in _data_ax_keys...
+                                if show_only_track_body:
+                                    _tb_xlim = _subfn_apply_show_only_track_body(ax_dict, _data_ax_keys, _bounds_row)
+                                    _track_body_xlim_by_session[session_name] = _tb_xlim
+                                    print(f'Figure5.main: show_only_track_body session="{session_name}" xlim={_tb_xlim}')
+                                ## END if show_only_track_body...
                         # Skip figure-level title when left spanning label already names the group (e.g. "Animal: gor01")
                         if _outer_label is None:
                             _sess_suptitle = f'{session_name}' if prepare_for_publication else f'Figure 5 — measured vs decoded occupancy | {session_name}'
@@ -8588,6 +8676,16 @@ class Figure5:
                         _savefig_rc['svg.fonttype'] = 'none'
                     with mpl.rc_context(_savefig_rc):
                         for session_name, sess_fig in session_figs.items():
+                            ## Re-assert track-body xlim immediately before save (stairs dataLim / constrained layout can reopen x)
+                            if show_only_track_body and (session_name in _track_body_xlim_by_session) and (session_name in session_ax_dicts):
+                                _x_min, _x_max = _track_body_xlim_by_session[session_name]
+                                _sess_ax_dict = session_ax_dicts[session_name]
+                                for _ax in _sess_ax_dict.values():
+                                    if (not hasattr(_ax, 'set_xlim')) or (not _ax.axison):
+                                        continue
+                                    _subfn_force_xlim(_ax, _x_min, _x_max)
+                                ## END for _ax in _sess_ax_dict.values()...
+                            ## END if show_only_track_body and (session_name in _track_body_xlim_by_session)...
                             sess_stem: str = str(session_name).replace('/', '_').replace('\\', '_').replace('|', '_').replace(':', '_')
                             sess_svg_path = per_session_svg_dir.joinpath(f'{sess_stem}.svg')
                             savefig_svg_semantic(sess_fig, sess_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi)
@@ -9779,6 +9877,7 @@ class Figure5:
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
+        Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
         """
         assert 'all' in decoded_seconds_by_session_dict and 'heuristic-filtered' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all' and 'heuristic-filtered'"
         export_folder = Path(export_folder)
