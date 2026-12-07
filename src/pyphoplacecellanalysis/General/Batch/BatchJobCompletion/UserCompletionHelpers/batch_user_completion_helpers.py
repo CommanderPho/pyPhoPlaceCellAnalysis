@@ -4720,19 +4720,19 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
     from pyphoplacecellanalysis.Pho2D.track_shape_drawing import resolve_1D_track_boundary_x_positions, perform_add_1D_track_bounds_lines
 
     def _subfn_format_publication_decoder_label(raw_name: str) -> str:
-        """Map internal decoder names (`long_LR`, `long_RL`, `short_LR`, `short_RL`) to publication labels with Unicode arrows (`Long →`, `Long ←`, `Short →`, `Short ←`)."""
+        """Map internal decoder names (`long_LR`, `long_RL`, `short_LR`, `short_RL`) to publication labels with bold Unicode triangles, no space (`Long◀`, `Long▶`, `Short◀`, `Short▶`)."""
         pub_map = {
-            'long_LR': 'Long \u2192',
-            'long_RL': 'Long \u2190',
-            'short_LR': 'Short \u2192',
-            'short_RL': 'Short \u2190',
+            'long_LR': 'Long\u25C0',  # Long◀
+            'long_RL': 'Long\u25B6',  # Long▶
+            'short_LR': 'Short\u25C0',
+            'short_RL': 'Short\u25B6',
             'long': 'Long',
             'short': 'Short',
         }
         key_str: str = str(raw_name)
         if key_str in pub_map:
             return pub_map[key_str]
-        out_str: str = key_str.replace('_LR', ' \u2192').replace('_RL', ' \u2190')
+        out_str: str = key_str.replace('_LR', '\u25C0').replace('_RL', '\u25B6')
         if out_str.startswith('long'):
             out_str = 'Long' + out_str[4:]
         elif out_str.startswith('short'):
@@ -5346,7 +5346,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
                     if is_first_chunk:
                         ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
                         ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
-                        ax_cum_ctx.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5, fontweight='bold', color='white')
+                        ax_cum_ctx.set_yticklabels(['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], fontsize=6.5, fontweight='bold', color='white')
                         ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
                     else:
                         ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
@@ -5381,10 +5381,10 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
                         ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
                         ax_occ.tick_params(axis='y', left=False, labelleft=False)
                         try:
-                            PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                            PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
                                                                                           additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
                         except Exception:
-                            for _yi, _lab in zip([0.5 * n_occ_pos_local, 1.5 * n_occ_pos_local, 2.5 * n_occ_pos_local, 3.5 * n_occ_pos_local], ['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190']):
+                            for _yi, _lab in zip([0.5 * n_occ_pos_local, 1.5 * n_occ_pos_local, 2.5 * n_occ_pos_local, 3.5 * n_occ_pos_local], ['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6']):
                                 ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
                             ## END for _yi, _lab in zip(...)...
 
@@ -5901,15 +5901,15 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
 
     def _subfn_format_publication_decoder_label(raw_name: str) -> str:
-        """Map internal decoder names to publication labels with Unicode arrows."""
+        """Map internal decoder names to publication labels with bold Unicode triangles, no space (`Long◀`, `Long▶`, `Short◀`, `Short▶`)."""
         pub_map = {
-            'long_LR': 'Long \u2192', 'long_RL': 'Long \u2190', 'short_LR': 'Short \u2192', 'short_RL': 'Short \u2190',
+            'long_LR': 'Long\u25C0', 'long_RL': 'Long\u25B6', 'short_LR': 'Short\u25C0', 'short_RL': 'Short\u25B6',
             'long': 'Long', 'short': 'Short',
         }
         key_str: str = str(raw_name)
         if key_str in pub_map:
             return pub_map[key_str]
-        out_str: str = key_str.replace('_LR', ' \u2192').replace('_RL', ' \u2190')
+        out_str: str = key_str.replace('_LR', '\u25C0').replace('_RL', '\u25B6')
         if out_str.startswith('long'):
             out_str = 'Long' + out_str[4:]
         elif out_str.startswith('short'):
@@ -6379,10 +6379,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_raw.tick_params(axis='y', left=False, labelleft=False)  # hide numeric pos ticks; use inner white context labels instead
             try:
                 ## Bottom→top labels match `origin='lower'` stack; white text for contrast on dark viridis heatmap:
-                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
                                                                               additional_label_kwargs=dict(color='white', fontsize=7.5, fontweight='bold', alpha=1.0))
             except Exception:
-                for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190']):
+                for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6']):
                     ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
                 ## END for _yi, _lab in zip(...)...
 
@@ -6413,7 +6413,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if is_first_chunk:
             ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7.5, fontweight='bold')
             ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
-            ax_marg.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5, fontweight='bold')
+            ax_marg.set_yticklabels(['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], fontsize=6.5, fontweight='bold')
             fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D + cum ctx/soft occ ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
         else:
             ax_marg.tick_params(axis='y', left=False, labelleft=False)
@@ -6443,7 +6443,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if is_first_chunk:
             ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
             ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
-            ax_cum_ctx.set_yticklabels(['Long\u2192', 'Long\u2190', 'Short\u2192', 'Short\u2190'], fontsize=6.5, fontweight='bold', color='white')
+            ax_cum_ctx.set_yticklabels(['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], fontsize=6.5, fontweight='bold', color='white')
             ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
         else:
             ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
@@ -6483,10 +6483,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
             ax_occ.tick_params(axis='y', left=False, labelleft=False)
             try:
-                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
                                                                               additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
             except Exception:
-                for _yi, _lab in zip([0.5 * n_occ_pos, 1.5 * n_occ_pos, 2.5 * n_occ_pos, 3.5 * n_occ_pos], ['Long \u2192', 'Long \u2190', 'Short \u2192', 'Short \u2190']):
+                for _yi, _lab in zip([0.5 * n_occ_pos, 1.5 * n_occ_pos, 2.5 * n_occ_pos, 3.5 * n_occ_pos], ['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6']):
                     ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
                 ## END for _yi, _lab in zip(...)...
 
