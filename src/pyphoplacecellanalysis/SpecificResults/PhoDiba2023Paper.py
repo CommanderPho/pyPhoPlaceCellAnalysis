@@ -1041,26 +1041,30 @@ class HierarchicalSessionInventory:
     @classmethod
     @function_attributes(short_name=None, tags=['matplotlib', 'table', 'figure', 'svg', 'output'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-11-10 03:30', related_items=[])
     def export_hierarchical_table(cls, df: pd.DataFrame,
-            output_stem="output/recording_table", save_image_extensions = [".svg"], width=6.25, row_height=0.25, fontsize: Optional[float] = None, header_fontsize: Optional[float] = None, save_csv: bool = False, prepare_for_publication: bool = True, **kwargs):
+            output_stem="output/recording_table", save_image_extensions = [".svg"], width=6.25, row_height=0.25, fontsize: Optional[float] = None, header_fontsize: Optional[float] = None,
+            save_csv: bool = False, prepare_for_publication: bool = True, include_metric_columns: bool = True, include_place_cell_columns: bool = True, **kwargs):
         """Render contiguous animal/session groups as visually merged cells.
         Input: one row per animal × session × period.
 
         Required columns:
             animal, session, pre_post,
-            lap_events, lap_bins, pbe_events, pbe_bins
+            lap_events, lap_bins, pbe_events, pbe_bins  (when ``include_metric_columns=True``)
 
         Optional session-constant columns (preferred decoder naming):
             ``Long◀ cells``, ``Long▶ cells``, ``Short◀ cells``, ``Short▶ cells``
-            (legacy ``long_LR cells`` / … names are auto-renamed). When present, they appear
-            once per session after the pre/post metric blocks.
+            (legacy ``long_LR cells`` / … names are auto-renamed). When present and
+            ``include_place_cell_columns=True``, they appear once per session.
 
-        Output columns:
+        Use ``include_metric_columns`` / ``include_place_cell_columns`` to export the
+        pre/post inventory and place-cell counts as separate 6.25" figures (see
+        ``export_hierarchical_tables_split``).
+
+        Output columns (depending on flags):
             animal | session |
-            pre-delta  → Laps/PBEs → events/time bins |
-            post-delta → Laps/PBEs → events/time bins |
+            [pre-delta / post-delta → Laps/PBEs → events/time bins] |
             [Place cells → Long◀ / Long▶ / Short◀ / Short▶]
 
-        Figure size: default width 6.25" (publication column; fixed whether or not place-cell columns are present); height = (header + n_rows) * row_height.
+        Figure size: default width 6.25" (publication column); height = (header + n_rows) * row_height.
         When ``prepare_for_publication=True`` (default), uses Artboard-3 sizes (header ≈9.087 pt, body ≈8.077 pt) and Arial via ``PhoPublicationFigureHelper``.
         Pass ``fontsize`` / ``header_fontsize`` to override body / header sizes.
         SVG export uses ``svg.fonttype='none'`` so labels are real ``<text>`` objects (not path outlines). Place-cell direction
@@ -1079,12 +1083,20 @@ class HierarchicalSessionInventory:
                     ),
             )
             # table  # styled HTML in Jupyter; plain DF via table.data
-            fig, ax, wide, _out_files = HierarchicalSessionInventory.export_hierarchical_table(df=deepcopy(table.data).rename(columns=dict(zip(['Laps time bins', 'Laps events', 'PBEs time bins', 'PBEs events'], ['lap_bins', 'lap_events', 'pbe_bins', 'pbe_events'])), inplace=False))
+            # Split into metrics + place-cell figures (both 6.25" wide):
+            (fig, ax, wide, _out_files), (fig_pc, ax_pc, wide_pc, _out_files_pc) = HierarchicalSessionInventory.export_hierarchical_tables_split(
+                df=deepcopy(table.data).rename(columns=dict(zip(['Laps time bins', 'Laps events', 'PBEs time bins', 'PBEs events'], ['lap_bins', 'lap_events', 'pbe_bins', 'pbe_events'])), inplace=False),
+                output_stem=session_recordings_table_image_path, save_csv=True,
+            )
             plt.show()
 
 
         """
         prepare_for_publication = bool(prepare_for_publication)
+        include_metric_columns = bool(include_metric_columns)
+        include_place_cell_columns = bool(include_place_cell_columns)
+        if (not include_metric_columns) and (not include_place_cell_columns):
+            raise ValueError("At least one of include_metric_columns / include_place_cell_columns must be True.")
         pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': '600', 'figure.frameon': False})
         _artboard_sizes = PhoPublicationFigureHelper.artboard3_fig3_style['sizes']
         if prepare_for_publication:
@@ -1101,18 +1113,21 @@ class HierarchicalSessionInventory:
         keys = ["animal", "session"]
         _legacy_decoder_col_labels: Tuple[str, ...] = ('long_LR cells', 'long_RL cells', 'short_LR cells', 'short_RL cells')
         df = df.rename(columns={legacy: preferred for legacy, preferred in zip(_legacy_decoder_col_labels, cls._DECODER_N_CELLS_COL_LABELS) if legacy in df.columns}, inplace=False)
-        decoder_cols: List[str] = [c for c in cls._DECODER_N_CELLS_COL_LABELS if c in df.columns]
+        decoder_cols: List[str] = [c for c in cls._DECODER_N_CELLS_COL_LABELS if c in df.columns] if include_place_cell_columns else []
         _decoder_label_to_mpl: Dict[str, str] = dict(zip(cls._DECODER_N_CELLS_COL_LABELS, cls._DECODER_N_CELLS_MPL_HEADER_LABELS))
         decoder_header_labels: List[str] = [_decoder_label_to_mpl.get(c, c.replace(' cells', '')) for c in decoder_cols]  # Long◀ / … as real text
+        if include_place_cell_columns and (len(decoder_cols) == 0) and (not include_metric_columns):
+            raise ValueError("Place-cell columns are required when include_metric_columns=False.")
 
-        required = keys + ["pre_post"] + metrics
+        required = keys + ["pre_post"] + (metrics if include_metric_columns else [])
         missing = set(required) - set(df.columns)
         if missing:
             raise ValueError(f"Missing columns: {sorted(missing)}")
         if df.empty:
             raise ValueError("Cannot render an empty table.")
 
-        data = df[required + decoder_cols].copy()
+        _select_cols = keys + ["pre_post"] + (metrics if include_metric_columns else []) + decoder_cols
+        data = df[_select_cols].copy()
 
         if data[keys + ["pre_post"]].isna().any().any():
             raise ValueError("Animal, session, and period identifiers cannot be null.")
@@ -1132,17 +1147,20 @@ class HierarchicalSessionInventory:
             data[keys].drop_duplicates()
         )
 
-        wide_columns = pd.MultiIndex.from_product(
-            [periods, metrics],
-            names=["period", "metric"],
-        )
-
-        wide = (
-            data.set_index(keys + ["pre_post"])[metrics]
-            .unstack("pre_post")
-            .swaplevel(0, 1, axis=1)
-            .reindex(index=session_order, columns=wide_columns)
-        )
+        if include_metric_columns:
+            wide_columns = pd.MultiIndex.from_product(
+                [periods, metrics],
+                names=["period", "metric"],
+            )
+            wide = (
+                data.set_index(keys + ["pre_post"])[metrics]
+                .unstack("pre_post")
+                .swaplevel(0, 1, axis=1)
+                .reindex(index=session_order, columns=wide_columns)
+            )
+        else:
+            wide = pd.DataFrame(index=session_order)
+        ## END if include_metric_columns...
         if len(decoder_cols) > 0:
             decoder_wide = (
                 data.groupby(keys, sort=False)[decoder_cols]
@@ -1153,7 +1171,7 @@ class HierarchicalSessionInventory:
                 [["place cells"], decoder_cols],
                 names=["period", "metric"],
             )
-            wide = pd.concat([wide, decoder_wide], axis=1)
+            wide = pd.concat([wide, decoder_wide], axis=1) if include_metric_columns else decoder_wide
         ## END if len(decoder_cols) > 0...
 
         animals = wide.index.get_level_values("animal").tolist()
@@ -1174,10 +1192,15 @@ class HierarchicalSessionInventory:
                 "Sessions belonging to each animal must be contiguous."
             )
 
-        # Two identifier columns, eight pre/post metric columns, optional place-cell columns. Figure width stays at `width` (default 6.25").
-        widths = [0.85, 2.20] + [0.82, 1.02, 0.82, 1.02] * 2
+        # Identifier columns + optional metric / place-cell blocks. Figure width stays at `width` (default 6.25").
+        widths = [0.85, 2.20]
+        if include_metric_columns:
+            widths = widths + [0.82, 1.02, 0.82, 1.02] * 2
+        ## END if include_metric_columns...
         if len(decoder_cols) > 0:
-            widths = widths + ([0.78] * len(decoder_cols))
+            # Place-cell-only figure has room for wider cols + horizontal labels; combined uses narrower + rotated labels.
+            _pc_w = 1.25 if (not include_metric_columns) else 0.78
+            widths = widths + ([_pc_w] * len(decoder_cols))
         ## END if len(decoder_cols) > 0...
         edges = [0.0]
         for value in widths:
@@ -1249,47 +1272,51 @@ class HierarchicalSessionInventory:
                 bold=True,
             )
 
-            for p, period in enumerate(periods):
-                first = 2 + p * 4
-                last = first + 4
+            if include_metric_columns:
+                for p, period in enumerate(periods):
+                    first = 2 + p * 4
+                    last = first + 4
 
-                # Tier 1: pre-Δ / post-Δ (mathtext).
-                text(
-                    (edges[first] + edges[last]) / 2,
-                    h1 / 2,
-                    period_display_labels.get(period, period),
-                    bold=True,
-                )
-                rule(h1, edges[first] + 0.08, edges[last] - 0.08)
-
-                # Tier 2: Laps / PBEs.
-                for offset, label in [(0, "Laps"), (2, "PBEs")]:
-                    j = first + offset
+                    # Tier 1: pre-Δ / post-Δ (Unicode, not mathtext).
                     text(
-                        (edges[j] + edges[j + 2]) / 2,
-                        h1 + h2 / 2,
-                        label,
+                        (edges[first] + edges[last]) / 2,
+                        h1 / 2,
+                        period_display_labels.get(period, period),
                         bold=True,
                     )
-                    rule(
-                        h1 + h2,
-                        edges[j] + 0.08,
-                        edges[j + 2] - 0.08,
-                    )
+                    rule(h1, edges[first] + 0.08, edges[last] - 0.08)
 
-                # Tier 3: events / time bins.
-                for offset, label in enumerate(
-                    ["events", "time bins", "events", "time bins"]
-                ):
-                    j = first + offset
-                    text(
-                        (edges[j] + edges[j + 1]) / 2,
-                        h1 + h2 + h3 / 2,
-                        label,
-                    )
+                    # Tier 2: Laps / PBEs.
+                    for offset, label in [(0, "Laps"), (2, "PBEs")]:
+                        j = first + offset
+                        text(
+                            (edges[j] + edges[j + 2]) / 2,
+                            h1 + h2 / 2,
+                            label,
+                            bold=True,
+                        )
+                        rule(
+                            h1 + h2,
+                            edges[j] + 0.08,
+                            edges[j + 2] - 0.08,
+                        )
+
+                    # Tier 3: events / time bins.
+                    for offset, label in enumerate(
+                        ["events", "time bins", "events", "time bins"]
+                    ):
+                        j = first + offset
+                        text(
+                            (edges[j] + edges[j + 1]) / 2,
+                            h1 + h2 + h3 / 2,
+                            label,
+                        )
+                    ## END for offset, label in enumerate(...)...
+                ## END for p, period in enumerate(periods)...
+            ## END if include_metric_columns...
 
             if len(decoder_cols) > 0:
-                first = 2 + 8
+                first = 2 + (8 if include_metric_columns else 0)
                 last = first + len(decoder_cols)
                 text(
                     (edges[first] + edges[last]) / 2,
@@ -1298,15 +1325,16 @@ class HierarchicalSessionInventory:
                     bold=True,
                 )
                 rule(h1, edges[first] + 0.08, edges[last] - 0.08)
+                # Combined table: rotate leaf labels to fit; place-cell-only: horizontal (wider cols).
+                _pc_rotation = 90.0 if include_metric_columns else 0.0
                 for offset, label in enumerate(decoder_header_labels):
                     j = first + offset
-                    # Leaf-size vertical labels so Long◀/… fit under "Place cells" at 6.25" width.
                     text(
                         (edges[j] + edges[j + 1]) / 2,
                         h1 + (h2 + h3) / 2,
                         label,
                         size=body_fontsize,
-                        rotation=90.0,
+                        rotation=_pc_rotation,
                     )
                 ## END for offset, label in enumerate(decoder_header_labels)...
             ## END if len(decoder_cols) > 0...
@@ -1360,23 +1388,25 @@ class HierarchicalSessionInventory:
                         lw=0.8,
                     )
 
-            # Thin separator between pre and post column groups.
-            ax.vlines(
-                edges[6],
-                0,
-                total_height,
-                color="#b0b8c0",
-                linewidth=0.6,
-            )
-            if len(decoder_cols) > 0:
+            # Thin separators between major column groups.
+            if include_metric_columns:
                 ax.vlines(
-                    edges[10],
+                    edges[6],
                     0,
                     total_height,
                     color="#b0b8c0",
                     linewidth=0.6,
                 )
-            ## END if len(decoder_cols) > 0...
+                if len(decoder_cols) > 0:
+                    ax.vlines(
+                        edges[10],
+                        0,
+                        total_height,
+                        color="#b0b8c0",
+                        linewidth=0.6,
+                    )
+                ## END if len(decoder_cols) > 0...
+            ## END if include_metric_columns...
 
             rule(0, color="#46515c", lw=0.9)
             rule(header_height, color="#46515c", lw=0.8)
@@ -1419,6 +1449,30 @@ class HierarchicalSessionInventory:
 
         return fig, ax, wide, _out_files
 
+
+
+    @classmethod
+    def export_hierarchical_tables_split(cls, df: pd.DataFrame, output_stem="output/recording_table", place_cells_output_stem=None, **kwargs):
+        """Export the inventory as two 6.25" figures: pre/post metrics, then place-cell counts.
+
+        ``output_stem`` → metrics-only table (no place-cell columns).
+        ``place_cells_output_stem`` → place-cell-only table (defaults to ``{output_stem}_place_cells``).
+
+        Returns:
+            ((fig, ax, wide, out_files), (fig_pc, ax_pc, wide_pc, out_files_pc))
+        """
+        metrics_stem = None if (output_stem is None) else Path(output_stem)
+        if place_cells_output_stem is not None:
+            pc_stem = Path(place_cells_output_stem)
+        elif metrics_stem is None:
+            pc_stem = None
+        else:
+            pc_stem = metrics_stem.parent.joinpath(f"{metrics_stem.name}_place_cells")
+        ## END if place_cells_output_stem is not None...
+
+        metrics_result = cls.export_hierarchical_table(df=df, output_stem=metrics_stem, include_metric_columns=True, include_place_cell_columns=False, **kwargs)
+        place_cells_result = cls.export_hierarchical_table(df=df, output_stem=pc_stem, include_metric_columns=False, include_place_cell_columns=True, **kwargs)
+        return metrics_result, place_cells_result
 
 
     @classmethod
