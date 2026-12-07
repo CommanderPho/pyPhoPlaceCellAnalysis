@@ -8094,6 +8094,7 @@ class Figure5:
                 split_by_session: bool = False, pdf_export_path: Optional[Union[str, Path]] = None,
                 precomputed_measured_occupancy_seconds_dict_dict: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]] = None,
                 session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, show_only_track_body: bool = False,
+                global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0),
                 **kwargs,
         ):
         """Plots measured vs decoded occupancy.
@@ -8108,6 +8109,7 @@ class Figure5:
         Pass `export_legend_separately=True` to omit the on-figure legend and write a standalone legend SVG (next to `pdf_export_path`, or `legend_export_path` if given).
         Pass `session_track_bounds` (DataFrame with ``session``, ``long_notable_x``, ``short_notable_x``) plus `xbin_centers_by_session` to overlay long/short platform/endcap vlines in cm on each session mosaic.
         Pass ``show_only_track_body=True`` (requires ``session_track_bounds``) to crop each mosaic panel's xlim to the long-track innermost endcaps (``long_inner_L``/``long_inner_R``) and autoscale ylims to the occupancy visible in that window.
+        Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim on every mosaic panel across sessions/animals/exports (overrides ``show_only_track_body`` xlim when both are set); pass ``None`` to leave xlim free.
         """
         if enable_figure:
             import matplotlib.pyplot as plt
@@ -8164,6 +8166,12 @@ class Figure5:
             bounds_by_session = session_track_bounds.set_index('session', drop=False)
         if show_only_track_body:
             assert bounds_by_session is not None, "show_only_track_body=True requires session_track_bounds (long innermost endcaps define xlim)"
+        _global_xlim: Optional[Tuple[float, float]] = None
+        if global_bounds_max is not None:
+            _gx0, _gx1 = float(global_bounds_max[0]), float(global_bounds_max[1])
+            assert np.isfinite(_gx0) and np.isfinite(_gx1), f"global_bounds_max must be finite; got {global_bounds_max!r}"
+            _global_xlim = (min(_gx0, _gx1), max(_gx0, _gx1))
+        ## END if global_bounds_max is not None...
 
         def _subfn_track_body_xlim_from_bounds_row(bounds_row) -> Tuple[float, float]:
             """Long-track innermost endcaps (platform/track junctions) as ``(x_min, x_max)`` — excludes outer platforms."""
@@ -8221,9 +8229,8 @@ class Figure5:
             ax.margins(x=0)
 
 
-        def _subfn_apply_show_only_track_body(ax_dict, data_ax_keys, bounds_row) -> Tuple[float, float]:
-            """Crop mosaic panels to long-track body; disable x-autoscale so stairs dataLim cannot reopen the platforms."""
-            x_min, x_max = _subfn_track_body_xlim_from_bounds_row(bounds_row)
+        def _subfn_apply_fixed_xlim(ax_dict, data_ax_keys, x_min: float, x_max: float) -> Tuple[float, float]:
+            """Force mosaic panels to ``[x_min, x_max]``; disable x-autoscale so stairs dataLim cannot reopen xlim; autoscale ylims to visible occupancy."""
             _data_axes = [ax_dict[k] for k in data_ax_keys]
             _data_ax_set = set(_data_axes)
             for ax in _data_axes:
@@ -8243,6 +8250,12 @@ class Figure5:
                 ## END for _twin in ax.figure.axes...
             ## END for ax in _data_axes...
             return (x_min, x_max)
+
+
+        def _subfn_apply_show_only_track_body(ax_dict, data_ax_keys, bounds_row) -> Tuple[float, float]:
+            """Crop mosaic panels to long-track body; disable x-autoscale so stairs dataLim cannot reopen the platforms."""
+            x_min, x_max = _subfn_track_body_xlim_from_bounds_row(bounds_row)
+            return _subfn_apply_fixed_xlim(ax_dict, data_ax_keys, x_min, x_max)
 
         def _is_session_nested_occupancy(occupancy_dict_dict) -> bool:
             return (len(occupancy_dict_dict) > 0) and set(occupancy_dict_dict.keys()).isdisjoint(_PERIOD_KEYS)
@@ -8551,7 +8564,7 @@ class Figure5:
             measured_epoch_occupancy_fractional_dict_dict = {}
             session_figs = {}
             session_ax_dicts = {}
-            _track_body_xlim_by_session: Dict[str, Tuple[float, float]] = {}
+            _forced_xlim_by_session: Dict[str, Tuple[float, float]] = {}
 
             for session_name in session_names:
                 sess_decoded_seconds = full_epoch_occupancy_seconds_dict_dict[session_name]
@@ -8628,11 +8641,15 @@ class Figure5:
                                         ## END if _bounds_lc is not None...
                                     ## END for _bounds_lc in (_long_lc, _short_lc)...
                                 ## END for _ax_key in _data_ax_keys...
-                                if show_only_track_body:
+                                if (_global_xlim is None) and show_only_track_body:
                                     _tb_xlim = _subfn_apply_show_only_track_body(ax_dict, _data_ax_keys, _bounds_row)
-                                    _track_body_xlim_by_session[session_name] = _tb_xlim
+                                    _forced_xlim_by_session[session_name] = _tb_xlim
                                     print(f'Figure5.main: show_only_track_body session="{session_name}" xlim={_tb_xlim}')
-                                ## END if show_only_track_body...
+                                ## END if (_global_xlim is None) and show_only_track_body...
+                        if _global_xlim is not None:
+                            _forced_xlim_by_session[session_name] = _subfn_apply_fixed_xlim(ax_dict, _data_ax_keys, _global_xlim[0], _global_xlim[1])
+                            print(f'Figure5.main: global_bounds_max session="{session_name}" xlim={_forced_xlim_by_session[session_name]}')
+                        ## END if _global_xlim is not None...
                         # Skip figure-level title when left spanning label already names the group (e.g. "Animal: gor01")
                         if _outer_label is None:
                             _sess_suptitle = f'{session_name}' if prepare_for_publication else f'Figure 5 — measured vs decoded occupancy | {session_name}'
@@ -8676,16 +8693,16 @@ class Figure5:
                         _savefig_rc['svg.fonttype'] = 'none'
                     with mpl.rc_context(_savefig_rc):
                         for session_name, sess_fig in session_figs.items():
-                            ## Re-assert track-body xlim immediately before save (stairs dataLim / constrained layout can reopen x)
-                            if show_only_track_body and (session_name in _track_body_xlim_by_session) and (session_name in session_ax_dicts):
-                                _x_min, _x_max = _track_body_xlim_by_session[session_name]
+                            ## Re-assert forced xlim immediately before save (stairs dataLim / constrained layout can reopen x)
+                            if (session_name in _forced_xlim_by_session) and (session_name in session_ax_dicts):
+                                _x_min, _x_max = _forced_xlim_by_session[session_name]
                                 _sess_ax_dict = session_ax_dicts[session_name]
                                 for _ax in _sess_ax_dict.values():
                                     if (not hasattr(_ax, 'set_xlim')) or (not _ax.axison):
                                         continue
                                     _subfn_force_xlim(_ax, _x_min, _x_max)
                                 ## END for _ax in _sess_ax_dict.values()...
-                            ## END if show_only_track_body and (session_name in _track_body_xlim_by_session)...
+                            ## END if (session_name in _forced_xlim_by_session) and (session_name in session_ax_dicts)...
                             sess_stem: str = str(session_name).replace('/', '_').replace('\\', '_').replace('|', '_').replace(':', '_')
                             sess_svg_path = per_session_svg_dir.joinpath(f'{sess_stem}.svg')
                             savefig_svg_semantic(sess_fig, sess_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, clear_clips=False)
@@ -8721,6 +8738,7 @@ class Figure5:
             measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict = {}, {}
 
         merged_svg_path = None
+        _single_forced_xlim: Optional[Tuple[float, float]] = None
         if enable_figure:
             ## single figure mode
             with fig5_pub_style.rc_context():
@@ -8732,6 +8750,10 @@ class Figure5:
                 ## END if (not _figsize_user_provided) and (_n_epoch_rows != 2)...
                 fig = plt.figure(layout='constrained', figsize=_single_figsize, dpi=dpi, clear=True, num=num)
                 ax_dict, _captured_legend_handles, _captured_legend_labels, _data_ax_keys = _plot_occupancy_mosaic(fig, full_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_seconds_dict_dict, include_fig_legend=_include_fig_legend)
+                if _global_xlim is not None:
+                    _single_forced_xlim = _subfn_apply_fixed_xlim(ax_dict, _data_ax_keys, _global_xlim[0], _global_xlim[1])
+                    print(f'Figure5.main: global_bounds_max (single mosaic) xlim={_single_forced_xlim}')
+                ## END if _global_xlim is not None...
                 _single_suptitle = ('decoded occupancy' if skip_plotting_measured else 'measured vs decoded occupancy') if prepare_for_publication else (f'Figure 5 — measured x vs decoded occupancy' if (not skip_plotting_measured) else f'Figure 5 — decoded occupancy')
                 plt.suptitle(_single_suptitle, fontsize=_suptitle_fs)
             if pdf_export_path is not None:
@@ -8744,6 +8766,15 @@ class Figure5:
                 if 'svg.fonttype' not in _savefig_rc:
                     _savefig_rc['svg.fonttype'] = 'none'
                 with mpl.rc_context(_savefig_rc):
+                    ## Re-assert forced xlim immediately before save (stairs dataLim / constrained layout can reopen x)
+                    if (_single_forced_xlim is not None) and (ax_dict is not None):
+                        _x_min, _x_max = _single_forced_xlim
+                        for _ax in ax_dict.values():
+                            if (not hasattr(_ax, 'set_xlim')) or (not _ax.axison):
+                                continue
+                            _subfn_force_xlim(_ax, _x_min, _x_max)
+                        ## END for _ax in ax_dict.values()...
+                    ## END if (_single_forced_xlim is not None) and (ax_dict is not None)...
                     savefig_svg_semantic(fig, merged_svg_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, clear_clips=False)
             if export_legend_separately and (_captured_legend_handles is not None):
                 if legend_export_path is not None:
@@ -9869,7 +9900,7 @@ class Figure5:
 
     @classmethod
     def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
-            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False) -> Dict[str, Any]:
+            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0)) -> Dict[str, Any]:
         """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']``.
@@ -9881,6 +9912,7 @@ class Figure5:
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
         When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
         Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
+        Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim across all mosaic exports (default ``(30.0, 252.0)``); pass ``None`` to leave xlim free.
         """
         assert 'all' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all'"
         export_folder = Path(export_folder)
@@ -9918,11 +9950,11 @@ class Figure5:
         decoded_seconds_by_animal, measured_seconds_by_animal = cls.aggregate_session_nested_occupancy_by_animal(decoded_seconds_by_session, measured_seconds_by_session)
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
-                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body)
+                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body, global_bounds_max=global_bounds_max)
         out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
-                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max)
 
         if export_by_session:
             out['by_session'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_session, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_session,
