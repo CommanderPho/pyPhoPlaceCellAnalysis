@@ -725,7 +725,9 @@ class HierarchicalSessionInventory:
     # Per-session 1D decoder place-cell counts (same for pre/post-delta; HTML rowspan merges them)
     _DECODER_N_CELLS_ORDER: Tuple[str, ...] = ('long_LR', 'long_RL', 'short_LR', 'short_RL')
     _DECODER_N_CELLS_PEAK_COL_SUFFIX: str = 'pf1D_peak'
-    _DECODER_N_CELLS_COL_LABELS: Tuple[str, ...] = ('Long\u25C0 cells', 'Long\u25B6 cells', 'Short\u25C0 cells', 'Short\u25B6 cells')  # Long◀ / Long▶ / Short◀ / Short▶
+    _DECODER_N_CELLS_COL_LABELS: Tuple[str, ...] = ('Long\u25C0 cells', 'Long\u25B6 cells', 'Short\u25C0 cells', 'Short\u25B6 cells')  # Long◀ / Long▶ / Short◀ / Short▶ (DataFrame/HTML)
+    # Matplotlib SVG/PDF: Arial lacks U+25C0/U+25B6 → tofu boxes; mathtext black triangles embed as vector paths
+    _DECODER_N_CELLS_MPL_HEADER_LABELS: Tuple[str, ...] = (r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$')
     _EDGE_COLOR: str = '#c5c5c5'
     _NODE_COLORS: Tuple[str, ...] = ('#1f77b4', '#ff7f0e', '#2ca02c', '#d62728')
     _DEPTH_X_STEP: float = 1.45
@@ -1046,12 +1048,18 @@ class HierarchicalSessionInventory:
             animal, session, pre_post,
             lap_events, lap_bins, pbe_events, pbe_bins
 
+        Optional session-constant columns (preferred decoder naming):
+            ``Long◀ cells``, ``Long▶ cells``, ``Short◀ cells``, ``Short▶ cells``
+            (legacy ``long_LR cells`` / … names are auto-renamed). When present, they appear
+            once per session after the pre/post metric blocks.
+
         Output columns:
             animal | session |
             pre-delta  → Laps/PBEs → events/time bins |
-            post-delta → Laps/PBEs → events/time bins
+            post-delta → Laps/PBEs → events/time bins |
+            [Place cells → Long◀ / Long▶ / Short◀ / Short▶]
 
-        Figure size: default width 6.25" (publication column); height = (header + n_rows) * row_height.
+        Figure size: default width 6.25" (publication column; auto-widened when place-cell columns are present); height = (header + n_rows) * row_height.
 
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import HierarchicalSessionInventory
@@ -1075,6 +1083,11 @@ class HierarchicalSessionInventory:
         period_display_labels = {"pre-delta": r"pre-$\Delta$", "post-delta": r"post-$\Delta$"}
         metrics = ["lap_events", "lap_bins", "pbe_events", "pbe_bins"]
         keys = ["animal", "session"]
+        _legacy_decoder_col_labels: Tuple[str, ...] = ('long_LR cells', 'long_RL cells', 'short_LR cells', 'short_RL cells')
+        df = df.rename(columns={legacy: preferred for legacy, preferred in zip(_legacy_decoder_col_labels, cls._DECODER_N_CELLS_COL_LABELS) if legacy in df.columns}, inplace=False)
+        decoder_cols: List[str] = [c for c in cls._DECODER_N_CELLS_COL_LABELS if c in df.columns]
+        _decoder_label_to_mpl: Dict[str, str] = dict(zip(cls._DECODER_N_CELLS_COL_LABELS, cls._DECODER_N_CELLS_MPL_HEADER_LABELS))
+        decoder_header_labels: List[str] = [_decoder_label_to_mpl.get(c, c.replace(' cells', '')) for c in decoder_cols]  # mathtext triangles for SVG
 
         required = keys + ["pre_post"] + metrics
         missing = set(required) - set(df.columns)
@@ -1083,7 +1096,7 @@ class HierarchicalSessionInventory:
         if df.empty:
             raise ValueError("Cannot render an empty table.")
 
-        data = df[required].copy()
+        data = df[required + decoder_cols].copy()
 
         if data[keys + ["pre_post"]].isna().any().any():
             raise ValueError("Animal, session, and period identifiers cannot be null.")
@@ -1114,6 +1127,18 @@ class HierarchicalSessionInventory:
             .swaplevel(0, 1, axis=1)
             .reindex(index=session_order, columns=wide_columns)
         )
+        if len(decoder_cols) > 0:
+            decoder_wide = (
+                data.groupby(keys, sort=False)[decoder_cols]
+                .first()
+                .reindex(session_order)
+            )
+            decoder_wide.columns = pd.MultiIndex.from_product(
+                [["place cells"], decoder_cols],
+                names=["period", "metric"],
+            )
+            wide = pd.concat([wide, decoder_wide], axis=1)
+        ## END if len(decoder_cols) > 0...
 
         animals = wide.index.get_level_values("animal").tolist()
         sessions = wide.index.get_level_values("session").tolist()
@@ -1133,8 +1158,13 @@ class HierarchicalSessionInventory:
                 "Sessions belonging to each animal must be contiguous."
             )
 
-        # Two identifier columns followed by eight numeric columns.
+        # Two identifier columns, eight pre/post metric columns, optional place-cell columns.
         widths = [0.85, 2.20] + [0.82, 1.02, 0.82, 1.02] * 2
+        if len(decoder_cols) > 0:
+            widths = widths + ([0.78] * len(decoder_cols))
+            if width <= 6.25:
+                width = float(width) + (0.72 * float(len(decoder_cols)))
+        ## END if len(decoder_cols) > 0...
         edges = [0.0]
         for value in widths:
             edges.append(edges[-1] + value)
@@ -1233,6 +1263,27 @@ class HierarchicalSessionInventory:
                     label,
                 )
 
+        if len(decoder_cols) > 0:
+            first = 2 + 8
+            last = first + len(decoder_cols)
+            text(
+                (edges[first] + edges[last]) / 2,
+                h1 / 2,
+                "Place cells",
+                bold=True,
+            )
+            rule(h1, edges[first] + 0.08, edges[last] - 0.08)
+            for offset, label in enumerate(decoder_header_labels):
+                j = first + offset
+                text(
+                    (edges[j] + edges[j + 1]) / 2,
+                    h1 + (h2 + h3) / 2,
+                    label,
+                    bold=True,
+                )
+            ## END for offset, label in enumerate(decoder_header_labels)...
+        ## END if len(decoder_cols) > 0...
+
         # Body: one row per recording session.
         for i, (_, row) in enumerate(wide.iterrows()):
             y = header_height + i
@@ -1290,6 +1341,15 @@ class HierarchicalSessionInventory:
             color="#b0b8c0",
             linewidth=0.6,
         )
+        if len(decoder_cols) > 0:
+            ax.vlines(
+                edges[10],
+                0,
+                total_height,
+                color="#b0b8c0",
+                linewidth=0.6,
+            )
+        ## END if len(decoder_cols) > 0...
 
         rule(0, color="#46515c", lw=0.9)
         rule(header_height, color="#46515c", lw=0.8)
@@ -8321,19 +8381,19 @@ class Figure5:
             return measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict
 
         def _format_publication_decoder_legend_label(decoder_name: str) -> str:
-            """Map internal decoder names to publication legend text with bold Unicode triangles, no space (`Long◀`, `Long▶`, `Short◀`, `Short▶`)."""
+            """Map internal decoder names to matplotlib-safe publication legend text (mathtext black triangles; SVG-embeddable)."""
             pub_map = {
-                'long_LR': 'Long\u25C0',  # Long◀
-                'long_RL': 'Long\u25B6',  # Long▶
-                'short_LR': 'Short\u25C0',
-                'short_RL': 'Short\u25B6',
+                'long_LR': r'Long$\blacktriangleleft$',
+                'long_RL': r'Long$\blacktriangleright$',
+                'short_LR': r'Short$\blacktriangleleft$',
+                'short_RL': r'Short$\blacktriangleright$',
                 'long': 'Long',
                 'short': 'Short',
             }
             key_str: str = str(decoder_name)
             if key_str in pub_map:
                 return pub_map[key_str]
-            out_str: str = key_str.replace('_LR', '\u25C0').replace('_RL', '\u25B6')
+            out_str: str = key_str.replace('_LR', r'$\blacktriangleleft$').replace('_RL', r'$\blacktriangleright$')
             if out_str.startswith('long'):
                 out_str = 'Long' + out_str[4:]
             elif out_str.startswith('short'):

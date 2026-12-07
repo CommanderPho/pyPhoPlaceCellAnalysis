@@ -6,7 +6,8 @@ from nptyping import NDArray
 import neuropy.utils.type_aliases as types
 import numpy as np
 import pandas as pd
-from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SubsequencesPartitioningResult, SequenceScoringComputations
+from types import SimpleNamespace
+from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SubsequencesPartitioningResult, SequenceScoringComputations, HeuristicsResult
 from neuropy.utils.indexing_helpers import PandasHelpers, NumpyHelpers, flatten
 from pyphoplacecellanalysis.Pho2D.track_shape_drawing import LinearTrackInstance
 
@@ -577,6 +578,60 @@ class TestHeuristicBugFixes(unittest.TestCase):
         short_tcov = SequenceScoringComputations.track_coverage_score(short_positions, pos_bin_edges=self.pos_bin_edges, a_decoder_track_length=self.short_track_length)
         self.assertAlmostEqual(long_tcov, 1.0, places=2)
         self.assertAlmostEqual(short_tcov, 1.0, places=2)
+
+
+
+class TestBuildRippleSubsequencesDf(unittest.TestCase):
+    """Flatten partition_result_dict → ripple_subsequences_df with start_t/end_t."""
+
+    def setUp(self):
+        self.pos_bin_edges = np.array([37.0774, 40.8828, 44.6882, 48.4936, 52.2991, 56.1045, 59.9099, 63.7153, 67.5207, 71.3261, 75.1316, 78.937, 82.7424, 86.5478, 90.3532, 94.1586, 97.9641, 101.769, 105.575, 109.38, 113.186, 116.991, 120.797, 124.602, 128.407, 132.213, 136.018, 139.824, 143.629, 147.434, 151.24, 155.045, 158.851, 162.656, 166.462, 170.267, 174.072, 177.878, 181.683, 185.489, 189.294, 193.099, 196.905, 200.71, 204.516, 208.321, 212.127, 215.932, 219.737, 223.543, 227.348, 231.154, 234.959, 238.764, 242.57, 246.375, 250.181, 253.986])
+        self.same_thresh = 10.7
+        self.max_ignore_bins = 2
+        self.max_jump_distance_cm = 60.0
+        self.t_bin = 0.025
+
+
+    def _build_partition_with_times(self, positions: NDArray, t0: float = 100.0) -> SubsequencesPartitioningResult:
+        n_bins = len(positions)
+        flat_time_window_edges = t0 + (np.arange(n_bins + 1, dtype=float) * self.t_bin)
+        flat_time_window_centers = flat_time_window_edges[:-1] + (self.t_bin / 2.0)
+        return SubsequencesPartitioningResult.init_from_positions_list(a_most_likely_positions_list=positions, pos_bin_edges=self.pos_bin_edges, max_ignore_bins=self.max_ignore_bins, same_thresh=self.same_thresh, max_jump_distance_cm=self.max_jump_distance_cm, flat_time_window_centers=flat_time_window_centers, flat_time_window_edges=flat_time_window_edges, enable_debug_step_logging=False)
+
+
+    def test_build_ripple_subsequences_df_matches_source_times_and_is_main(self):
+        ## Real turnaround → multiple subsequences with known times
+        positions = np.array([100.0, 120.0, 140.0, 120.0, 100.0, 80.0], dtype=float)
+        parent_start, parent_stop = 100.0, 100.0 + (len(positions) * self.t_bin)
+        partition_result = self._build_partition_with_times(positions, t0=parent_start)
+        self.assertIsNotNone(partition_result.subsequences_df)
+        self.assertGreaterEqual(len(partition_result.subsequences_df), 2)
+        self.assertIn('start_t', partition_result.subsequences_df.columns)
+        self.assertIn('end_t', partition_result.subsequences_df.columns)
+
+        filter_epochs = pd.DataFrame({'start': [parent_start], 'stop': [parent_stop], 'label': ['0'], 'ripple_idx': [7]})
+        decoded_dict = {'long_LR': SimpleNamespace(filter_epochs=filter_epochs)}
+        partition_result_dict = {'long_LR': [partition_result]}
+        flat_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=partition_result_dict, a_decoded_filter_epochs_decoder_result_dict=decoded_dict)
+
+        self.assertEqual(len(flat_df), len(partition_result.subsequences_df))
+        self.assertFalse('positions' in flat_df.columns)
+        np.testing.assert_array_almost_equal(flat_df['start_t'].to_numpy(), partition_result.subsequences_df['start_t'].to_numpy())
+        np.testing.assert_array_almost_equal(flat_df['end_t'].to_numpy(), partition_result.subsequences_df['end_t'].to_numpy())
+        self.assertTrue(np.all(flat_df['decoder_name'].to_numpy() == 'long_LR'))
+        self.assertTrue(np.all(flat_df['parent_epoch_start'].to_numpy() == parent_start))
+        self.assertTrue(np.all(flat_df['parent_epoch_stop'].to_numpy() == parent_stop))
+        self.assertTrue(np.all(flat_df['ripple_idx'].to_numpy() == 7))
+        ## Exactly one main subsequence per decoder×epoch
+        grouped = flat_df.groupby(['decoder_name', 'parent_epoch_start', 'parent_epoch_stop'], dropna=False)['is_main'].sum()
+        self.assertTrue(np.all(grouped.to_numpy() == 1))
+
+
+    def test_build_ripple_subsequences_df_empty_when_missing(self):
+        empty_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict={}, a_decoded_filter_epochs_decoder_result_dict={})
+        self.assertEqual(len(empty_df), 0)
+        for col in ['start_t', 'end_t', 'decoder_name', 'is_main']:
+            self.assertIn(col, empty_df.columns)
 
 
 if __name__ == '__main__':

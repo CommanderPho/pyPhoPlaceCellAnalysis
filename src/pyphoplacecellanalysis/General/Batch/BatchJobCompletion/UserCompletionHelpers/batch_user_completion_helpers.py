@@ -788,7 +788,7 @@ def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_fu
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import filter_and_update_epochs_and_spikes
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _workaround_validate_has_directional_decoded_epochs_heuristic_scoring
 
-    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, HeuristicsResult
     from neuropy.utils.result_context import DisplaySpecifyingIdentifyingContext
     from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
     
@@ -960,6 +960,8 @@ def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_fu
 
     
     # 🟪 2024-02-29 - `compute_pho_heuristic_replay_scores` - updates `directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict`
+    _out_new_scores = None
+    _out_new_partition_result_dict = None
     if (needs_recompute_heuristics or (not _workaround_validate_has_directional_decoded_epochs_heuristic_scoring(curr_active_pipeline))):
         print(f'\tmissing heuristic columns. Recomputing:')
         directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict, _out_new_scores, _out_new_partition_result_dict = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates,
@@ -979,6 +981,28 @@ def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_fu
                                                                               custom_export_df_to_csv_fn=custom_export_df_to_csv_fn,
                                                                               should_export_complete_all_scores_df=True, export_df_variable_names=[], # `export_df_variable_names=[]` means export no non-complete dfs
                                                                               )
+
+    ## Flatten + export heuristic subsequence intervals (one row per contiguous subsequence)
+    a_heuristics_result: Optional[HeuristicsResult] = curr_active_pipeline.global_computation_results.computed_data.get('Heuristics', None)
+    ripple_subsequences_df: Optional[pd.DataFrame] = None
+    partition_result_dict_for_export = _out_new_partition_result_dict
+    if partition_result_dict_for_export is None and (a_heuristics_result is not None):
+        partition_result_dict_for_export = a_heuristics_result.partition_result_dict
+        ripple_subsequences_df = a_heuristics_result.ripple_subsequences_df
+    if (ripple_subsequences_df is None) and (partition_result_dict_for_export is not None):
+        ripple_subsequences_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=partition_result_dict_for_export, a_decoded_filter_epochs_decoder_result_dict=directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict)
+        if a_heuristics_result is not None:
+            a_heuristics_result.ripple_subsequences_df = ripple_subsequences_df
+            a_heuristics_result.partition_result_dict = partition_result_dict_for_export
+        else:
+            a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=_out_new_scores, partition_result_dict=partition_result_dict_for_export, ripple_subsequences_df=ripple_subsequences_df)
+            curr_active_pipeline.global_computation_results.computed_data['Heuristics'] = a_heuristics_result
+    if (ripple_subsequences_df is not None) and (len(ripple_subsequences_df) > 0):
+        a_tbin_size_str: str = f"{round(float(directional_decoders_epochs_decode_result.ripple_decoding_time_bin_size), ndigits=5)}"
+        a_data_identifier_str: str = f'(ripple_heuristic_subsequences_df)_tbin-{a_tbin_size_str}'
+        ripple_heuristic_subsequences_csv_path = custom_export_df_to_csv_fn(ripple_subsequences_df, data_identifier_str=a_data_identifier_str, parent_output_path=self.collected_outputs_path.resolve())
+        _output_csv_paths['ripple_heuristic_subsequences_df'] = ripple_heuristic_subsequences_csv_path
+
     _output_csv_paths_info_str: str = '\n'.join([f'{a_name}: "{a_path}"' for a_name, a_path in _output_csv_paths.items()])
     # print(f'\t\t\tCSV Paths: {_output_csv_paths}\n')
     print(f'\t\t\tCSV Paths: {_output_csv_paths_info_str}\n')
@@ -4720,19 +4744,19 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
     from pyphoplacecellanalysis.Pho2D.track_shape_drawing import resolve_1D_track_boundary_x_positions, perform_add_1D_track_bounds_lines
 
     def _subfn_format_publication_decoder_label(raw_name: str) -> str:
-        """Map internal decoder names (`long_LR`, `long_RL`, `short_LR`, `short_RL`) to publication labels with bold Unicode triangles, no space (`Long◀`, `Long▶`, `Short◀`, `Short▶`)."""
+        """Map internal decoder names to matplotlib-safe publication labels (mathtext black triangles; SVG-embeddable)."""
         pub_map = {
-            'long_LR': 'Long\u25C0',  # Long◀
-            'long_RL': 'Long\u25B6',  # Long▶
-            'short_LR': 'Short\u25C0',
-            'short_RL': 'Short\u25B6',
+            'long_LR': r'Long$\blacktriangleleft$',
+            'long_RL': r'Long$\blacktriangleright$',
+            'short_LR': r'Short$\blacktriangleleft$',
+            'short_RL': r'Short$\blacktriangleright$',
             'long': 'Long',
             'short': 'Short',
         }
         key_str: str = str(raw_name)
         if key_str in pub_map:
             return pub_map[key_str]
-        out_str: str = key_str.replace('_LR', '\u25C0').replace('_RL', '\u25B6')
+        out_str: str = key_str.replace('_LR', r'$\blacktriangleleft$').replace('_RL', r'$\blacktriangleright$')
         if out_str.startswith('long'):
             out_str = 'Long' + out_str[4:]
         elif out_str.startswith('short'):
@@ -5346,7 +5370,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
                     if is_first_chunk:
                         ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
                         ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
-                        ax_cum_ctx.set_yticklabels(['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], fontsize=6.5, fontweight='bold', color='white')
+                        ax_cum_ctx.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold', color='white')
                         ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
                     else:
                         ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
@@ -5381,10 +5405,10 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
                         ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
                         ax_occ.tick_params(axis='y', left=False, labelleft=False)
                         try:
-                            PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                            PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=[r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
                                                                                           additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
                         except Exception:
-                            for _yi, _lab in zip([0.5 * n_occ_pos_local, 1.5 * n_occ_pos_local, 2.5 * n_occ_pos_local, 3.5 * n_occ_pos_local], ['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6']):
+                            for _yi, _lab in zip([0.5 * n_occ_pos_local, 1.5 * n_occ_pos_local, 2.5 * n_occ_pos_local, 3.5 * n_occ_pos_local], [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']):
                                 ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
                             ## END for _yi, _lab in zip(...)...
 
@@ -5901,15 +5925,15 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
 
     def _subfn_format_publication_decoder_label(raw_name: str) -> str:
-        """Map internal decoder names to publication labels with bold Unicode triangles, no space (`Long◀`, `Long▶`, `Short◀`, `Short▶`)."""
+        """Map internal decoder names to matplotlib-safe publication labels (mathtext black triangles; SVG-embeddable)."""
         pub_map = {
-            'long_LR': 'Long\u25C0', 'long_RL': 'Long\u25B6', 'short_LR': 'Short\u25C0', 'short_RL': 'Short\u25B6',
+            'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$',
             'long': 'Long', 'short': 'Short',
         }
         key_str: str = str(raw_name)
         if key_str in pub_map:
             return pub_map[key_str]
-        out_str: str = key_str.replace('_LR', '\u25C0').replace('_RL', '\u25B6')
+        out_str: str = key_str.replace('_LR', r'$\blacktriangleleft$').replace('_RL', r'$\blacktriangleright$')
         if out_str.startswith('long'):
             out_str = 'Long' + out_str[4:]
         elif out_str.startswith('short'):
@@ -6379,10 +6403,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_raw.tick_params(axis='y', left=False, labelleft=False)  # hide numeric pos ticks; use inner white context labels instead
             try:
                 ## Bottom→top labels match `origin='lower'` stack; white text for contrast on dark viridis heatmap:
-                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=[r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
                                                                               additional_label_kwargs=dict(color='white', fontsize=7.5, fontweight='bold', alpha=1.0))
             except Exception:
-                for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6']):
+                for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']):
                     ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
                 ## END for _yi, _lab in zip(...)...
 
@@ -6413,7 +6437,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if is_first_chunk:
             ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7.5, fontweight='bold')
             ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
-            ax_marg.set_yticklabels(['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], fontsize=6.5, fontweight='bold')
+            ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold')
             fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D + cum ctx/soft occ ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
         else:
             ax_marg.tick_params(axis='y', left=False, labelleft=False)
@@ -6443,7 +6467,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if is_first_chunk:
             ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
             ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
-            ax_cum_ctx.set_yticklabels(['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], fontsize=6.5, fontweight='bold', color='white')
+            ax_cum_ctx.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold', color='white')
             ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
         else:
             ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
@@ -6483,10 +6507,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
             ax_occ.tick_params(axis='y', left=False, labelleft=False)
             try:
-                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=[r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
                                                                               additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
             except Exception:
-                for _yi, _lab in zip([0.5 * n_occ_pos, 1.5 * n_occ_pos, 2.5 * n_occ_pos, 3.5 * n_occ_pos], ['Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6']):
+                for _yi, _lab in zip([0.5 * n_occ_pos, 1.5 * n_occ_pos, 2.5 * n_occ_pos, 3.5 * n_occ_pos], [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']):
                     ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
                 ## END for _yi, _lab in zip(...)...
 

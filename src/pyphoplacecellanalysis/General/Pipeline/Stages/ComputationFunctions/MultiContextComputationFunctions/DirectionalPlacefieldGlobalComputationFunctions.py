@@ -9518,8 +9518,8 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         decoder_laps_filter_epochs_decoder_result_dict, _laps_out_new_scores, _laps_partition_result_dict = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=decoder_laps_filter_epochs_decoder_result_dict,
                                                                     same_thresh_cm=a_same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, use_bin_units_instead_of_realworld=use_bin_units_instead_of_realworld)
 
-
-        a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=ripple_out_new_scores, partition_result_dict=ripple_partition_result_dict)
+        ripple_subsequences_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=ripple_partition_result_dict, a_decoded_filter_epochs_decoder_result_dict=decoder_ripple_filter_epochs_decoder_result_dict)
+        a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=ripple_out_new_scores, partition_result_dict=ripple_partition_result_dict, ripple_subsequences_df=ripple_subsequences_df)
         
         # 'Heuristics'
         global_computation_results.computed_data['Heuristics'] = a_heuristics_result

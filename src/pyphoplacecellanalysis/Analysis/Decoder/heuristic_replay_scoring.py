@@ -4,7 +4,7 @@
 # 2024-02-29 - Pho Replay Heuristic Metric                                                                             #
 # ==================================================================================================================== #
 from copy import deepcopy
-from typing import Dict, List, Tuple, Optional, Callable, Union, Any
+from typing import ClassVar, Dict, List, Tuple, Optional, Callable, Union, Any
 from typing_extensions import TypeAlias
 import nptyping as ND
 from nptyping import NDArray
@@ -2360,21 +2360,82 @@ class HeuristicsResult(ComputedResult):
         return False
         
     """
-    _VersionedResultMixin_version: str = "2024.12.16_0" # to be updated in your IMPLEMENTOR to indicate its version
+    _VersionedResultMixin_version: str = "2026.03.07_0" # to be updated in your IMPLEMENTOR to indicate its version
+
+    RIPPLE_SUBSEQUENCES_IDENTITY_COLUMNS: ClassVar[List[str]] = ['decoder_name', 'epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'parent_epoch_label', 'ripple_idx']
+    RIPPLE_SUBSEQUENCES_DROP_COLUMNS: ClassVar[List[str]] = ['positions']
+    RIPPLE_SUBSEQUENCES_STABLE_EMPTY_COLUMNS: ClassVar[List[str]] = ['decoder_name', 'epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'parent_epoch_label', 'ripple_idx', 'subsequence_idx', 'start_t', 'end_t', 'is_main', 'main_rank', 'len', 'len_excluding_intrusions', 'len_excluding_both', 'n_intrusion_bins', 'track_coverage_score', 'total_distance_traveled']
 
     heuristic_scores_df_dict: Dict[types.DecoderName, pd.DataFrame] = serialized_field(default=None)
     partition_result_dict: Dict[types.DecoderName, List[SubsequencesPartitioningResult]] = serialized_field(default=None)
+    ripple_subsequences_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "one row per contiguous heuristic subsequence across decoder×PBE epoch; includes start_t/end_t"})
 
 
-    # def sliced_by_neuron_id(self, included_neuron_ids: NDArray) -> "TrainTestSplitResult":
-    # 	""" refactored out of `self.filtered_by_frate(...)` and `TrackTemplates.determine_decoder_aclus_filtered_by_frate(...)`
-    # 	Only `self.train_lap_specific_pf1D_Decoder_dict` is affected
-        
-    # 	"""
-    # 	_obj = deepcopy(self) # temporary copy of the object
-    # 	_obj.train_lap_specific_pf1D_Decoder_dict = {k:v.get_by_id(included_neuron_ids) for k, v in _obj.train_lap_specific_pf1D_Decoder_dict.items()}
-    # 	return _obj
-    
+    @classmethod
+    @function_attributes(short_name=None, tags=['heuristic', 'subsequence', 'flatten', 'export'], input_requires=[], output_provides=[], uses=['SubsequencesPartitioningResult.subsequences_df'], used_by=['_decoded_epochs_heuristic_scoring'], creation_date='2026-03-07 00:00', related_items=[])
+    def build_ripple_subsequences_df(cls, partition_result_dict: Dict[types.DecoderName, List[SubsequencesPartitioningResult]], a_decoded_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult]) -> pd.DataFrame:
+        """Flatten partition_result_dict into one row per contiguous subsequence with start_t/end_t and parent epoch identity.
+
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicsResult
+        ripple_subsequences_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict, decoder_ripple_filter_epochs_decoder_result_dict)
+
+        """
+        from neuropy.core.epoch import ensure_dataframe
+
+        row_dfs: List[pd.DataFrame] = []
+        if partition_result_dict is None:
+            return pd.DataFrame(columns=cls.RIPPLE_SUBSEQUENCES_STABLE_EMPTY_COLUMNS)
+
+        for a_decoder_name, partition_results_list in partition_result_dict.items():
+            if partition_results_list is None:
+                continue
+            a_decoded_result = a_decoded_filter_epochs_decoder_result_dict.get(a_decoder_name, None) if (a_decoded_filter_epochs_decoder_result_dict is not None) else None
+            filter_epochs_df: Optional[pd.DataFrame] = None
+            if a_decoded_result is not None:
+                filter_epochs_df = ensure_dataframe(a_decoded_result.filter_epochs)
+
+            for an_epoch_idx, a_partition_result in enumerate(partition_results_list):
+                if (a_partition_result is None) or (a_partition_result.subsequences_df is None) or (len(a_partition_result.subsequences_df) < 1):
+                    continue
+                a_subseq_df: pd.DataFrame = deepcopy(a_partition_result.subsequences_df)
+                drop_cols = [c for c in cls.RIPPLE_SUBSEQUENCES_DROP_COLUMNS if c in a_subseq_df.columns]
+                if len(drop_cols) > 0:
+                    a_subseq_df = a_subseq_df.drop(columns=drop_cols)
+                a_subseq_df['decoder_name'] = a_decoder_name
+                a_subseq_df['epoch_idx'] = int(an_epoch_idx)
+                parent_epoch_start = np.nan
+                parent_epoch_stop = np.nan
+                parent_epoch_label = None
+                ripple_idx = np.nan
+                if (filter_epochs_df is not None) and (an_epoch_idx < len(filter_epochs_df)):
+                    epoch_row = filter_epochs_df.iloc[an_epoch_idx]
+                    if 'start' in filter_epochs_df.columns:
+                        parent_epoch_start = epoch_row['start']
+                    if 'stop' in filter_epochs_df.columns:
+                        parent_epoch_stop = epoch_row['stop']
+                    if 'label' in filter_epochs_df.columns:
+                        parent_epoch_label = epoch_row['label']
+                    if 'ripple_idx' in filter_epochs_df.columns:
+                        ripple_idx = epoch_row['ripple_idx']
+                    elif 'ripple_epoch_id' in filter_epochs_df.columns:
+                        ripple_idx = epoch_row['ripple_epoch_id']
+                a_subseq_df['parent_epoch_start'] = parent_epoch_start
+                a_subseq_df['parent_epoch_stop'] = parent_epoch_stop
+                a_subseq_df['parent_epoch_label'] = parent_epoch_label
+                a_subseq_df['ripple_idx'] = ripple_idx
+                row_dfs.append(a_subseq_df)
+            ## END for an_epoch_idx, a_partition_result in enumerate(partition_results_list)...
+        ## END for a_decoder_name, partition_results_list in partition_result_dict.items()...
+
+        if len(row_dfs) < 1:
+            return pd.DataFrame(columns=cls.RIPPLE_SUBSEQUENCES_STABLE_EMPTY_COLUMNS)
+
+        out_df: pd.DataFrame = pd.concat(row_dfs, axis='index', ignore_index=True)
+        leading_cols = [c for c in cls.RIPPLE_SUBSEQUENCES_IDENTITY_COLUMNS if c in out_df.columns]
+        remaining_cols = [c for c in out_df.columns if c not in leading_cols]
+        out_df = out_df.reindex(columns=(leading_cols + remaining_cols))
+        return out_df
+
 
 
 class SequenceScoringComputations:
