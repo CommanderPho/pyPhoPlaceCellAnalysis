@@ -1060,7 +1060,7 @@ class HierarchicalSessionInventory:
             post-delta → Laps/PBEs → events/time bins |
             [Place cells → Long◀ / Long▶ / Short◀ / Short▶]
 
-        Figure size: default width 6.25" (publication column; auto-widened when place-cell columns are present); height = (header + n_rows) * row_height.
+        Figure size: default width 6.25" (publication column; fixed whether or not place-cell columns are present); height = (header + n_rows) * row_height.
         When ``prepare_for_publication=True`` (default), uses Artboard-3 sizes (header ≈9.087 pt, body ≈8.077 pt) and Arial via ``PhoPublicationFigureHelper``.
         Pass ``fontsize`` / ``header_fontsize`` to override body / header sizes.
         SVG export uses ``svg.fonttype='none'`` so labels are real ``<text>`` objects (not path outlines). Place-cell direction
@@ -1174,12 +1174,10 @@ class HierarchicalSessionInventory:
                 "Sessions belonging to each animal must be contiguous."
             )
 
-        # Two identifier columns, eight pre/post metric columns, optional place-cell columns.
+        # Two identifier columns, eight pre/post metric columns, optional place-cell columns. Figure width stays at `width` (default 6.25").
         widths = [0.85, 2.20] + [0.82, 1.02, 0.82, 1.02] * 2
         if len(decoder_cols) > 0:
             widths = widths + ([0.78] * len(decoder_cols))
-            if width <= 6.25:
-                width = float(width) + (0.72 * float(len(decoder_cols)))
         ## END if len(decoder_cols) > 0...
         edges = [0.0]
         for value in widths:
