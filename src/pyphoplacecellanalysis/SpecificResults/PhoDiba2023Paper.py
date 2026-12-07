@@ -1200,7 +1200,7 @@ class HierarchicalSessionInventory:
             ax.set_ylim(total_height, 0)
             ax.axis("off")
 
-            def text(x, y, label, *, ha="center", bold=False, size: Optional[float] = None, fontfamily: Optional[str] = None):
+            def text(x, y, label, *, ha="center", bold=False, size: Optional[float] = None, fontfamily: Optional[str] = None, rotation: float = 0.0):
                 _fs = float(size) if (size is not None) else (header_fs if bold else body_fontsize)
                 _label_str = str(label)
                 # ◀/▶ need a glyph-capable face under svg.fonttype='none' (Arial → tofu); keep as real <text>
@@ -1212,6 +1212,7 @@ class HierarchicalSessionInventory:
                     fontsize=_fs,
                     fontweight="bold" if bold else "normal",
                     color="#20262c",
+                    rotation=float(rotation),
                 )
                 if _ff is not None:
                     _text_kw['fontfamily'] = _ff
@@ -1299,11 +1300,13 @@ class HierarchicalSessionInventory:
                 rule(h1, edges[first] + 0.08, edges[last] - 0.08)
                 for offset, label in enumerate(decoder_header_labels):
                     j = first + offset
+                    # Leaf-size vertical labels so Long◀/… fit under "Place cells" at 6.25" width.
                     text(
                         (edges[j] + edges[j + 1]) / 2,
                         h1 + (h2 + h3) / 2,
                         label,
-                        bold=True,
+                        size=body_fontsize,
+                        rotation=90.0,
                     )
                 ## END for offset, label in enumerate(decoder_header_labels)...
             ## END if len(decoder_cols) > 0...
