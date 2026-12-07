@@ -6324,7 +6324,7 @@ class FigureS8:
             plotly_helpers.earliest_delta_aligned_t_start = earliest_delta_aligned_t_start
             plotly_helpers.latest_delta_aligned_t_end = latest_delta_aligned_t_end
             # figures_parent_folder: Path = Path(r'E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/Pho Diba Paper 2023/Figures/UneditedSources/Figure 4 - P_Short Scatter over Time/2026-10-23').resolve()
-            figures_parent_folder: Path = Path(r'E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/Pho Diba Paper 2023/Figures/UneditedSources/Figure S8 - Effect of Heuristic-filtering P_Short Scatter over Time - perEpoch/Inputs/2026-10-27').resolve() # Figure S8
+            figures_parent_folder: Path = Path(r'E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/Pho Diba Paper 2023/Figures/UneditedSources/Figure S8 - Effect of Heuristic-filtering P_Short Scatter over Time - perTimeBin/Inputs/2026-10-27').resolve() # Figure S8
             enable_heuristic_filtered_outputs: bool = True
 
             # figures_parent_folder: Path = Path(r'E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/Pho Diba Paper 2023/Figures/UneditedSources/Figure 4 - P_Short Scatter over Time/2026-10-27').resolve() ## Figure 4
@@ -6736,7 +6736,7 @@ class FigureS8:
                 },
 
                 'Figure S8': {
-                    'figures_parent_folder': figures_root.joinpath(f'Figure S8 - Effect of Heuristic-filtering P_Short Scatter over Time - perEpoch/Inputs/{figures_date}').resolve(),
+                    'figures_parent_folder': figures_root.joinpath(f'Figure S8 - Effect of Heuristic-filtering P_Short Scatter over Time - perTimeBin/Inputs/{figures_date}').resolve(),
                     'enable_heuristic_filtered_outputs': True,
                     'enabled_granularities': ('_perTimeBin',),
                     'enabled_epoch_kinds': ('PBEs',),
@@ -8093,7 +8093,7 @@ class Figure5:
                 enable_figure: bool = True, num=f'Figure 5 - measured vs decoded', plot_pos_bin_axes: bool = False, should_max_normalize: bool = True,
                 split_by_session: bool = False, pdf_export_path: Optional[Union[str, Path]] = None,
                 precomputed_measured_occupancy_seconds_dict_dict: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]] = None,
-                session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None,
+                session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, show_only_track_body: bool = False,
                 **kwargs,
         ):
         """Plots measured vs decoded occupancy.
@@ -9723,13 +9723,62 @@ class Figure5:
 
 
     @classmethod
-    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, export_heuristic_spearman_rows: bool = True, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False, session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False) -> Dict[str, Any]:
+    def _animal_track_bounds_from_session_track_bounds(cls, session_track_bounds: pd.DataFrame) -> pd.DataFrame:
+        """Mean-aggregate session track-bound rows over ``animal``; set ``session = animal`` for ``Figure5.main`` lookup."""
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionIdentityDataframeAccessor  # for split_session_key_col...
+
+        df = deepcopy(session_track_bounds)
+        if 'animal' not in df.columns:
+            assert 'session' in df.columns, "session_track_bounds needs 'session' (or precomputed 'animal') to average by animal"
+            df = df.across_session_identity.split_session_key_col_to_fmt_animal_exper_cols(session_key_col='session')
+        ## END if 'animal' not in df.columns...
+
+        _float_cols = [c for c in ('long_outer_L', 'long_inner_L', 'long_inner_R', 'long_outer_R', 'short_outer_L', 'short_inner_L', 'short_inner_R', 'short_outer_R') if c in df.columns]
+        assert 'long_notable_x' in df.columns and 'short_notable_x' in df.columns, "session_track_bounds missing long_notable_x / short_notable_x"
+
+        def _subfn_mean_tuple(s):
+            return tuple(np.mean(np.vstack(s.to_list()), axis=0))
+
+        def _subfn_mean_limits(s):
+            keys = s.iloc[0].keys()
+            return {k: np.mean(np.vstack([np.asarray(d[k], dtype=float) for d in s]), axis=0) for k in keys}
+
+        def _subfn_mean_extents(s):
+            return np.mean(np.vstack([np.asarray(x, dtype=float) for x in s]), axis=0)
+
+        agg_spec: Dict[str, Any] = {**{c: 'mean' for c in _float_cols}, 'long_notable_x': _subfn_mean_tuple, 'short_notable_x': _subfn_mean_tuple}
+        if 'loaded_track_limits' in df.columns:
+            agg_spec['loaded_track_limits'] = _subfn_mean_limits
+        if 'new_cm_grid_bin_bounds' in df.columns:
+            agg_spec['new_cm_grid_bin_bounds'] = _subfn_mean_extents
+        animal_track_bounds_df: pd.DataFrame = df.groupby('animal', as_index=False).agg(agg_spec)
+        animal_track_bounds_df['session'] = animal_track_bounds_df['animal']
+        return animal_track_bounds_df
+
+
+    @classmethod
+    def _xbin_centers_by_animal_from_session(cls, xbin_centers_by_session: Dict[str, NDArray], separator: str = '_') -> Dict[str, NDArray]:
+        """Map session-keyed xbin centers to animal keys (first session per animal)."""
+        xbin_centers_by_animal: Dict[str, NDArray] = {}
+        for session_name, centers in xbin_centers_by_session.items():
+            animal = cls.animal_from_session_name(session_name, separator=separator)
+            if animal not in xbin_centers_by_animal:
+                xbin_centers_by_animal[animal] = np.asarray(centers, dtype=float)
+            ## END if animal not in xbin_centers_by_animal...
+        ## END for session_name, centers in xbin_centers_by_session.items()...
+        return xbin_centers_by_animal
+
+
+    @classmethod
+    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, export_heuristic_spearman_rows: bool = True, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
+            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False) -> Dict[str, Any]:
         """Build 3- or 4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         When ``export_heuristic_spearman_rows=True``, expects ``decoded_seconds_by_session_dict['spearman-filtered']`` from
         ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` with ``spearman-filtered`` / ``sig_spearman_z`` in ``pbe_filtered_configs``.
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
+        When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
         """
         assert 'all' in decoded_seconds_by_session_dict and 'heuristic-filtered' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all' and 'heuristic-filtered'"
         export_folder = Path(export_folder)
@@ -9757,7 +9806,7 @@ class Figure5:
         decoded_seconds_by_animal, measured_seconds_by_animal = cls.aggregate_session_nested_occupancy_by_animal(decoded_seconds_by_session, measured_seconds_by_session)
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
-                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names)
+                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body)
         out: Dict[str, Any] = dict(export_heuristic_spearman_rows=export_heuristic_spearman_rows, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
@@ -9768,9 +9817,18 @@ class Figure5:
                                          split_by_session=True, num=f'Figure 5 - measured vs most_likely_positions_1D - by session{title_suffix}',
                                          pdf_export_path=_subfn_export_path('Figure5_by_session.pdf'), session_track_bounds=session_track_bounds, xbin_centers_by_session=xbin_centers_by_session, **_main_common)
         if export_by_animal:
+            _animal_track_bounds_kw: Dict[str, Any] = {}
+            if session_track_bounds is not None:
+                assert xbin_centers_by_session is not None, "session_track_bounds requires xbin_centers_by_session so by-animal occupancy stairs use cm x-axis (cannot overlay cm endcaps on bin-index axes)"
+                animal_track_bounds_df = cls._animal_track_bounds_from_session_track_bounds(session_track_bounds)
+                xbin_centers_by_animal = cls._xbin_centers_by_animal_from_session(xbin_centers_by_session)
+                out['animal_track_bounds_df'] = animal_track_bounds_df
+                out['xbin_centers_by_animal'] = xbin_centers_by_animal
+                _animal_track_bounds_kw = dict(session_track_bounds=animal_track_bounds_df, xbin_centers_by_session=xbin_centers_by_animal)
+            ## END if session_track_bounds is not None...
             out['by_animal'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_animal, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_animal,
                                         split_by_session=True, outer_group_label_prefix='Animal', num=f'Figure 5 - measured vs most_likely_positions_1D - by animal{title_suffix}',
-                                        pdf_export_path=_subfn_export_path('Figure5_by_animal.pdf'), **_main_common)
+                                        pdf_export_path=_subfn_export_path('Figure5_by_animal.pdf'), **_animal_track_bounds_kw, **_main_common)
         if export_across_all_animals:
             out['sum_across_animals'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_summed_across_animals, split_by_session=False,
                                                  num=f'Figure 5 - measured vs most_likely_positions_1D - sum across animals{title_suffix}',
