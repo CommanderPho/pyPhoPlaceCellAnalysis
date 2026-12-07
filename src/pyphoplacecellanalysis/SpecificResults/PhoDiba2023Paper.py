@@ -8320,20 +8320,46 @@ class Figure5:
             ## END for a_lap_pbe_epoch_name in laps_pbe_epoch_names....
             return measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict
 
+        def _format_publication_decoder_legend_label(decoder_name: str) -> str:
+            """Map internal decoder names to publication legend text with bold Unicode triangles, no space (`Long◀`, `Long▶`, `Short◀`, `Short▶`)."""
+            pub_map = {
+                'long_LR': 'Long\u25C0',  # Long◀
+                'long_RL': 'Long\u25B6',  # Long▶
+                'short_LR': 'Short\u25C0',
+                'short_RL': 'Short\u25B6',
+                'long': 'Long',
+                'short': 'Short',
+            }
+            key_str: str = str(decoder_name)
+            if key_str in pub_map:
+                return pub_map[key_str]
+            out_str: str = key_str.replace('_LR', '\u25C0').replace('_RL', '\u25B6')
+            if out_str.startswith('long'):
+                out_str = 'Long' + out_str[4:]
+            elif out_str.startswith('short'):
+                out_str = 'Short' + out_str[5:]
+            return out_str
+
+
         def _proxify_legend_handles(handles, labels):
-            """Build Line2D proxies so a legend can be drawn on a separate figure (stairs patches are axes-bound)."""
+            """Build Line2D proxies so a legend can be drawn on a separate figure (stairs patches are axes-bound).
+
+            When ``prepare_for_publication=True``, decoder labels use arrow symbols instead of ``_LR``/``_RL`` suffixes.
+            """
             from matplotlib.lines import Line2D
             _lw = _pub_line_lw if (_pub_line_lw is not None) else 1.5
             out_handles, out_labels = [], []
             for _h, lab in zip(handles, labels):
                 if lab == 'measured':
                     out_handles.append(Line2D([0], [0], color='0.25', linestyle=(0, (1.0, 0.8)), linewidth=0.75, alpha=0.65))
+                    out_labels.append(lab)
                 elif isinstance(lab, str) and lab.startswith('decoded[') and lab.endswith(']'):
                     decoder_name = lab[len('decoded['):-1]
                     out_handles.append(Line2D([0], [0], color=decoder_color_dict.get(decoder_name, 'C0'), linewidth=_lw, alpha=0.65))
+                    out_labels.append(_format_publication_decoder_legend_label(decoder_name) if prepare_for_publication else lab)
                 else:
                     out_handles.append(Line2D([0], [0], color='C0', linewidth=_lw, alpha=0.65))
-                out_labels.append(lab)
+                    out_labels.append(lab)
             ## END for _h, lab in zip(handles, labels)...
             return out_handles, out_labels
 
