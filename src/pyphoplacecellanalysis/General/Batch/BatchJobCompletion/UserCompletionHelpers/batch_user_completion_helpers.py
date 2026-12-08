@@ -5871,12 +5871,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
                                                                       split_PBEs_on_heuristic_subsequences: bool = True,
                                                                       use_PBE_epochs_from_subsequences: bool = False, required_min_percentage_of_active_cells: float = 0.333333, min_num_time_bins_for_subsequence_pbe: int = 2,
+                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_opacity: float = 0.18,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
     When `split_PBEs_on_heuristic_subsequences=True` (default), heuristic subsequence partitions are computed on this figure's 1D PBE decodes and drawn as thin pink interval strips (with subsequence_idx labels) under each 1D posterior.
 
-    When `use_PBE_epochs_from_subsequences=True`, those subsequences are treated as candidate PBEs (parent identity retained), filtered by min time bins / HeuristicThresholdFiltering length+coverage metrics / min unique aclus, exported as `PBE_epochs_from_subsequences_df.csv`, and used as the concat figure's displayed events (deduped unique start/stop; pink strips disabled).
+    When `use_PBE_epochs_from_subsequences=True`, those subsequences are treated as candidate PBEs (parent identity retained), filtered by min time bins / HeuristicThresholdFiltering length+coverage metrics / min unique aclus, exported as `PBE_epochs_from_subsequences_df.csv`, and used as concat display events (deduped unique start/stop; pink strips disabled). With `keep_non_subsequence_PBEs_masked=True` (default), original parent PBEs are kept in the concat at `masked_pbe_opacity` while passing subsequence events render at full opacity; with `False`, only subsequence events are shown.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5925,8 +5926,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     use_PBE_epochs_from_subsequences = bool(kwargs.pop('use_PBE_epochs_from_subsequences', use_PBE_epochs_from_subsequences)) if ('use_PBE_epochs_from_subsequences' in kwargs) else bool(use_PBE_epochs_from_subsequences)
     required_min_percentage_of_active_cells = float(kwargs.pop('required_min_percentage_of_active_cells', required_min_percentage_of_active_cells)) if ('required_min_percentage_of_active_cells' in kwargs) else float(required_min_percentage_of_active_cells)
     min_num_time_bins_for_subsequence_pbe = int(kwargs.pop('min_num_time_bins_for_subsequence_pbe', min_num_time_bins_for_subsequence_pbe)) if ('min_num_time_bins_for_subsequence_pbe' in kwargs) else int(min_num_time_bins_for_subsequence_pbe)
+    keep_non_subsequence_PBEs_masked = bool(kwargs.pop('keep_non_subsequence_PBEs_masked', keep_non_subsequence_PBEs_masked)) if ('keep_non_subsequence_PBEs_masked' in kwargs) else bool(keep_non_subsequence_PBEs_masked)
+    masked_pbe_opacity = float(kwargs.pop('masked_pbe_opacity', masked_pbe_opacity)) if ('masked_pbe_opacity' in kwargs) else float(masked_pbe_opacity)
+    masked_pbe_opacity = float(np.clip(masked_pbe_opacity, 0.0, 1.0))
 
-    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, use_PBE_epochs_from_subsequences={use_PBE_epochs_from_subsequences}, ...)', flush=True)
+    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, use_PBE_epochs_from_subsequences={use_PBE_epochs_from_subsequences}, keep_non_subsequence_PBEs_masked={keep_non_subsequence_PBEs_masked}, ...)', flush=True)
     callback_outputs: Dict[str, Any] = {
         'out_path': None, 'output_dir': None, 'n_chunks': None, 'n_pbes': None, 'n_significant_pbes': None, 'pbe_source': None,
         'image_size_px': None, 'active_ripple_decoding_time_bin_size': float(active_ripple_decoding_time_bin_size),
@@ -5934,6 +5938,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'split_PBEs_on_heuristic_subsequences': bool(split_PBEs_on_heuristic_subsequences), 'n_heuristic_subsequence_rows': None,
         'use_PBE_epochs_from_subsequences': bool(use_PBE_epochs_from_subsequences), 'PBE_epochs_from_subsequences_csv_path': None,
         'n_pbe_epochs_from_subsequences': None, 'n_display_subsequence_events': None,
+        'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_opacity': float(masked_pbe_opacity), 'n_masked_parent_pbe_events': None,
         'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
@@ -6499,13 +6504,17 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             for ei in range(event_i0, event_i1):
                 dx0 = float(display_x0s[ei])
                 dx1 = float(display_x1s[ei])
+                ev_alpha: float = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
                 post_mat = per_event_1d_posteriors[a_name][ei]
                 if (post_mat is not None) and (np.size(post_mat) > 0) and (post_mat.shape[1] > 0):
-                    ax_post.imshow(post_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, post_ylim[0], post_ylim[1]), animated=False, zorder=2.0)
+                    ax_post.imshow(post_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, post_ylim[0], post_ylim[1]), animated=False, zorder=2.0, alpha=ev_alpha)
                 ev_t0 = float(pbe_epochs_df['start'].iloc[ei])
                 ev_t1 = float(pbe_epochs_df['stop'].iloc[ei])
                 disp_spk_x, disp_spk_y, disp_spk_rgba = _subfn_map_spikes_to_display_x(rast_info['spk_t'], rast_info['spk_y'], rast_info['spk_rgba'], ev_t0, ev_t1, dx0, dx1)
                 if len(disp_spk_x) > 0:
+                    if ev_alpha < 1.0:
+                        disp_spk_rgba = np.asarray(disp_spk_rgba, dtype=float).copy()
+                        disp_spk_rgba[:, 3] = np.clip(disp_spk_rgba[:, 3] * ev_alpha, 0.0, 1.0)
                     segs = np.empty((len(disp_spk_x), 2, 2), dtype=float)
                     segs[:, 0, 0] = disp_spk_x
                     segs[:, 1, 0] = disp_spk_x
@@ -6554,11 +6563,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
+            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
             raw_mat = per_event_pseudo2d_raw[ei]
             if (raw_mat is not None) and (np.size(raw_mat) > 0) and (raw_mat.shape[1] > 0):
-                ax_raw.imshow(raw_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, 0.0, float(raw_mat.shape[0])), animated=False, zorder=2.0)
+                ax_raw.imshow(raw_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, 0.0, float(raw_mat.shape[0])), animated=False, zorder=2.0, alpha=ev_alpha)
                 for ci in range(1, 4):
-                    ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
+                    ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55 * ev_alpha, zorder=8.0)
         ## END for ei in range(event_i0, event_i1)...
 
         ax_raw.set_xlim(chunk_x0, chunk_x1)
@@ -6595,9 +6605,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
+            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
             marg_mat = per_event_context_marginals[ei]
             if (marg_mat is not None) and (np.size(marg_mat) > 0) and (marg_mat.shape[1] > 0):
-                ax_marg.imshow(marg_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=context_cmap, vmin=0.0, vmax=1.0, extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0)
+                ax_marg.imshow(marg_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=context_cmap, vmin=0.0, vmax=1.0, extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0, alpha=ev_alpha)
         ## END for ei in range(event_i0, event_i1)...
 
         for yi in (1.0, 2.0, 3.0):
@@ -6625,9 +6636,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
+            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
             cum_ctx_mat = per_event_cum_context_seconds[ei]
             if (cum_ctx_mat is not None) and (np.size(cum_ctx_mat) > 0) and (cum_ctx_mat.shape[1] > 0):
-                ax_cum_ctx.imshow(cum_ctx_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0)
+                ax_cum_ctx.imshow(cum_ctx_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0, alpha=ev_alpha)
         ## END for ei in range(event_i0, event_i1)...
 
         for yi in (1.0, 2.0, 3.0):
@@ -6658,11 +6670,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
+            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
             cum_mat = per_event_cum_soft_occupancy_seconds[ei]
             if (cum_mat is not None) and (np.size(cum_mat) > 0) and (cum_mat.shape[1] > 0):
-                ax_occ.imshow(cum_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), animated=False, zorder=2.0)
+                ax_occ.imshow(cum_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), animated=False, zorder=2.0, alpha=ev_alpha)
                 for ci in range(1, n_occ_dec):
-                    ax_occ.axhline(float(ci * n_occ_pos), color='white', linewidth=0.7, alpha=0.65, zorder=8.0)
+                    ax_occ.axhline(float(ci * n_occ_pos), color='white', linewidth=0.7, alpha=0.65 * ev_alpha, zorder=8.0)
                 ## END for ci in range(1, n_occ_dec)...
 
         ## END for ei in range(event_i0, event_i1)...
@@ -6704,10 +6717,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 continue
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
+            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
+            border_edgecolor = (0.0, 1.0, 0.0, float(ev_alpha))  # limegreen with per-event alpha
             for ax in axes_for_borders:
                 y0, y1 = ax.get_ylim()
                 ypad = 0.01 * abs(y1 - y0)
-                ax.add_patch(Rectangle((dx0, min(y0, y1) + ypad), max(dx1 - dx0, 1e-6), max(abs(y1 - y0) - (2.0 * ypad), 1e-6), fill=False, edgecolor='limegreen', linewidth=2.0, zorder=30.0, clip_on=True))
+                ax.add_patch(Rectangle((dx0, min(y0, y1) + ypad), max(dx1 - dx0, 1e-6), max(abs(y1 - y0) - (2.0 * ypad), 1e-6), fill=False, edgecolor=border_edgecolor, linewidth=2.0, zorder=30.0, clip_on=True))
             ## END for ax in axes_for_borders...
 
         ## END for ei in range(event_i0, event_i1)...
@@ -6911,9 +6926,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         ## Promote filtered subsequences → display events + CSV when enabled:
         PBE_epochs_from_subsequences_df: Optional[pd.DataFrame] = None
+        per_event_draw_alpha: NDArray = np.ones((int(n_total_pbes),), dtype=float)
+        effective_keep_masked: bool = bool(use_PBE_epochs_from_subsequences) and bool(keep_non_subsequence_PBEs_masked)
+        callback_outputs['keep_non_subsequence_PBEs_masked'] = bool(effective_keep_masked)
         if bool(use_PBE_epochs_from_subsequences):
             if ripple_subsequences_df is None:
                 raise ValueError('use_PBE_epochs_from_subsequences=True but ripple_subsequences_df is unavailable.')
+            parent_pbe_epochs_df: pd.DataFrame = pbe_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
             print(f'\tbuilding PBE_epochs_from_subsequences_df from {int(len(ripple_subsequences_df))} heuristic subsequence rows...', flush=True)
             PBE_epochs_from_subsequences_df = _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in=ripple_subsequences_df, spikes_df_in=global_spikes_df, track_templates_obj=track_templates, pipeline_obj=curr_active_pipeline, required_min_percentage_of_active_cells_val=float(required_min_percentage_of_active_cells), min_num_time_bins=int(min_num_time_bins_for_subsequence_pbe))
             n_passing_subseq: int = int(len(PBE_epochs_from_subsequences_df)) if (PBE_epochs_from_subsequences_df is not None) else 0
@@ -6928,18 +6947,38 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             if n_passing_subseq < 1:
                 raise ValueError('use_PBE_epochs_from_subsequences=True but no subsequences passed inclusion criteria (min bins / heuristic length+coverage / min unique aclus).')
 
-            ## Dedupe unique (start, stop) for figure events; keep first decoder×subsequence row's parent metadata:
+            ## Dedupe unique (start, stop) for subsequence figure events; keep first decoder×subsequence row's parent metadata:
             display_subseq_epochs_df: pd.DataFrame = PBE_epochs_from_subsequences_df.drop_duplicates(subset=['start', 'stop'], keep='first').copy().reset_index(drop=True)
-            display_subseq_epochs_df['label'] = np.arange(len(display_subseq_epochs_df), dtype=np.int64)
             display_subseq_epochs_df['duration'] = display_subseq_epochs_df['stop'] - display_subseq_epochs_df['start']
             display_subseq_epochs_df['mid'] = 0.5 * (display_subseq_epochs_df['start'] + display_subseq_epochs_df['stop'])
-            pbe_epochs_df = display_subseq_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
-            n_total_pbes = int(len(pbe_epochs_df))
-            callback_outputs['n_display_subsequence_events'] = n_total_pbes
+            n_display_subseq: int = int(len(display_subseq_epochs_df))
+            callback_outputs['n_display_subsequence_events'] = n_display_subseq
+
+            if bool(effective_keep_masked):
+                parent_part: pd.DataFrame = parent_pbe_epochs_df.copy()
+                parent_part['is_subsequence_event'] = False
+                subseq_part: pd.DataFrame = display_subseq_epochs_df[['start', 'stop', 'mid', 'duration']].copy()
+                subseq_part['is_subsequence_event'] = True
+                combined_epochs_df: pd.DataFrame = pd.concat([parent_part, subseq_part], axis='index', ignore_index=True)
+                combined_epochs_df = combined_epochs_df.sort_values(['start', 'is_subsequence_event'], ascending=[True, True], kind='mergesort').reset_index(drop=True)
+                is_subseq_arr = combined_epochs_df['is_subsequence_event'].to_numpy(dtype=bool)
+                per_event_draw_alpha = np.where(is_subseq_arr, 1.0, float(masked_pbe_opacity)).astype(float)
+                pbe_epochs_df = combined_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
+                n_total_pbes = int(len(pbe_epochs_df))
+                n_masked_parents: int = int(np.sum(~is_subseq_arr))
+                callback_outputs['n_masked_parent_pbe_events'] = n_masked_parents
+                print(f'\tkeep_non_subsequence_PBEs_masked: {n_masked_parents} parent PBEs @ opacity={float(masked_pbe_opacity)} + {n_display_subseq} subsequence events @ opacity=1.0 (total display events={n_total_pbes})', flush=True)
+            else:
+                pbe_epochs_df = display_subseq_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
+                n_total_pbes = int(len(pbe_epochs_df))
+                per_event_draw_alpha = np.ones((n_total_pbes,), dtype=float)
+                callback_outputs['n_masked_parent_pbe_events'] = 0
+                print(f'\treplace-only subsequence display: {n_total_pbes} subsequence-derived PBE events (from {n_passing_subseq} passing decoder×subsequence rows)', flush=True)
+
             pbe_epochs_for_decode = pbe_epochs_df[['start', 'stop']].copy()
             pbe_epochs_for_decode['label'] = np.arange(len(pbe_epochs_for_decode), dtype=int)
             pbe_filter_epochs = ensure_Epoch(pbe_epochs_for_decode)
-            print(f'\tre-decoding {n_total_pbes} subsequence-derived PBE events (from {n_passing_subseq} passing decoder×subsequence rows)...', flush=True)
+            print(f'\tre-decoding {n_total_pbes} display PBE events for figure export...', flush=True)
             decoder_1d_results = {}
             for a_name in decoder_names:
                 a_decoder = active_decoders_dict[a_name]
@@ -6947,7 +6986,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 decoder_1d_results[a_name] = a_decoder.decode_specific_epochs(spikes_df=dec_spikes_arg, filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
             ## END for a_name in decoder_names...
 
-            ## Events are already subsequences — disable pink parent-PBE strips:
+            ## Subsequence-as-PBE display — disable pink parent-PBE strips:
             enable_heuristic_subseq_strips = False
             heuristic_subseq_lookup = {}
             callback_outputs['split_PBEs_on_heuristic_subsequences'] = False
