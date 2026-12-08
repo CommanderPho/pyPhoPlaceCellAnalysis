@@ -16870,8 +16870,11 @@ def plot_map_based_context_decoder_walkthru(pseudo2D_posterior: Union[Any, NDArr
     n_pos: int = int(n_x * n_y)  # spatial bins per decoder row (n_y==1 for the common linear-track case)
 
     if figsize is None:
+        per_decoder_row_height: float = 0.20
+
         # One (n_contexts × n_pos) matrix per t; height scales with n_t and rows per matrix
-        figsize = (6.5, max(5.0, 0.32 * n_t * n_contexts + 1.8))  # KDiba single-column-plus width: 6.5 in
+        # 0.16 in per decoder-row (half of the prior 0.32) so each of the 4 decoder bands is shorter
+        figsize = (6.5, max(5.0, (per_decoder_row_height * n_t * n_contexts) + 1.8))  # KDiba single-column-plus width: 6.5 in
     ## END if figsize is None...
 
     fig = plt.figure(figsize=figsize, facecolor=bg, constrained_layout=False)
