@@ -5485,6 +5485,197 @@ class AcrossSessionHelpers:
         return fat_df
 
 
+    @function_attributes(short_name=None, tags=['parse', 'PBE_epochs_from_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_filename'], used_by=['load_PBE_epochs_from_subsequences_csvs'], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def parse_PBE_epochs_from_subsequences_filename(cls, path: Union[Path, str], should_print_unparsable_filenames: bool = False) -> Tuple[Optional[datetime], Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Parse `*(PBE_epochs_from_subsequences_df)*` basenames; fall back when Apogee embeds custom_replay in the date prefix.
+
+        Returns:
+            (export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str)
+        """
+        path_obj: Path = Path(path) if (not isinstance(path, Path)) else path
+        stem: str = path_obj.stem if (path_obj.suffix.lower() == '.csv') else path_obj.name
+        export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = parse_filename(stem, should_print_unparsable_filenames=False, debug_print=False)
+        if (session_str is not None) and (export_file_type is not None):
+            return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+        ## Apogee fallback: date[_machine]_...-kdiba_...__custom_replay-(PBE_epochs_from_subsequences_df)_tbin-X
+        session_match = re.search(r'(kdiba_[a-zA-Z0-9]+_[a-zA-Z0-9]+_[0-9\-]+_[0-9\-]+)', stem)
+        tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
+        file_type_match = re.search(r'\((PBE_epochs_from_subsequences_df)\)', stem)
+        date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
+        if (session_match is None) or (file_type_match is None):
+            if should_print_unparsable_filenames:
+                print(f'ERR: Could not parse PBE_epochs_from_subsequences filename: "{stem}"')
+            return None, None, None, None, None
+
+        session_str = str(session_match.group(1))
+        export_file_type = str(file_type_match.group(1))
+        decoding_time_bin_size_str = str(tbin_match.group(1)) if (tbin_match is not None) else None
+        export_datetime = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
+        custom_replay_name = None
+        replay_match = re.search(rf'{re.escape(session_str)}__(.+?)-\(PBE_epochs_from_subsequences_df\)', stem)
+        if replay_match is not None:
+            custom_replay_name = str(replay_match.group(1))
+        return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+
+    @function_attributes(short_name=None, tags=['load', 'PBE_epochs_from_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_PBE_epochs_from_subsequences_filename'], used_by=['merge_subsequence_interval_mask_onto_ripple_time_bin_df'], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def load_PBE_epochs_from_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Discover/load most-recent `PBE_epochs_from_subsequences_df` CSVs; prefer `preferred_tbin` per session.
+
+        Returns:
+            (all_sessions_PBE_epochs_from_subsequences_df, selected_files_df)
+        """
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        Assert.path_exists(collected_outputs_directory)
+        csv_paths: List[Path] = sorted(collected_outputs_directory.glob('*(PBE_epochs_from_subsequences_df)*.csv'))
+        empty_intervals = pd.DataFrame(columns=['session_name', 'start', 'stop', 'custom_replay_name', 'decoding_time_bin_size', 'export_datetime', 'path'])
+        empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
+        if len(csv_paths) < 1:
+            if debug_print:
+                print(f'load_PBE_epochs_from_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
+            return empty_intervals, empty_files
+
+        parsed_rows: List[Dict[str, Any]] = []
+        for a_path in csv_paths:
+            export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = cls.parse_PBE_epochs_from_subsequences_filename(a_path, should_print_unparsable_filenames=debug_print)
+            if (session_str is None) or (export_file_type is None):
+                continue
+            if (cuttoff_date is not None) and (export_datetime is not None) and (export_datetime < cuttoff_date):
+                continue
+            parsed_rows.append(dict(export_datetime=export_datetime, session=session_str, custom_replay_name=custom_replay_name, file_type=export_file_type, decoding_time_bin_size_str=decoding_time_bin_size_str, path=a_path))
+        ## END for a_path in csv_paths...
+
+        if len(parsed_rows) < 1:
+            if debug_print:
+                print('load_PBE_epochs_from_subsequences_csvs: no parsable subsequence CSVs after filters.')
+            return empty_intervals, empty_files
+
+        all_files_df: pd.DataFrame = pd.DataFrame(parsed_rows)
+        all_files_df['decoding_time_bin_size'] = pd.to_numeric(all_files_df['decoding_time_bin_size_str'], errors='coerce')
+        all_files_df = all_files_df.sort_values(['session', 'decoding_time_bin_size', 'export_datetime'], ascending=[True, True, False], kind='mergesort').reset_index(drop=True)
+
+        preferred_tbin_f: float = float(preferred_tbin)
+        selected_rows: List[Dict[str, Any]] = []
+        for session_name, session_group in all_files_df.groupby('session', sort=False):
+            preferred_group = session_group[np.isclose(session_group['decoding_time_bin_size'].to_numpy(dtype=float), preferred_tbin_f, atol=1e-9, equal_nan=False)]
+            if len(preferred_group) > 0:
+                selected_rows.append(preferred_group.iloc[0].to_dict())
+            else:
+                selected_rows.append(session_group.iloc[0].to_dict())
+        ## END for session_name, session_group in all_files_df.groupby('session', sort=False)...
+
+        selected_files_df: pd.DataFrame = pd.DataFrame(selected_rows).reset_index(drop=True)
+        loaded_parts: List[pd.DataFrame] = []
+        for _, file_row in selected_files_df.iterrows():
+            a_path = Path(file_row['path'])
+            a_df: pd.DataFrame = pd.read_csv(a_path, index_col=0)
+            if ('start' not in a_df.columns) or ('stop' not in a_df.columns):
+                if ('start_t' in a_df.columns) and ('end_t' in a_df.columns):
+                    a_df['start'] = pd.to_numeric(a_df['start_t'], errors='coerce')
+                    a_df['stop'] = pd.to_numeric(a_df['end_t'], errors='coerce')
+                else:
+                    if debug_print:
+                        print(f'WARN: load_PBE_epochs_from_subsequences_csvs: missing start/stop in {a_path.name}; skipping.')
+                    continue
+            a_df['start'] = pd.to_numeric(a_df['start'], errors='coerce')
+            a_df['stop'] = pd.to_numeric(a_df['stop'], errors='coerce')
+            a_df = a_df[np.isfinite(a_df['start'].to_numpy(dtype=float)) & np.isfinite(a_df['stop'].to_numpy(dtype=float)) & (a_df['stop'] > a_df['start'])].copy()
+            a_df['session_name'] = str(file_row['session'])
+            a_df['custom_replay_name'] = file_row.get('custom_replay_name', None)
+            a_df['decoding_time_bin_size'] = file_row.get('decoding_time_bin_size', np.nan)
+            a_df['export_datetime'] = file_row.get('export_datetime', None)
+            a_df['path'] = str(a_path)
+            loaded_parts.append(a_df)
+        ## END for _, file_row in selected_files_df.iterrows()...
+
+        if len(loaded_parts) < 1:
+            return empty_intervals, selected_files_df
+
+        all_sessions_df: pd.DataFrame = pd.concat(loaded_parts, axis='index', ignore_index=True)
+        all_sessions_df = all_sessions_df.drop_duplicates(subset=['session_name', 'start', 'stop'], keep='first').reset_index(drop=True)
+        if debug_print:
+            print(f'load_PBE_epochs_from_subsequences_csvs: selected {len(selected_files_df)} session CSV(s); {len(all_sessions_df)} unique intervals (preferred_tbin={preferred_tbin_f}).')
+        return all_sessions_df, selected_files_df
+
+
+    @function_attributes(short_name=None, tags=['merge', 'PBE_epochs_from_subsequences', 'predicate', 'time_bin'], input_requires=[], output_provides=[], uses=['load_PBE_epochs_from_subsequences_csvs'], used_by=[], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def merge_subsequence_interval_mask_onto_ripple_time_bin_df(cls, collected_outputs_directory: Path, all_sessions_ripple_time_bin_df: pd.DataFrame, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, mask_column_name: str = 'is_in_passing_heuristic_subsequence', debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Attach boolean overlap mask for bins falling in any loaded `PBE_epochs_from_subsequences_df` interval.
+
+        Overlap rule matches batch in-place masking: `max(b0, st) < min(b1, en)`.
+        Bin edges use `start`/`stop` when present; else `t_bin_center ± time_bin_size/2`.
+        """
+        out_df: pd.DataFrame = deepcopy(all_sessions_ripple_time_bin_df)
+        n_rows_before: int = len(out_df)
+        intervals_df, selected_files_df = cls.load_PBE_epochs_from_subsequences_csvs(collected_outputs_directory=collected_outputs_directory, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date, debug_print=debug_print)
+        out_df[mask_column_name] = False
+        if (intervals_df is None) or (len(intervals_df) < 1) or (len(out_df) < 1) or ('session_name' not in out_df.columns):
+            if debug_print:
+                print(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: no intervals or empty time-bin df; {mask_column_name}=False.')
+            return out_df, intervals_df
+
+        has_start_stop: bool = ('start' in out_df.columns) and ('stop' in out_df.columns)
+        has_center: bool = 't_bin_center' in out_df.columns
+        if (not has_start_stop) and (not has_center):
+            raise ValueError('merge_subsequence_interval_mask_onto_ripple_time_bin_df: need start/stop or t_bin_center on ripple time-bin df.')
+
+        mask_arr = np.zeros((len(out_df),), dtype=bool)
+        out_session = out_df['session_name'].astype(str).to_numpy()
+        for session_name, session_intervals in intervals_df.groupby('session_name', sort=False):
+            session_key: str = str(session_name)
+            row_idxs = np.flatnonzero(out_session == session_key)
+            if len(row_idxs) < 1:
+                ## try underscore/dash normalized match once:
+                session_key_alt: str = session_key.replace('_', '-')
+                row_idxs = np.flatnonzero(np.asarray([str(s).replace('_', '-') for s in out_session]) == session_key_alt)
+            if len(row_idxs) < 1:
+                continue
+
+            starts_arr = pd.to_numeric(session_intervals['start'], errors='coerce').to_numpy(dtype=float)
+            stops_arr = pd.to_numeric(session_intervals['stop'], errors='coerce').to_numpy(dtype=float)
+            finite_iv = np.isfinite(starts_arr) & np.isfinite(stops_arr) & (stops_arr > starts_arr)
+            starts_arr = starts_arr[finite_iv]
+            stops_arr = stops_arr[finite_iv]
+            if len(starts_arr) < 1:
+                continue
+            order = np.argsort(starts_arr, kind='mergesort')
+            starts_arr = starts_arr[order]
+            stops_arr = stops_arr[order]
+
+            if has_start_stop:
+                b0_arr = pd.to_numeric(out_df.iloc[row_idxs]['start'], errors='coerce').to_numpy(dtype=float)
+                b1_arr = pd.to_numeric(out_df.iloc[row_idxs]['stop'], errors='coerce').to_numpy(dtype=float)
+            else:
+                centers = pd.to_numeric(out_df.iloc[row_idxs]['t_bin_center'], errors='coerce').to_numpy(dtype=float)
+                if 'time_bin_size' in out_df.columns:
+                    half_dt = 0.5 * pd.to_numeric(out_df.iloc[row_idxs]['time_bin_size'], errors='coerce').to_numpy(dtype=float)
+                else:
+                    half_dt = np.full((len(row_idxs),), 0.5 * float(preferred_tbin), dtype=float)
+                half_dt = np.where(np.isfinite(half_dt), half_dt, 0.5 * float(preferred_tbin))
+                b0_arr = centers - half_dt
+                b1_arr = centers + half_dt
+
+            for local_i, (b0, b1) in enumerate(zip(b0_arr, b1_arr)):
+                if (not np.isfinite(b0)) or (not np.isfinite(b1)) or (b1 <= b0):
+                    continue
+                i1 = int(np.searchsorted(starts_arr, float(b1), side='left'))
+                if (i1 > 0) and np.any(stops_arr[:i1] > float(b0)):
+                    mask_arr[int(row_idxs[local_i])] = True
+            ## END for local_i, (b0, b1) in enumerate(zip(b0_arr, b1_arr))...
+        ## END for session_name, session_intervals in intervals_df.groupby('session_name', sort=False)...
+
+        out_df[mask_column_name] = mask_arr
+        if len(out_df) != n_rows_before:
+            raise ValueError(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: row count changed ({n_rows_before} -> {len(out_df)}); refusing to apply')
+        if debug_print:
+            print(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: {int(mask_arr.sum())}/{len(out_df)} bins True for "{mask_column_name}" from {int(selected_files_df.shape[0])} session CSV(s).')
+        return out_df, intervals_df
+
+
     @function_attributes(short_name=None, tags=['merge', 'correlation'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-11-18 11:33', related_items=[])
     @classmethod
     def _subfn_perform_add_merged_complete_epoch_stats_df(cls, a_paired_main_ripple_df: pd.DataFrame, an_all_sessions_merged_complete_epoch_stats_df: pd.DataFrame,

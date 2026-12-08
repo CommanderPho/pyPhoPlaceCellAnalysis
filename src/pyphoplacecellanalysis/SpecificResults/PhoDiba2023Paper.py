@@ -5840,6 +5840,7 @@ class FigureS8:
         'sig_spearman_z': 'spearman-Passing',
         'is_heuristic_passing': 'Heuristic-passing',
         'heuristic_passing': 'Heuristic-passing',
+        'is_in_passing_heuristic_subsequence': 'Heuristic-subsequence',
         'is_not_novel_exposure': 'prior Short exposure',
     }
     # Fixed summary-bar page sizes (matplotlib figsize inches) — same reduced/full layout rule as scatter presets.
