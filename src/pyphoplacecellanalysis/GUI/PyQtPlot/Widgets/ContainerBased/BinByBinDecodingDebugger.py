@@ -843,8 +843,8 @@ class BinByBinDecodingDebugger(GenericPyQtGraphContainer):
         plots_container = PyqtgraphRenderPlots(name=f'PhoTest_{name_suffix}', root_plot=None, _out_decoded_active_plots=_out_decoded_active_plots) # Create a new one
         _obj_dict['plots'] = plots_container
 
-        plot_data = RenderPlotsData(name=f'epoch[{name_suffix}]', pf1D_decoder_template_objects=out_pf1D_decoder_template_objects, _out_decoded_active_plots_data=_out_decoded_active_plots_data) # , spikes_df=active_global_spikes_df, a_decoder=a_decoder, active_aclus=neuron_IDs, bin_by_bin_data=bin_by_bin_data
-        _obj_dict['plot_data'] = plot_data
+        plots_data = RenderPlotsData(name=f'epoch[{name_suffix}]', pf1D_decoder_template_objects=out_pf1D_decoder_template_objects, _out_decoded_active_plots_data=_out_decoded_active_plots_data) # , spikes_df=active_global_spikes_df, a_decoder=a_decoder, active_aclus=neuron_IDs, bin_by_bin_data=bin_by_bin_data
+        _obj_dict['plots_data'] = plots_data
         bin_by_bin_debugger: BinByBinDecodingDebugger = cls(**_obj_dict)
         bin_by_bin_debugger.plots_data.pf1D_decoder_template_objects = out_pf1D_decoder_template_objects
         bin_by_bin_debugger.ui.win = win

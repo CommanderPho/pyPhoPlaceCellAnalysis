@@ -10601,6 +10601,14 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
         return out_plots_dict
 
 
+    @function_attributes(short_name=None, tags=['export', 'svg', 'placefields', 'pseudo2D', 'directional_merged_pfs'], input_requires=["global_computation_results.computed_data['DirectionalMergedDecoders']"], output_provides=[], uses=['_display_directional_merged_pfs', 'export_directional_merged_pfs_placefield_svgs'], used_by=[], creation_date='2026-04-08 00:00', related_items=['_display_directional_merged_pfs'], is_global=True)
+    @classmethod
+    def export_directional_merged_pfs_placefield_svgs(cls, owning_pipeline_reference, shared_output_file_prefix: Union[str, Path] = 'output/directional_merged_pfs', plot_all_directions: bool = True, plot_long_directional: bool = False, plot_short_directional: bool = False, export_whole_window: bool = True, export_individual_subplots: bool = False, export_format: str = '.svg', defer_render: bool = False, out_plots_dict: Optional[Dict] = None, **kwargs) -> Dict[str, Dict[str, Path]]:
+        """Thin late-import wrapper — implementation lives in BinnedImageRenderingExport (reload-safe)."""
+        from pyphoplacecellanalysis.GUI.PyQtPlot.BinnedImageRenderingExport import export_directional_merged_pfs_placefield_svgs as _export_fn
+        return _export_fn(owning_pipeline_reference, shared_output_file_prefix=shared_output_file_prefix, plot_all_directions=plot_all_directions, plot_long_directional=plot_long_directional, plot_short_directional=plot_short_directional, export_whole_window=export_whole_window, export_individual_subplots=export_individual_subplots, export_format=export_format, defer_render=defer_render, out_plots_dict=out_plots_dict, **kwargs)
+
+
     @function_attributes(short_name='directional_merged_decoder_decoded_epochs', tags=['yellow-blue-plots', 'directional_merged_decoder_decoded_epochs', 'directional'], conforms_to=['output_registering', 'figure_saving'], input_requires=[], output_provides=[], uses=['plot_decoded_epoch_slices'], used_by=[], creation_date='2024-01-04 02:59', related_items=[], is_global=True)
     def _display_directional_merged_pf_decoded_epochs(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, save_figure=True, included_any_context_neuron_ids=None,
                                                     single_plot_fixed_height=50.0, max_num_lap_epochs: int = 25, max_num_ripple_epochs: int = 45, size=(15,7), dpi=72, constrained_layout=True, scrollable_figure=True,

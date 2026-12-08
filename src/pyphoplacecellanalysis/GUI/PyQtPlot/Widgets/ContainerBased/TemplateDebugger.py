@@ -481,6 +481,8 @@ class BaseTemplateDebuggingMixin:
 
         if ((win is None) and (plot_item is None)):
             # build the window with the dock widget in it:
+            # NOTE: do NOT set ui.win to the DockArea — visualize_heatmap_pyqtgraph needs a PlotWidget (addItem).
+            # Leave win=None so a PlotWidget is created, then dock it into root_dockAreaWindow below.
             root_dockAreaWindow, app = DockAreaWrapper.build_default_dockAreaWindow(title=f'Pho BaseTemplateDebuggingMixin Debugger: {figure_name}', defer_show=False)
             icon = try_get_icon(icon_path=":/Icons/Icons/visualizations/template_1D_debugger.ico")
             if icon is not None:
@@ -488,7 +490,7 @@ class BaseTemplateDebuggingMixin:
             # icon_path=":/Icons/Icons/visualizations/template_1D_debugger.ico"
             # root_dockAreaWindow.setWindowIcon(pg.QtGui.QIcon(icon_path))
             root_dockAreaWindow.resize(900, 700)
-            _out_ui = PhoUIContainer(name=figure_name, app=app, root_dockAreaWindow=root_dockAreaWindow, win=root_dockAreaWindow, plot_item=None, text_items_dict=None, order_location_lines_dict=None, dock_widgets=None, dock_configs=None, on_update_callback=None)
+            _out_ui = PhoUIContainer(name=figure_name, app=app, root_dockAreaWindow=root_dockAreaWindow, win=None, plot_item=None, text_items_dict=None, order_location_lines_dict=None, dock_widgets=None, dock_configs=None, on_update_callback=None)
 
         else:
             # extant plot item already
@@ -500,6 +502,12 @@ class BaseTemplateDebuggingMixin:
         _obj = cls(plots=_out_plots, plots_data=_out_data, ui=_out_ui, params=_out_params)
 
         _obj.buildUI_base_decoder_debugger_data()
+        curr_win, _curr_img = _obj.plots.pf1D_heatmap
+        _obj.ui.win = curr_win
+        if _obj.ui.root_dockAreaWindow is not None:
+            dock_identifier: str = title_str or 'decoder'
+            _obj.ui.dock_configs = {dock_identifier: CustomDockDisplayConfig(showCloseButton=False)}
+            _obj.ui.dock_widgets = {dock_identifier: _obj.ui.root_dockAreaWindow.add_display_dock(identifier=dock_identifier, widget=curr_win, dockSize=(900, 700), dockAddLocationOpts=['left'], display_config=_obj.ui.dock_configs[dock_identifier])}
         update_callback_fn = (lambda included_neuron_ids, **kwargs: _obj.update_base_decoder_debugger_data(included_neuron_ids, solo_emphasized_aclus=None, **kwargs))
         _obj.ui.on_update_callback = update_callback_fn
         return _obj

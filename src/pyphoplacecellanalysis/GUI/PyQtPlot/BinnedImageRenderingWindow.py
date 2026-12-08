@@ -1,4 +1,5 @@
 import numpy as np
+from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Callable, Union, Any
 import nptyping as ND
 from nptyping import NDArray
@@ -658,7 +659,13 @@ class BasicBinnedImageRenderingMixin:
             out_figs_dict[a_name] = curr_active_pipeline.output_figure(final_context, a_plot.getViewBox())
             
         return out_figs_dict
-    
+
+
+    def export_as_svg(self, shared_output_file_prefix: Union[str, Path] = 'output/pseudo2D_placefields', export_whole_window: bool = True, export_individual_subplots: bool = False, export_format: str = '.svg', also_export_png: bool = False, bake_imageitem_luts: bool = True, **export_kwargs) -> Dict[str, Path]:
+        """Thin late-import wrapper — implementation lives in BinnedImageRenderingExport (reload-safe)."""
+        from pyphoplacecellanalysis.GUI.PyQtPlot.BinnedImageRenderingExport import export_binned_image_rendering_window
+        return export_binned_image_rendering_window(self, shared_output_file_prefix=shared_output_file_prefix, export_whole_window=export_whole_window, export_individual_subplots=export_individual_subplots, export_format=export_format, also_export_png=also_export_png, bake_imageitem_luts=bake_imageitem_luts, **export_kwargs)
+
 
     def _init_UI_buildMainLabel(self):
         """Add Label for debugging:
