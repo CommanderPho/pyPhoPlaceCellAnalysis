@@ -156,14 +156,20 @@ def _ensure_grid_background_rect(plot_item: pg.PlotItem, grid_rect, background_c
     return fill_item
 
 
-def apply_pf_subplot_export_style(binned_window, *, background_color: Optional[str] = '#000000', title_position: str = 'left') -> None:
+def apply_pf_subplot_export_style(binned_window, *, background_color: Optional[str] = '#000000', title_position: str = 'left', label_color: str = '#FFFFFF', label_font_size: str = '9pt', label_nudge: int = 2) -> None:
     """Style PF subplots for export: solid fill behind the grid only + optional left aclu label.
 
     `background_color` paints a rect matching the ImageItem/matrix bounds (the heatmap grid), not
     the letterboxed ViewBox and not the axis/title margins (those stay clear for SVG).
+
+    Left-label styling: `label_color` / `label_font_size` go through AxisItem.setLabel CSS kwargs;
+    `label_nudge` (px) pulls the label closer to the axis than pyqtgraph's hardcoded nudge=5.
     """
+    from pyphoplacecellanalysis.External.pyqtgraph.Qt import QtCore
+
     use_left_title: bool = (str(title_position).lower() == 'left')
     plots = getattr(binned_window, 'plots', None)
+    nudge_px: int = int(label_nudge)
 
     for a_name, a_plot in iter_binned_window_plot_items(binned_window):
         aclu_label = _parse_aclu_label_from_plot(a_name, a_plot)
@@ -210,10 +216,10 @@ def apply_pf_subplot_export_style(binned_window, *, background_color: Optional[s
             except Exception:
                 pass
             try:
-                left_axis.setTextPen(pg.mkPen('w'))
+                left_axis.setTextPen(pg.mkPen(label_color))
             except Exception:
                 pass
-            left_axis.setLabel(aclu_label)
+            left_axis.setLabel(aclu_label, **{'color': label_color, 'font-size': label_font_size})
             try:
                 left_axis.setStyle(showValues=False, tickLength=0)
             except Exception:
@@ -223,6 +229,13 @@ def apply_pf_subplot_export_style(binned_window, *, background_color: Optional[s
                     pass
             try:
                 left_axis.setTicks([])
+            except Exception:
+                pass
+            # Tighter gutter than AxisItem.resizeEvent's hardcoded nudge=5
+            try:
+                br = left_axis.label.boundingRect()
+                left_axis.label.setPos(QtCore.QPointF(-nudge_px, int(left_axis.size().height() / 2 + br.width() / 2)))
+                left_axis.setWidth(max(1, int(br.height() * 0.85) + nudge_px))
             except Exception:
                 pass
             for axis_name in ('top', 'bottom', 'right'):
@@ -342,13 +355,14 @@ def export_binned_image_rendering_window(binned_window, shared_output_file_prefi
     return export_dict
 
 
-def export_directional_merged_pfs_placefield_svgs(owning_pipeline_reference, shared_output_file_prefix: Union[str, Path] = 'output/directional_merged_pfs', plot_all_directions: bool = True, plot_long_directional: bool = False, plot_short_directional: bool = False, export_whole_window: bool = True, export_individual_subplots: bool = False, export_format: str = '.svg', defer_render: bool = False, out_plots_dict: Optional[Dict] = None, background_color: str = '#000000', title_position: str = 'left', brev_mode=None, **kwargs) -> Dict[str, Dict[str, Path]]:
+def export_directional_merged_pfs_placefield_svgs(owning_pipeline_reference, shared_output_file_prefix: Union[str, Path] = 'output/directional_merged_pfs', plot_all_directions: bool = True, plot_long_directional: bool = False, plot_short_directional: bool = False, export_whole_window: bool = True, export_individual_subplots: bool = False, export_format: str = '.svg', defer_render: bool = False, out_plots_dict: Optional[Dict] = None, background_color: str = '#000000', title_position: str = 'left', label_color: str = '#FFFFFF', label_font_size: str = '9pt', label_nudge: int = 2, brev_mode=None, **kwargs) -> Dict[str, Dict[str, Path]]:
     """Build (or reuse) directional merged pseudo2D PF grids and export SVG/PNG.
 
     Prefer importing this function directly (reload-safe). Avoid editing Qt window classes for export tweaks.
 
-    `background_color` fills only each subplot's ViewBox (heatmap grid). SVG margins and the
-    left aclu label region remain clear/transparent.
+    `background_color` fills only each subplot's heatmap grid rect. SVG margins and the
+    left aclu label region remain clear/transparent. Label appearance: `label_color`,
+    `label_font_size`, `label_nudge` (px closer to the axis; default 2 vs pyqtgraph's 5).
 
     Usage:
         from pyphoplacecellanalysis.GUI.PyQtPlot.BinnedImageRenderingExport import export_directional_merged_pfs_placefield_svgs
@@ -359,6 +373,9 @@ def export_directional_merged_pfs_placefield_svgs(owning_pipeline_reference, sha
             export_individual_subplots=True,
             background_color='#000000',
             title_position='left',
+            label_color='#FFFFFF',
+            label_font_size='8pt',
+            label_nudge=1,
         )
     """
     from neuropy.core.neuron_identities import PlotStringBrevityModeEnum
@@ -370,8 +387,11 @@ def export_directional_merged_pfs_placefield_svgs(owning_pipeline_reference, sha
     display_kwargs = dict(kwargs)
     display_kwargs.setdefault('brev_mode', brev_mode)
     display_kwargs.setdefault('title_position', title_position)
-    # background_color is export/style-only; display pops it if present
+    # Export/style-only keys; display pops them if present
     display_kwargs['background_color'] = background_color
+    display_kwargs['label_color'] = label_color
+    display_kwargs['label_font_size'] = label_font_size
+    display_kwargs['label_nudge'] = label_nudge
 
     if out_plots_dict is None:
         out_plots_dict = DirectionalPlacefieldGlobalDisplayFunctions._display_directional_merged_pfs(owning_pipeline_reference, owning_pipeline_reference.global_computation_results, None, None, plot_all_directions=plot_all_directions, plot_long_directional=plot_long_directional, plot_short_directional=plot_short_directional, defer_render=defer_render, **display_kwargs)
@@ -382,7 +402,7 @@ def export_directional_merged_pfs_placefield_svgs(owning_pipeline_reference, sha
         # Duck-type: avoid isinstance(...) which breaks across autoreload class identity changes
         if not hasattr(a_fig, 'graphics_layout') or not hasattr(a_fig, 'plot_names'):
             raise TypeError(f"expected binned image rendering window with graphics_layout/plot_names, got {type(a_fig)}")
-        apply_pf_subplot_export_style(a_fig, background_color=background_color, title_position=title_position)
+        apply_pf_subplot_export_style(a_fig, background_color=background_color, title_position=title_position, label_color=label_color, label_font_size=label_font_size, label_nudge=label_nudge)
         track_config = active_context.get('track_config', 'unknown') if hasattr(active_context, 'get') else str(active_context)
         context_prefix = Path(f'{prefix_path}_{track_config}')
         all_export_paths[str(track_config)] = export_binned_image_rendering_window(a_fig, shared_output_file_prefix=context_prefix, export_whole_window=export_whole_window, export_individual_subplots=export_individual_subplots, export_format=export_format, background_color=background_color)

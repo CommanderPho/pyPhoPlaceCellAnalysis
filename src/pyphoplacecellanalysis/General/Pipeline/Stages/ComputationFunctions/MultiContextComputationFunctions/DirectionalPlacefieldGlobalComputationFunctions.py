@@ -10567,6 +10567,9 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
         title_position: str = str(kwargs.pop('title_position', 'top'))
         # Export-only styling keys (not part of figure_format_config for the pf renderer)
         kwargs.pop('background_color', None)
+        kwargs.pop('label_color', None)
+        kwargs.pop('label_font_size', None)
+        kwargs.pop('label_nudge', None)
         figure_format_config_overrides = kwargs.pop('figure_format_config', None) or {}
         directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = global_computation_results.computed_data['DirectionalMergedDecoders']
         active_merged_pf_plots_data_dict = {} #empty dict
