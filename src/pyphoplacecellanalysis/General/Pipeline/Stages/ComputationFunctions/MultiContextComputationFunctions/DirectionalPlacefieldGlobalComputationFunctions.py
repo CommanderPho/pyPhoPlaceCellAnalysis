@@ -10564,6 +10564,10 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
         
 
         defer_render = kwargs.pop('defer_render', False)
+        title_position: str = str(kwargs.pop('title_position', 'top'))
+        # Export-only styling keys (not part of figure_format_config for the pf renderer)
+        kwargs.pop('background_color', None)
+        figure_format_config_overrides = kwargs.pop('figure_format_config', None) or {}
         directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = global_computation_results.computed_data['DirectionalMergedDecoders']
         active_merged_pf_plots_data_dict = {} #empty dict
         
@@ -10575,10 +10579,11 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
             active_merged_pf_plots_data_dict[owning_pipeline_reference.build_display_context_for_session(track_config='Short-Directional', display_fn_name='display_all_pf_2D_pyqtgraph_binned_image_rendering')] = directional_merged_decoders_result.short_directional_pf1D_Decoder.pf # Short-only
 
         out_plots_dict = {}
+        skip_title_crush: bool = (str(title_position).lower() == 'left')
         
         for active_context, active_pf_2D in active_merged_pf_plots_data_dict.items():
-            # figure_format_config = {} # empty dict for config
-            figure_format_config = {'scrollability_mode': LayoutScrollability.NON_SCROLLABLE} # kwargs # kwargs as default figure_format_config
+            # Merge caller overrides (e.g. brev_mode) into the default figure_format_config
+            figure_format_config = {'scrollability_mode': LayoutScrollability.NON_SCROLLABLE, **kwargs, **figure_format_config_overrides}
             out_all_pf_2D_pyqtgraph_binned_image_fig: BasicBinnedImageRenderingWindow  = display_all_pf_2D_pyqtgraph_binned_image_rendering(active_pf_2D, figure_format_config) # output is BasicBinnedImageRenderingWindow
         
             # Set the window title from the context
@@ -10591,12 +10596,15 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
                 # Adjust the size of the text for the item by passing formatted text
                 a_plot: pg.PlotItem = out_all_pf_2D_pyqtgraph_binned_image_fig.plots[a_name].mainPlotItem # PlotItem
                 a_plot.invertY(True)  # Inverts the y-axis
-                # no clue why 2 is a good value for this...
-                a_plot.titleLabel.setMaximumHeight(2)
-                a_plot.layout.setRowFixedHeight(0, 2)
+                if not skip_title_crush:
+                    # no clue why 2 is a good value for this...
+                    a_plot.titleLabel.setMaximumHeight(2)
+                    a_plot.layout.setRowFixedHeight(0, 2)
+            ## END for a_name in names_list...
 
             if not defer_render:
                 out_all_pf_2D_pyqtgraph_binned_image_fig.show()
+        ## END for active_context, active_pf_2D in active_merged_pf_plots_data_dict.items()...
 
         return out_plots_dict
 
