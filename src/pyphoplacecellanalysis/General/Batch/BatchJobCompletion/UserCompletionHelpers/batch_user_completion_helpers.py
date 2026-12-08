@@ -5862,7 +5862,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_build_PBE_epochs_from_subsequences_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicThresholdFiltering'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_build_PBE_epochs_from_subsequences_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5870,14 +5870,15 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 21.5, dpi: int = 150, max_chunk_width_px: int = 30000,
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
                                                                       split_PBEs_on_heuristic_subsequences: bool = True,
-                                                                      use_PBE_epochs_from_subsequences: bool = False, required_min_percentage_of_active_cells: Optional[float] = None, min_num_time_bins_for_subsequence_pbe: int = 2,
+                                                                      use_PBE_epochs_from_subsequences: bool = False, required_min_percentage_of_active_cells: Optional[float] = None,
+                                                                      min_num_time_bins_for_subsequence_pbe: Optional[int] = 2, subseq_len_ignoring_intrusions: Optional[int] = 3, subseq_track_coverage_score: Optional[float] = 0.1,
                                                                       keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_opacity: float = 0.18,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
     When `split_PBEs_on_heuristic_subsequences=True` (default), heuristic subsequence partitions are computed on this figure's 1D PBE decodes and drawn as thin pink interval strips (with subsequence_idx labels) under each 1D posterior.
 
-    When `use_PBE_epochs_from_subsequences=True`, those subsequences are treated as candidate PBEs (parent identity retained), filtered by min time bins / HeuristicThresholdFiltering length+coverage metrics / min unique aclus, exported as `PBE_epochs_from_subsequences_df.csv`, and used as concat display events (deduped unique start/stop; pink strips disabled). With `keep_non_subsequence_PBEs_masked=True` (default), original parent PBEs are kept in the concat at `masked_pbe_opacity` while passing subsequence events render at full opacity; with `False`, only subsequence events are shown.
+    When `use_PBE_epochs_from_subsequences=True`, those subsequences are treated as candidate PBEs (parent identity retained), filtered by looser per-subsequence thresholds (`min_num_time_bins_for_subsequence_pbe`, `subseq_len_ignoring_intrusions`, `subseq_track_coverage_score`; intentionally below whole-event HeuristicThresholdFiltering defaults; pass `None` to skip each) plus optional min unique aclus, exported as `PBE_epochs_from_subsequences_df.csv`, and used as concat display events (deduped unique start/stop; pink strips disabled). With `keep_non_subsequence_PBEs_masked=True` (default), original parent PBEs are kept in the concat at `masked_pbe_opacity` while passing subsequence events render at full opacity; with `False`, only subsequence events are shown.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5928,7 +5929,18 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         required_min_percentage_of_active_cells = kwargs.pop('required_min_percentage_of_active_cells')
     if required_min_percentage_of_active_cells is not None:
         required_min_percentage_of_active_cells = float(required_min_percentage_of_active_cells)
-    min_num_time_bins_for_subsequence_pbe = int(kwargs.pop('min_num_time_bins_for_subsequence_pbe', min_num_time_bins_for_subsequence_pbe)) if ('min_num_time_bins_for_subsequence_pbe' in kwargs) else int(min_num_time_bins_for_subsequence_pbe)
+    if 'min_num_time_bins_for_subsequence_pbe' in kwargs:
+        min_num_time_bins_for_subsequence_pbe = kwargs.pop('min_num_time_bins_for_subsequence_pbe')
+    if min_num_time_bins_for_subsequence_pbe is not None:
+        min_num_time_bins_for_subsequence_pbe = int(min_num_time_bins_for_subsequence_pbe)
+    if 'subseq_len_ignoring_intrusions' in kwargs:
+        subseq_len_ignoring_intrusions = kwargs.pop('subseq_len_ignoring_intrusions')
+    if subseq_len_ignoring_intrusions is not None:
+        subseq_len_ignoring_intrusions = int(subseq_len_ignoring_intrusions)
+    if 'subseq_track_coverage_score' in kwargs:
+        subseq_track_coverage_score = kwargs.pop('subseq_track_coverage_score')
+    if subseq_track_coverage_score is not None:
+        subseq_track_coverage_score = float(subseq_track_coverage_score)
     keep_non_subsequence_PBEs_masked = bool(kwargs.pop('keep_non_subsequence_PBEs_masked', keep_non_subsequence_PBEs_masked)) if ('keep_non_subsequence_PBEs_masked' in kwargs) else bool(keep_non_subsequence_PBEs_masked)
     masked_pbe_opacity = float(kwargs.pop('masked_pbe_opacity', masked_pbe_opacity)) if ('masked_pbe_opacity' in kwargs) else float(masked_pbe_opacity)
     masked_pbe_opacity = float(np.clip(masked_pbe_opacity, 0.0, 1.0))
@@ -6018,14 +6030,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         return empty_df, 'none'
 
 
-    def _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in: pd.DataFrame, spikes_df_in: pd.DataFrame, track_templates_obj: TrackTemplates, pipeline_obj, required_min_percentage_of_active_cells_val: Optional[float] = None, min_num_time_bins: int = 2) -> pd.DataFrame:
-        """Promote heuristic subsequences to candidate PBE epochs and apply the same inclusion criteria used for real PBEs (without recomputing heuristics).
+    def _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in: pd.DataFrame, spikes_df_in: pd.DataFrame, track_templates_obj: TrackTemplates, pipeline_obj, required_min_percentage_of_active_cells_val: Optional[float] = None, min_num_time_bins: Optional[int] = 2, subseq_len_ignoring_intrusions: Optional[int] = 3, subseq_track_coverage_score: Optional[float] = 0.1) -> pd.DataFrame:
+        """Promote heuristic subsequences to candidate PBE epochs with looser per-subsequence inclusion thresholds (without recomputing heuristics).
 
         NOTE: subsequence intervals from different decoders can overlap, so aclu counts are computed per-interval via sorted spike searchsorted (not `co_filter_epochs_and_spikes`, which asserts non-overlapping epochs).
         When `required_min_percentage_of_active_cells_val` is None, the min-unique-aclu threshold filter is skipped (n_unique_aclus is still computed/attached when spikes are available).
+        `min_num_time_bins` / `subseq_len_ignoring_intrusions` / `subseq_track_coverage_score` default below whole-event HeuristicThresholdFiltering; pass None to skip each constraint.
         """
-        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicThresholdFiltering
-
         empty_cols: List[str] = ['start', 'stop', 'mid', 'duration', 'label', 'parent_epoch_start', 'parent_epoch_stop', 'parent_epoch_label', 'epoch_idx', 'ripple_idx', 'decoder_name', 'subsequence_idx', 'len', 'len_excluding_intrusions', 'track_coverage_score', 'total_distance_traveled', 'is_main', 'n_unique_aclus']
         if (ripple_subsequences_df_in is None) or (len(ripple_subsequences_df_in) < 1):
             return pd.DataFrame(columns=empty_cols)
@@ -6040,21 +6051,21 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         out_df['mid'] = 0.5 * (out_df['start'] + out_df['stop'])
 
         ## Min number of time bins (reuse precomputed `len`; do not recompute heuristics):
-        if 'len' in out_df.columns:
-            out_df = out_df[pd.to_numeric(out_df['len'], errors='coerce') >= int(min_num_time_bins)].copy()
-        else:
-            out_df = out_df[out_df['duration'] >= (float(min_num_time_bins) * float(active_ripple_decoding_time_bin_size))].copy()
+        if min_num_time_bins is not None:
+            if 'len' in out_df.columns:
+                out_df = out_df[pd.to_numeric(out_df['len'], errors='coerce') >= int(min_num_time_bins)].copy()
+            else:
+                out_df = out_df[out_df['duration'] >= (float(min_num_time_bins) * float(active_ripple_decoding_time_bin_size))].copy()
 
-        ## Heuristic sequence length / track coverage (map subsequence cols ↔ HeuristicThresholdFiltering defaults):
-        try:
-            filter_thresholds_dict = deepcopy(HeuristicThresholdFiltering.filter_thresholds_dict)
-        except Exception:
-            filter_thresholds_dict = {'mseq_len_ignoring_intrusions': 5, 'mseq_tcov': 0.35}
-        min_mseq_len: int = int(filter_thresholds_dict.get('mseq_len_ignoring_intrusions', 5))
-        min_mseq_tcov: float = float(filter_thresholds_dict.get('mseq_tcov', 0.35))
-        if ('len_excluding_intrusions' not in out_df.columns) or ('track_coverage_score' not in out_df.columns):
-            raise ValueError('ripple_subsequences_df missing len_excluding_intrusions/track_coverage_score required for heuristic inclusion without recomputation.')
-        out_df = out_df[(pd.to_numeric(out_df['len_excluding_intrusions'], errors='coerce') >= min_mseq_len) & (pd.to_numeric(out_df['track_coverage_score'], errors='coerce') >= min_mseq_tcov)].copy()
+        ## Looser per-subsequence length / track coverage (None => skip that constraint):
+        if subseq_len_ignoring_intrusions is not None:
+            if 'len_excluding_intrusions' not in out_df.columns:
+                raise ValueError('ripple_subsequences_df missing len_excluding_intrusions required for subsequence length inclusion.')
+            out_df = out_df[pd.to_numeric(out_df['len_excluding_intrusions'], errors='coerce') >= int(subseq_len_ignoring_intrusions)].copy()
+        if subseq_track_coverage_score is not None:
+            if 'track_coverage_score' not in out_df.columns:
+                raise ValueError('ripple_subsequences_df missing track_coverage_score required for subsequence coverage inclusion.')
+            out_df = out_df[pd.to_numeric(out_df['track_coverage_score'], errors='coerce') >= float(subseq_track_coverage_score)].copy()
         if len(out_df) < 1:
             return out_df.reset_index(drop=True)
 
@@ -6944,7 +6955,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 raise ValueError('use_PBE_epochs_from_subsequences=True but ripple_subsequences_df is unavailable.')
             parent_pbe_epochs_df: pd.DataFrame = pbe_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
             print(f'\tbuilding PBE_epochs_from_subsequences_df from {int(len(ripple_subsequences_df))} heuristic subsequence rows...', flush=True)
-            PBE_epochs_from_subsequences_df = _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in=ripple_subsequences_df, spikes_df_in=global_spikes_df, track_templates_obj=track_templates, pipeline_obj=curr_active_pipeline, required_min_percentage_of_active_cells_val=required_min_percentage_of_active_cells, min_num_time_bins=int(min_num_time_bins_for_subsequence_pbe))
+            PBE_epochs_from_subsequences_df = _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in=ripple_subsequences_df, spikes_df_in=global_spikes_df, track_templates_obj=track_templates, pipeline_obj=curr_active_pipeline, required_min_percentage_of_active_cells_val=required_min_percentage_of_active_cells, min_num_time_bins=min_num_time_bins_for_subsequence_pbe, subseq_len_ignoring_intrusions=subseq_len_ignoring_intrusions, subseq_track_coverage_score=subseq_track_coverage_score)
             n_passing_subseq: int = int(len(PBE_epochs_from_subsequences_df)) if (PBE_epochs_from_subsequences_df is not None) else 0
             callback_outputs['n_pbe_epochs_from_subsequences'] = n_passing_subseq
             ## Always attempt CSV export (including empty):
