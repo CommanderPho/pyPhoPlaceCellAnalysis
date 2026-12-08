@@ -6468,7 +6468,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 label_txt: str = _subfn_format_subseq_heuristic_label(a_row)
                 if len(label_txt) < 1:
                     continue
-                txt = ax_post.annotate(label_txt, xy=(mid_x, 1.02), xycoords=('data', 'axes fraction'), ha='center', va='bottom', fontsize=2.25, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
+                txt = ax_post.annotate(label_txt, xy=(mid_x, 1.02), xycoords=('data', 'axes fraction'), ha='center', va='bottom', fontsize=5.25, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
                 txt.set_path_effects([pe.withStroke(linewidth=0.7, foreground='white', alpha=0.75)])
             ## END for a_row in heuristic_subseq_label_lookup.get(...)...
 
@@ -7108,16 +7108,32 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             callback_outputs['split_PBEs_on_heuristic_subsequences'] = False
         callback_outputs['use_PBE_epochs_from_subsequences'] = bool(use_PBE_epochs_from_subsequences)
 
-        ## Debug heuristic labels: map all per-decoder subsequences onto final display event indices (independent of pink strips):
-        if bool(subseq_heuristic_enable_debug_labels) and (ripple_subsequences_df is not None) and (int(len(ripple_subsequences_df)) > 0):
+        ## Debug heuristic labels: only inclusion-passing subsequences (colored cmap bins), not gray non-included:
+        label_src_df: Optional[pd.DataFrame] = None
+        if bool(subseq_heuristic_enable_debug_labels):
+            if bool(use_PBE_epochs_from_subsequences) and (PBE_epochs_from_subsequences_df is not None) and (int(len(PBE_epochs_from_subsequences_df)) > 0):
+                label_src_df = PBE_epochs_from_subsequences_df
+            elif (ripple_subsequences_df is not None) and (int(len(ripple_subsequences_df)) > 0):
+                label_src_df = ripple_subsequences_df
+        if bool(subseq_heuristic_enable_debug_labels) and (label_src_df is not None) and (int(len(label_src_df)) > 0):
             heuristic_subseq_label_lookup = {}
             pbe_starts_for_labels = pbe_epochs_df['start'].to_numpy(dtype=float)
             metric_cols: List[str] = ['track_coverage_score', 'len_excluding_intrusions', 'total_distance_traveled', 'forwardicity']
-            for _, sub_row in ripple_subsequences_df.iterrows():
-                dec_key = str(sub_row['decoder_name'])
-                st_t = float(sub_row['start_t']) if pd.notna(sub_row.get('start_t', np.nan)) else np.nan
-                en_t = float(sub_row['end_t']) if pd.notna(sub_row.get('end_t', np.nan)) else np.nan
-                parent_st = float(sub_row['parent_epoch_start']) if pd.notna(sub_row.get('parent_epoch_start', np.nan)) else np.nan
+            for _, sub_row in label_src_df.iterrows():
+                dec_key = str(sub_row['decoder_name']) if ('decoder_name' in sub_row.index) else ''
+                if ('start_t' in sub_row.index) and pd.notna(sub_row.get('start_t', np.nan)):
+                    st_t = float(sub_row['start_t'])
+                elif ('start' in sub_row.index) and pd.notna(sub_row.get('start', np.nan)):
+                    st_t = float(sub_row['start'])
+                else:
+                    st_t = np.nan
+                if ('end_t' in sub_row.index) and pd.notna(sub_row.get('end_t', np.nan)):
+                    en_t = float(sub_row['end_t'])
+                elif ('stop' in sub_row.index) and pd.notna(sub_row.get('stop', np.nan)):
+                    en_t = float(sub_row['stop'])
+                else:
+                    en_t = np.nan
+                parent_st = float(sub_row['parent_epoch_start']) if ('parent_epoch_start' in sub_row.index and pd.notna(sub_row.get('parent_epoch_start', np.nan))) else np.nan
                 match_idxs = np.asarray([], dtype=int)
                 if np.isfinite(parent_st):
                     match_idxs = np.where(np.isfinite(pbe_starts_for_labels) & (np.abs(pbe_starts_for_labels - parent_st) <= 0.01))[0]
@@ -7133,7 +7149,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 entry: Dict[str, Any] = {
                     'start_t': st_t,
                     'end_t': en_t,
-                    'subsequence_idx': int(sub_row['subsequence_idx']) if pd.notna(sub_row.get('subsequence_idx', np.nan)) else -1,
+                    'subsequence_idx': int(sub_row['subsequence_idx']) if ('subsequence_idx' in sub_row.index and pd.notna(sub_row.get('subsequence_idx', np.nan))) else -1,
                     'is_main': bool(sub_row['is_main']) if ('is_main' in sub_row.index and pd.notna(sub_row.get('is_main', np.nan))) else False,
                 }
                 for col_key in metric_cols:
@@ -7145,11 +7161,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                     heuristic_subseq_label_lookup.setdefault((dec_key, int(ei_m)), []).append(entry)
                 ## END for ei_m in match_idxs...
 
-            ## END for _, sub_row in ripple_subsequences_df.iterrows()...
+            ## END for _, sub_row in label_src_df.iterrows()...
 
             n_label_entries: int = int(np.sum([len(v) for v in heuristic_subseq_label_lookup.values()]))
             callback_outputs['n_subseq_heuristic_debug_label_entries'] = n_label_entries
-            print(f'\tsubseq heuristic debug labels: {n_label_entries} entries across {len(heuristic_subseq_label_lookup)} decoder×event keys', flush=True)
+            print(f'\tsubseq heuristic debug labels (included-only): {n_label_entries} entries across {len(heuristic_subseq_label_lookup)} decoder×event keys', flush=True)
         else:
             heuristic_subseq_label_lookup = {}
             callback_outputs['n_subseq_heuristic_debug_label_entries'] = 0
