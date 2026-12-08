@@ -1203,6 +1203,7 @@ class PosteriorExporting:
         export_path.mkdir(parents=True, exist_ok=True)
         out_path: Path = export_path.joinpath(filename).resolve()
 
+        include_aclu_labels: bool = bool(kwargs.pop('include_aclu_labels', False))
         sorted_ids = RankOrderRastersDebugger.compute_pseudo2D_peak_across_decoder_sorted_neuron_ids(pseudo2D_decoder)
         n_cells: int = int(len(sorted_ids))
         if n_cells == 0:
@@ -1212,35 +1213,66 @@ class PosteriorExporting:
             unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps([sorted_ids])
         else:
             unit_colors_map = deepcopy(unit_colors_map)
+            missing_ids = [int(a) for a in sorted_ids if int(a) not in unit_colors_map]
+            if len(missing_ids) > 0:
+                from pyphoplacecellanalysis.General.Mixins.DataSeriesColorHelpers import DataSeriesColorHelpers
+                n_existing: int = int(len(unit_colors_map))
+                n_total: int = int(n_existing + len(missing_ids))
+                _neuron_qcolors_list, _ = DataSeriesColorHelpers.build_cell_colors(n_total, colormap_name='PAL-relaxed_bright', colormap_source=None, return_255_array=True)
+                for i, aclu_id in enumerate(missing_ids):
+                    unit_colors_map[int(aclu_id)] = _neuron_qcolors_list[n_existing + i]
+                ## END for i, aclu_id in enumerate(missing_ids)...
+            ## END if len(missing_ids) > 0...
         ## END if unit_colors_map is None...
         a_spikes_df = deepcopy(spikes_df).spikes.sliced_by_neuron_id(sorted_ids)
-        a_spikes_df = a_spikes_df.spikes.time_sliced(float(epoch_t_start), float(epoch_t_stop))
+        ## Keep full spike history for raster construction (same as live RankOrder panels), then zoom X to the epoch:
         a_spikes_df, _neuron_id_to_new_IDX_map = a_spikes_df.spikes.rebuild_fragile_linear_neuron_IDXs()
 
         raster_setup = new_plot_raster_plot(a_spikes_df, sorted_ids, unit_sort_order=np.arange(n_cells), unit_colors_list=deepcopy(unit_colors_map),
                                             scatter_plot_kwargs=None, scatter_app_name='pho_pseudo2D_raster_export', defer_show=True, active_context=None, add_debug_header_label=False)
         _app, _win, plots, _plots_data = raster_setup.app, raster_setup.win, raster_setup.plots, raster_setup.plots_data
         a_root_plot = plots.root_plot
+        ## Match RankOrderRastersDebugger 1D panel chrome:
         a_root_plot.setTitle(title='pseudo2D')
+        a_root_plot.hideAxis('left')
+        a_root_plot.showAxis('bottom')
         a_root_plot.setXRange(float(epoch_t_start), float(epoch_t_stop), padding=0.0)
+        a_root_plot.setAutoPan(False)
         a_root_plot.setYRange(-0.5, float(n_cells), padding=0.0)
-        ## Match RankOrderRastersDebugger.save_figure: hide tiny aclu y-tick labels for export
         try:
-            a_root_plot.getAxis('left').setTicks([[], []])
+            a_root_plot.getAxis('bottom').setTicks(None) # auto time ticks over the epoch window
+            a_root_plot.getAxis('left').setTicks([])
+            a_root_plot.getAxis('left').setStyle(showValues=False)
+        except Exception:
+            pass
+
+        if include_aclu_labels:
+            new_sorted_raster = getattr(_plots_data, 'new_sorted_raster', None)
+            if new_sorted_raster is not None:
+                aclu_y_values_dict = {int(aclu): float(new_sorted_raster.neuron_y_pos[aclu]) for aclu in new_sorted_raster.neuron_IDs}
+                a_decoder_color_map = {int(k): v for k, v in deepcopy(new_sorted_raster.neuron_colors).items()}
+                RankOrderRastersDebugger._build_neuron_y_labels(a_root_plot, a_decoder_color_map, aclu_y_values_dict)
+            ## END if new_sorted_raster is not None...
+        ## END if include_aclu_labels...
+
+        ## Size the window before export so ImageExporter width-only scaling doesn't leave a tiny plot in a huge frame:
+        _export_h: int = int(desired_height) if (desired_height is not None) else max(480, int(round(float(desired_width) * max(n_cells, 1) / 40.0)))
+        try:
+            _win.resize(int(desired_width), int(_export_h))
+            pg.QtWidgets.QApplication.processEvents()
         except Exception:
             pass
 
         export_kwargs = dict(kwargs)
         export_kwargs.setdefault('width', int(desired_width))
-        if desired_height is not None:
-            export_kwargs.setdefault('height', int(desired_height))
+        export_kwargs.setdefault('height', int(_export_h))
         export_pyqtgraph_plot(a_root_plot, savepath=out_path, background=pg.mkColor(0, 0, 0, 0), **export_kwargs)
         try:
             _win.close()
         except Exception:
             pass
         if debug_print:
-            print(f'saved Pseudo2D raster to: "{out_path.as_posix()}" (n_cells={n_cells})')
+            print(f'saved Pseudo2D raster to: "{out_path.as_posix()}" (n_cells={n_cells}, t=[{epoch_t_start}, {epoch_t_stop}])')
         return out_path
 
 
@@ -1474,6 +1506,7 @@ class PosteriorExporting:
         # ==================================================================================================================== #
 
         # Save out the actual raster-plots ___________________________________________________________________________________ #
+        ## save_figure syncs every panel (1D + Pseudo2D dock) to clicked_epoch X-range with matching bottom time ticks.
         _out_rasters_save_paths = _out_ripple_rasters.save_figure(export_path=a_specific_epoch_type_specific_folder,
                                                                 width=desired_width,
                                                                 #    height=desired_height,

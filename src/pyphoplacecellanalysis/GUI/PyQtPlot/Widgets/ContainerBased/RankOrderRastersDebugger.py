@@ -962,6 +962,10 @@ class RankOrderRastersDebugger:
         
         export_topmost_scene_element: False - export the PlotItem
             True: export the parent of the PlotItem (includes the grid, a few other things).
+
+        Before export, every panel (including late-added Pseudo2D) is forced to the active-epoch
+        X-range with auto bottom time ticks so `{decoder}_raster.png` and `pseudo2D_raster.png`
+        share the same time window / axis chrome as the 1D exports.
         """
         save_paths = []
         # root_plots_dict = {k:v['root_plot'] for k,v in _out_rank_order_event_raster_debugger.plots.all_separate_plots.items()} # PlotItem 
@@ -969,6 +973,19 @@ class RankOrderRastersDebugger:
         root_plots_dict = self.root_plots_dict
         # root_plots_dict = self.root_plots_dict
         root_plots_dict['long_LR'].setYRange(-0.5, float(self.max_n_neurons))
+
+        ## Sync all panels to the active epoch (1D + Pseudo2D) and restore readable bottom time ticks
+        ## (middle-click bin overlays often install empty tick labels which then appear blank in PNGs):
+        try:
+            ep = self.active_epoch_tuple
+            _t0, _t1 = float(ep.start), float(ep.stop)
+        except Exception:
+            _t0, _t1 = None, None
+        ## END try/except active_epoch_tuple...
+
+        if not include_aclu_labels:
+            # hide the aclu labels on the raster because they're way too small
+            self.set_all_cell_y_labels_visibility(False)
 
         for a_decoder, a_plot in root_plots_dict.items():
             n_y: float = float(self.max_n_neurons)
@@ -979,12 +996,17 @@ class RankOrderRastersDebugger:
                 ## END if (a_sorted_raster is not None)...
             ## END if (a_decoder == 'pseudo2D')...
             a_plot.setYRange(-0.5, n_y)
+            a_plot.hideAxis('left')
+            a_plot.showAxis('bottom')
+            if (_t0 is not None) and (_t1 is not None):
+                a_plot.setXRange(_t0, _t1, padding=0.0)
+                a_plot.setAutoPan(False)
+            try:
+                a_plot.getAxis('bottom').setTicks(None) # restore auto time ticks for export
+            except Exception:
+                pass
             if export_topmost_scene_element:
                 a_plot = a_plot.parentItem()
-            self.get_epoch_active_aclus()
-            if not include_aclu_labels:
-                # hide the aclu labels on the raster because they're way too small
-                self.set_all_cell_y_labels_visibility(False)
                 
             out_path = export_path.joinpath(f'{a_decoder}_raster.png').resolve()
             export_pyqtgraph_plot(a_plot, savepath=out_path, background=pg.mkColor(0, 0, 0, 0), **kwargs)
@@ -1174,13 +1196,20 @@ class RankOrderRastersDebugger:
     def set_all_cell_y_labels_visibility(self, desired_is_visible: bool=True):
         """ show/hide all cell y-label texts 
         """
+        if getattr(self.plots, 'text_items_dict', None) is None:
+            return
         # Adjust based on the whether the aclu is active or not:
         for _active_plot_identifier, new_sorted_raster in self.plots_data.seperate_new_sorted_rasters_dict.items():
-            a_plot_item = self.plots.root_plots[_active_plot_identifier]
-            # get the labels to update:
-            _out_text_items = self.plots.text_items_dict[a_plot_item]
+            a_plot_item = self.plots.root_plots.get(_active_plot_identifier, None)
+            if a_plot_item is None:
+                continue
+            _out_text_items = self.plots.text_items_dict.get(a_plot_item, None)
+            if _out_text_items is None:
+                continue
             for cell_i, (aclu, text) in enumerate(_out_text_items.items()):
                 text.setVisible(desired_is_visible)
+            ## END for cell_i, (aclu, text) in enumerate(_out_text_items.items())...
+        ## END for _active_plot_identifier, new_sorted_raster in self.plots_data.seperate_new_sorted_rasters_dict.items()...
 
 
 

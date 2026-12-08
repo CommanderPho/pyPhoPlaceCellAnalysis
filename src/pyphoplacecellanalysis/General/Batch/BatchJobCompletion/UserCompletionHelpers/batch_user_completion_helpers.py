@@ -5862,15 +5862,18 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_render_event_chunk_figure'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
                                                                       min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
                                                                       px_per_bin: int = 10, event_gap_px: int = 3, figsize_height: float = 21.5, dpi: int = 150, max_chunk_width_px: int = 30000,
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
+                                                                      split_PBEs_on_heuristic_subsequences: bool = True,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
+
+    When `split_PBEs_on_heuristic_subsequences=True` (default), heuristic subsequence partitions are computed on this figure's 1D PBE decodes and drawn as thin pink interval strips (with subsequence_idx labels) under each 1D posterior.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5915,12 +5918,15 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     posterior_cmap_name: str = str(kwargs.pop('cmap', 'viridis'))
     context_cmap_name: str = str(kwargs.pop('context_cmap', 'Oranges'))
     pbe_epochs_source = str(kwargs.pop('pbe_epochs_source', pbe_epochs_source)) if ('pbe_epochs_source' in kwargs) else str(pbe_epochs_source)
+    split_PBEs_on_heuristic_subsequences = bool(kwargs.pop('split_PBEs_on_heuristic_subsequences', split_PBEs_on_heuristic_subsequences)) if ('split_PBEs_on_heuristic_subsequences' in kwargs) else bool(split_PBEs_on_heuristic_subsequences)
 
-    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, ...)', flush=True)
+    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, ...)', flush=True)
     callback_outputs: Dict[str, Any] = {
         'out_path': None, 'output_dir': None, 'n_chunks': None, 'n_pbes': None, 'n_significant_pbes': None, 'pbe_source': None,
         'image_size_px': None, 'active_ripple_decoding_time_bin_size': float(active_ripple_decoding_time_bin_size),
-        'used_heldout_train_decoders': False, 'shuffle_significance_available': False, 'error': None,
+        'used_heldout_train_decoders': False, 'shuffle_significance_available': False,
+        'split_PBEs_on_heuristic_subsequences': bool(split_PBEs_on_heuristic_subsequences), 'n_heuristic_subsequence_rows': None,
+        'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
 
@@ -6116,8 +6122,9 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             if len(z_cols_present) == 0:
                 print(f'WARN: no heuristic *_z columns found in shuffle DF (looked for mseq_tcov/forwardicity/mseq_len/...; cols sample={list(shuffle_df.columns)[:30]}); skipping significance borders.', flush=True)
                 return is_sig, False
-            shuf_starts = pd.to_numeric(shuffle_df['start'], errors='coerce').to_numpy(dtype=float)
-            z_mat = shuffle_df[z_cols_present].apply(pd.to_numeric, errors='coerce').to_numpy(dtype=float)
+            ## na_value=np.nan required for pandas nullable/Arrow dtypes that still contain pd.NA after to_numeric:
+            shuf_starts = pd.to_numeric(shuffle_df['start'], errors='coerce').to_numpy(dtype=float, na_value=np.nan)
+            z_mat = np.column_stack([pd.to_numeric(shuffle_df[c], errors='coerce').to_numpy(dtype=float, na_value=np.nan) for c in z_cols_present])
             abs_z_max = np.nanmax(np.abs(z_mat), axis=1)
             for ei, st in enumerate(pbe_starts):
                 if not np.isfinite(st):
@@ -6279,6 +6286,50 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for lc in (long_lc, short_lc)...
 
 
+    def _subfn_draw_heuristic_subsequence_strip(ax_strip, decoder_name_str: str, event_i0: int, event_i1: int, chunk_x0: float, chunk_x1: float, is_first_chunk: bool) -> None:
+        """Thin pink interval strip under one 1D posterior: one filled span + subsequence_idx label per detected heuristic subsequence."""
+        ax_strip.set_facecolor('black')
+        ax_strip.set_xlim(chunk_x0, chunk_x1)
+        ax_strip.set_ylim(0.0, 1.0)
+        ax_strip.tick_params(axis='both', which='both', bottom=False, labelbottom=False, left=False, labelleft=False)
+        for spine_name in ('top', 'right', 'bottom', 'left'):
+            ax_strip.spines[spine_name].set_visible(False)
+        ## END for spine_name in ('top', 'right', 'bottom', 'left')...
+
+        if is_first_chunk:
+            ax_strip.set_ylabel('Subseq', fontsize=6.5, fontweight='bold')
+        pink_face = (1.0, 0.412, 0.706, 0.85)  # hotpink
+        pink_edge_main = '#ff1493'
+        pink_edge_other = '#ff69b4'
+        for ei in range(event_i0, event_i1):
+            dx0 = float(display_x0s[ei])
+            dx1 = float(display_x1s[ei])
+            ev_t0 = float(pbe_epochs_df['start'].iloc[ei])
+            ev_t1 = float(pbe_epochs_df['stop'].iloc[ei])
+            ev_dur: float = max(float(ev_t1) - float(ev_t0), 1e-9)
+            disp_span: float = float(dx1) - float(dx0)
+            for a_row in heuristic_subseq_lookup.get((str(decoder_name_str), int(ei)), []):
+                st_t = float(a_row['start_t'])
+                en_t = float(a_row['end_t'])
+                if (not np.isfinite(st_t)) or (not np.isfinite(en_t)) or (en_t <= st_t):
+                    continue
+                ## Clip to event wall-clock then map to display-x (same linear frac as spike mapping):
+                st_clip = float(np.clip(st_t, ev_t0, ev_t1))
+                en_clip = float(np.clip(en_t, ev_t0, ev_t1))
+                if en_clip <= st_clip:
+                    continue
+                sx0 = float(dx0) + ((st_clip - float(ev_t0)) / ev_dur) * disp_span
+                sx1 = float(dx0) + ((en_clip - float(ev_t0)) / ev_dur) * disp_span
+                is_main_subseq: bool = bool(a_row.get('is_main', False))
+                ax_strip.add_patch(Rectangle((sx0, 0.18), max(sx1 - sx0, 1e-6), 0.64, facecolor=pink_face, edgecolor=(pink_edge_main if is_main_subseq else pink_edge_other), linewidth=(1.4 if is_main_subseq else 0.8), zorder=5.0, clip_on=True))
+                mid_x: float = 0.5 * (sx0 + sx1)
+                txt = ax_strip.text(mid_x, 0.5, str(int(a_row['subsequence_idx'])), ha='center', va='center', fontsize=5.5, fontweight='bold', color='white', zorder=8.0, clip_on=True)
+                txt.set_path_effects([pe.withStroke(linewidth=1.6, foreground='black')])
+            ## END for a_row in heuristic_subseq_lookup.get(...)...
+
+        ## END for ei in range(event_i0, event_i1)...
+
+
     def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int) -> Image.Image:
         """Render contiguous event indices `[event_i0, event_i1)` across all tracks into one Agg PIL image."""
         is_first_chunk: bool = (chunk_idx == 0)
@@ -6289,23 +6340,42 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         left_pad_in: float = 1.35 if is_first_chunk else 0.0
         right_pad_in: float = 0.30 if is_last_chunk else 0.0
         fig_w_in: float = left_pad_in + data_w_in + right_pad_in
-        fig_h_in: float = float(figsize_height)
+        fig_h_in: float = float(figsize_height) + (1.2 if enable_heuristic_subseq_strips else 0.0)
 
         fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=int(dpi), facecolor='white')
-        gs_height_ratios = [
-            2.2, 1.5, 0.32,
-            2.2, 1.5, 0.32,
-            2.2, 1.5, 0.32,
-            2.2, 1.5, 0.28,
-            2.6, 0.14,
-            1.1, 0.14,
-            1.1, 0.14,
-            2.8,
-        ]
-        slot_raw: int = 12
-        slot_marg: int = 14
-        slot_cum_ctx: int = 16
-        slot_occ: int = 18
+        if enable_heuristic_subseq_strips:
+            ## post, subseq_strip, rast, spacer × 4 decoders:
+            gs_height_ratios = [
+                2.2, 0.28, 1.5, 0.32,
+                2.2, 0.28, 1.5, 0.32,
+                2.2, 0.28, 1.5, 0.32,
+                2.2, 0.28, 1.5, 0.28,
+                2.6, 0.14,
+                1.1, 0.14,
+                1.1, 0.14,
+                2.8,
+            ]
+            rows_per_decoder: int = 4
+            slot_raw: int = 16
+            slot_marg: int = 18
+            slot_cum_ctx: int = 20
+            slot_occ: int = 22
+        else:
+            gs_height_ratios = [
+                2.2, 1.5, 0.32,
+                2.2, 1.5, 0.32,
+                2.2, 1.5, 0.32,
+                2.2, 1.5, 0.28,
+                2.6, 0.14,
+                1.1, 0.14,
+                1.1, 0.14,
+                2.8,
+            ]
+            rows_per_decoder = 3
+            slot_raw = 12
+            slot_marg = 14
+            slot_cum_ctx = 16
+            slot_occ = 18
         gs_left_frac: float = left_pad_in / fig_w_in
         gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
         gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
@@ -6315,13 +6385,22 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         display_decoder_names_top_to_bottom: List[str] = list(reversed(decoder_names))
         axes_for_borders: List[Any] = []
         for dec_i, a_name in enumerate(display_decoder_names_top_to_bottom):
-            slot_post: int = dec_i * 3
-            slot_rast: int = slot_post + 1
+            slot_post: int = dec_i * rows_per_decoder
+            if enable_heuristic_subseq_strips:
+                slot_strip: int = slot_post + 1
+                slot_rast: int = slot_post + 2
+            else:
+                slot_strip = -1
+                slot_rast = slot_post + 1
             ax_post = fig.add_subplot(gs[slot_post, 0])
             ax_rast = fig.add_subplot(gs[slot_rast, 0])
             ax_post.set_facecolor('black')
             ax_rast.set_facecolor(raster_bg_color)
             axes_for_borders.extend([ax_post, ax_rast])
+            ax_strip = None
+            if enable_heuristic_subseq_strips:
+                ax_strip = fig.add_subplot(gs[slot_strip, 0])
+                axes_for_borders.append(ax_strip)
 
             xbin_d: NDArray = decoder_xbins[a_name]
             post_ylim = (float(xbin_d[0]), float(xbin_d[-1]))
@@ -6351,6 +6430,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_post.set_ylim(*post_ylim)
             ax_rast.set_xlim(chunk_x0, chunk_x1)
             ax_rast.set_ylim(*rast_ylim)
+            if ax_strip is not None:
+                _subfn_draw_heuristic_subsequence_strip(ax_strip, decoder_name_str=a_name, event_i0=event_i0, event_i1=event_i1, chunk_x0=chunk_x0, chunk_x1=chunk_x1, is_first_chunk=is_first_chunk)
             ## Add track endcap overlays, arranged vertically: indicator lines on the stack of separate 1D tracks on the pseudo-y axis (bottom→top: long, long, short, short across the 4 rows):
             if (long_notable_xs is not None) or (short_notable_xs is not None):
                 track_key: str = 'short' if str(a_name).startswith('short') else 'long'
@@ -6368,9 +6449,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 ax_rast.tick_params(axis='y', left=False, labelleft=False)
                 ax_post.spines['left'].set_visible(False)
                 ax_rast.spines['left'].set_visible(False)
+                if ax_strip is not None:
+                    ax_strip.spines['left'].set_visible(False)
             if not is_last_chunk:
                 ax_post.spines['right'].set_visible(False)
                 ax_rast.spines['right'].set_visible(False)
+                if ax_strip is not None:
+                    ax_strip.spines['right'].set_visible(False)
         ## END for dec_i, a_name in enumerate(display_decoder_names_top_to_bottom)...
 
         ax_raw = fig.add_subplot(gs[slot_raw, 0])
@@ -6678,6 +6763,58 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             dec_spikes_arg = None if is_clusterless_position_decoder(a_decoder) else deepcopy(global_spikes_df)
             decoder_1d_results[a_name] = a_decoder.decode_specific_epochs(spikes_df=dec_spikes_arg, filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
         ## END for a_name in decoder_names...
+
+        ## Heuristic subsequence intervals for pink under-posterior strips (computed on this figure's 1D PBE decodes so they align):
+        enable_heuristic_subseq_strips: bool = False
+        heuristic_subseq_lookup: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
+        if bool(split_PBEs_on_heuristic_subsequences):
+            try:
+                from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, HeuristicsResult
+                decoder_track_length_dict = track_templates.get_track_length_dict()
+                a_same_thresh_cm: float = float(decoder_track_length_dict.get('long_LR', 214.0)) * 0.05
+                print(f'\tcomputing heuristic subsequences for PBE strip overlays (same_thresh_cm={a_same_thresh_cm})...', flush=True)
+                decoder_1d_results, _heur_scores, heur_partition_result_dict = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=decoder_1d_results, max_ignore_bins=2, same_thresh_cm=a_same_thresh_cm, max_jump_distance_cm=60.0)
+                ripple_subsequences_df: pd.DataFrame = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=heur_partition_result_dict, a_decoded_filter_epochs_decoder_result_dict=decoder_1d_results)
+                pbe_starts_for_match = pbe_epochs_df['start'].to_numpy(dtype=float)
+                n_subseq_rows: int = int(len(ripple_subsequences_df)) if (ripple_subsequences_df is not None) else 0
+                if (ripple_subsequences_df is not None) and (n_subseq_rows > 0):
+                    for _, sub_row in ripple_subsequences_df.iterrows():
+                        dec_key: str = str(sub_row['decoder_name'])
+                        parent_st = float(sub_row['parent_epoch_start']) if pd.notna(sub_row.get('parent_epoch_start', np.nan)) else np.nan
+                        if not np.isfinite(parent_st):
+                            continue
+                        match_idxs = np.where(np.isfinite(pbe_starts_for_match) & (np.abs(pbe_starts_for_match - parent_st) <= 0.01))[0]
+                        if len(match_idxs) == 0:
+                            ## Fall back to epoch_idx when parent start match fails:
+                            ei_fallback = int(sub_row['epoch_idx']) if ('epoch_idx' in sub_row.index and pd.notna(sub_row['epoch_idx'])) else -1
+                            if (ei_fallback < 0) or (ei_fallback >= n_total_pbes):
+                                continue
+                            match_idxs = np.asarray([ei_fallback], dtype=int)
+                        for ei_m in match_idxs:
+                            heuristic_subseq_lookup.setdefault((dec_key, int(ei_m)), []).append({
+                                'start_t': float(sub_row['start_t']) if pd.notna(sub_row.get('start_t', np.nan)) else np.nan,
+                                'end_t': float(sub_row['end_t']) if pd.notna(sub_row.get('end_t', np.nan)) else np.nan,
+                                'subsequence_idx': int(sub_row['subsequence_idx']) if pd.notna(sub_row.get('subsequence_idx', np.nan)) else -1,
+                                'is_main': bool(sub_row['is_main']) if ('is_main' in sub_row.index and pd.notna(sub_row.get('is_main', np.nan))) else False,
+                            })
+                        ## END for ei_m in match_idxs...
+
+                    ## END for _, sub_row in ripple_subsequences_df.iterrows()...
+
+                    enable_heuristic_subseq_strips = True
+                    callback_outputs['n_heuristic_subsequence_rows'] = n_subseq_rows
+                    print(f'\theuristic subsequence strips enabled: {n_subseq_rows} rows across {len(heuristic_subseq_lookup)} decoder×event keys', flush=True)
+                else:
+                    print('WARN: heuristic subsequences DF empty; skipping pink strip overlays.', flush=True)
+                    callback_outputs['n_heuristic_subsequence_rows'] = 0
+            except Exception as heur_err:
+                print(f'WARN: heuristic subsequence compute/overlay failed ({heur_err}); continuing without pink strips.', flush=True)
+                if debug_print:
+                    traceback.print_exc()
+                enable_heuristic_subseq_strips = False
+                heuristic_subseq_lookup = {}
+                callback_outputs['n_heuristic_subsequence_rows'] = None
+        callback_outputs['split_PBEs_on_heuristic_subsequences'] = bool(enable_heuristic_subseq_strips)
 
         pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
         pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
