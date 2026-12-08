@@ -5862,7 +5862,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_build_PBE_epochs_from_subsequences_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicThresholdFiltering', 'co_filter_epochs_and_spikes'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_build_PBE_epochs_from_subsequences_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicThresholdFiltering'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -6011,9 +6011,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
 
     def _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in: pd.DataFrame, spikes_df_in: pd.DataFrame, track_templates_obj: TrackTemplates, pipeline_obj, required_min_percentage_of_active_cells_val: float = 0.333333, min_num_time_bins: int = 2) -> pd.DataFrame:
-        """Promote heuristic subsequences to candidate PBE epochs and apply the same inclusion criteria used for real PBEs (without recomputing heuristics)."""
+        """Promote heuristic subsequences to candidate PBE epochs and apply the same inclusion criteria used for real PBEs (without recomputing heuristics).
+
+        NOTE: subsequence intervals from different decoders can overlap, so aclu counts are computed per-interval via sorted spike searchsorted (not `co_filter_epochs_and_spikes`, which asserts non-overlapping epochs).
+        """
         from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicThresholdFiltering
-        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import co_filter_epochs_and_spikes
 
         empty_cols: List[str] = ['start', 'stop', 'mid', 'duration', 'label', 'parent_epoch_start', 'parent_epoch_stop', 'parent_epoch_label', 'epoch_idx', 'ripple_idx', 'decoder_name', 'subsequence_idx', 'len', 'len_excluding_intrusions', 'track_coverage_score', 'total_distance_traveled', 'is_main', 'n_unique_aclus']
         if (ripple_subsequences_df_in is None) or (len(ripple_subsequences_df_in) < 1):
@@ -6047,16 +6049,42 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if len(out_df) < 1:
             return out_df.reset_index(drop=True)
 
-        ## Compute n_unique_aclus on unique (start, stop) intervals so overlapping decoder×subsequence rows do not steal epoch IDs:
-        unique_interval_df: pd.DataFrame = out_df.drop_duplicates(subset=['start', 'stop'], keep='first')[['start', 'stop', 'duration', 'mid']].copy().reset_index(drop=True)
-        unique_interval_df['label'] = np.arange(len(unique_interval_df), dtype=np.int64)
+        ## Per-interval n_unique_aclus (allows overlapping decoder×subsequence windows):
+        unique_interval_df: pd.DataFrame = out_df.drop_duplicates(subset=['start', 'stop'], keep='first')[['start', 'stop']].copy().reset_index(drop=True)
         active_min_num_unique_aclu_inclusions_requirement: int = track_templates_obj.min_num_unique_aclu_inclusions_requirement(pipeline_obj, required_min_percentage_of_active_cells=float(required_min_percentage_of_active_cells_val))
-        filtered_unique_df, _filtered_spikes_df = co_filter_epochs_and_spikes(active_spikes_df=spikes_df_in, active_epochs_df=unique_interval_df, included_aclus=track_templates_obj.any_decoder_neuron_IDs, min_num_unique_aclu_inclusions=active_min_num_unique_aclu_inclusions_requirement, epoch_id_key_name='subsequence_pbe_epoch_id', no_interval_fill_value=-1, add_unique_aclus_list_column=False, drop_non_epoch_spikes=True)
+        included_aclus = track_templates_obj.any_decoder_neuron_IDs
+        active_spikes_df = deepcopy(spikes_df_in)
+        if included_aclus is not None:
+            active_spikes_df = active_spikes_df.spikes.sliced_by_neuron_id(included_aclus)
+        spk_time_col: str = active_spikes_df.spikes.time_variable_name if ((active_spikes_df is not None) and (len(active_spikes_df) > 0) and hasattr(active_spikes_df, 'spikes')) else 't_rel_seconds'
+        if (active_spikes_df is None) or (len(active_spikes_df) < 1) or (spk_time_col not in active_spikes_df.columns) or ('aclu' not in active_spikes_df.columns):
+            unique_interval_df['n_unique_aclus'] = 0
+        else:
+            spk_t = pd.to_numeric(active_spikes_df[spk_time_col], errors='coerce').to_numpy(dtype=float)
+            spk_aclu = active_spikes_df['aclu'].to_numpy()
+            finite_spk_mask = np.isfinite(spk_t)
+            spk_t = spk_t[finite_spk_mask]
+            spk_aclu = spk_aclu[finite_spk_mask]
+            spk_order = np.argsort(spk_t, kind='mergesort')
+            spk_t = spk_t[spk_order]
+            spk_aclu = spk_aclu[spk_order]
+            starts_arr = unique_interval_df['start'].to_numpy(dtype=float)
+            stops_arr = unique_interval_df['stop'].to_numpy(dtype=float)
+            n_unique_aclus_arr = np.zeros((len(unique_interval_df),), dtype=int)
+            for i_interval, (st_i, en_i) in enumerate(zip(starts_arr, stops_arr)):
+                i0 = int(np.searchsorted(spk_t, float(st_i), side='left'))
+                i1 = int(np.searchsorted(spk_t, float(en_i), side='right'))
+                if i1 > i0:
+                    n_unique_aclus_arr[i_interval] = int(len(np.unique(spk_aclu[i0:i1])))
+            ## END for i_interval, (st_i, en_i) in enumerate(zip(starts_arr, stops_arr))...
+
+            unique_interval_df['n_unique_aclus'] = n_unique_aclus_arr
+        print(f'\tmin_num_unique_aclu_inclusions: {active_min_num_unique_aclu_inclusions_requirement}', flush=True)
+        filtered_unique_df: pd.DataFrame = unique_interval_df[unique_interval_df['n_unique_aclus'] >= int(active_min_num_unique_aclu_inclusions_requirement)].copy()
         if len(filtered_unique_df) < 1:
             return filtered_unique_df.reset_index(drop=True)
 
-        merge_cols: List[str] = ['start', 'stop'] + (['n_unique_aclus'] if ('n_unique_aclus' in filtered_unique_df.columns) else [])
-        filtered_df: pd.DataFrame = out_df.merge(filtered_unique_df[merge_cols].drop_duplicates(subset=['start', 'stop'], keep='first'), on=['start', 'stop'], how='inner').reset_index(drop=True)
+        filtered_df: pd.DataFrame = out_df.merge(filtered_unique_df[['start', 'stop', 'n_unique_aclus']].drop_duplicates(subset=['start', 'stop'], keep='first'), on=['start', 'stop'], how='inner').reset_index(drop=True)
         filtered_df['label'] = np.arange(len(filtered_df), dtype=np.int64)
         return filtered_df
 
