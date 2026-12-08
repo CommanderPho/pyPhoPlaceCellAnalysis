@@ -741,7 +741,7 @@ def perform_sweep_decoding_time_bin_sizes_marginals_dfs_completion_function(self
     return across_session_results_extended_dict
 
 
-@function_attributes(short_name=None, tags=['CSVs', 'export', 'across-sessions', 'batch', 'single-time-bin-size', 'ripple_all_scores_merged_df', 'DIRECTIONAL-ONLY'], input_requires=['DirectionalLaps', 'RankOrder', 'DirectionalDecodersEpochsEvaluations'], output_provides=[], uses=['filter_and_update_epochs_and_spikes', 'DecoderDecodedEpochsResult', 'DecoderDecodedEpochsResult.export_csvs'], used_by=[], creation_date='2024-04-27 21:20', related_items=[])
+@function_attributes(short_name=None, tags=['CSVs', 'export', 'across-sessions', 'batch', 'single-time-bin-size', 'ripple_all_scores_merged_df', 'DIRECTIONAL-ONLY'], input_requires=['DirectionalLaps', 'RankOrder', 'DirectionalDecodersEpochsEvaluations'], output_provides=[], uses=['filter_and_update_epochs_and_spikes', 'DecoderDecodedEpochsResult', 'DecoderDecodedEpochsResult.export_csvs', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df'], used_by=[], creation_date='2024-04-27 21:20', related_items=[])
 def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                ripple_decoding_time_bin_size_override: Optional[float]=None, laps_decoding_time_bin_size_override: Optional[float]=None,
                                                 needs_recompute_heuristics: bool = False, force_recompute_all_decoding: bool = False,
@@ -750,7 +750,7 @@ def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_fu
     """
     Aims to export the results of the global 'directional_decoders_evaluate_epochs' calculation
 
-    Exports: 'ripple_all_scores_merged_df'
+    Exports: 'ripple_all_scores_merged_df', and after regular PBE heuristics `(ripple_heuristic_subsequences_df)_tbin-…` via `HeuristicsResult.build_ripple_subsequences_df`.
 
     Uses result computed by `_decode_and_evaluate_epochs_using_directional_decoders`
 
@@ -982,21 +982,27 @@ def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_fu
                                                                               should_export_complete_all_scores_df=True, export_df_variable_names=[], # `export_df_variable_names=[]` means export no non-complete dfs
                                                                               )
 
-    ## Flatten + export heuristic subsequence intervals (one row per contiguous subsequence)
+    ## Flatten + export heuristic subsequence intervals (one row per contiguous subsequence) after regular PBE heuristics:
     a_heuristics_result: Optional[HeuristicsResult] = curr_active_pipeline.global_computation_results.computed_data.get('Heuristics', None)
     ripple_subsequences_df: Optional[pd.DataFrame] = None
     partition_result_dict_for_export = _out_new_partition_result_dict
+    did_recompute_heuristics: bool = (_out_new_partition_result_dict is not None)
     if partition_result_dict_for_export is None and (a_heuristics_result is not None):
         partition_result_dict_for_export = a_heuristics_result.partition_result_dict
-        ripple_subsequences_df = a_heuristics_result.ripple_subsequences_df
-    if (ripple_subsequences_df is None) and (partition_result_dict_for_export is not None):
-        ripple_subsequences_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=partition_result_dict_for_export, a_decoded_filter_epochs_decoder_result_dict=directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict)
-        if a_heuristics_result is not None:
-            a_heuristics_result.ripple_subsequences_df = ripple_subsequences_df
-            a_heuristics_result.partition_result_dict = partition_result_dict_for_export
-        else:
-            a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=_out_new_scores, partition_result_dict=partition_result_dict_for_export, ripple_subsequences_df=ripple_subsequences_df)
-            curr_active_pipeline.global_computation_results.computed_data['Heuristics'] = a_heuristics_result
+        if not did_recompute_heuristics:
+            ripple_subsequences_df = a_heuristics_result.ripple_subsequences_df
+    ## Always rebuild from fresh partition after heuristic recompute; otherwise rebuild only when missing:
+    if did_recompute_heuristics or ((ripple_subsequences_df is None) and (partition_result_dict_for_export is not None)):
+        if partition_result_dict_for_export is not None:
+            ripple_subsequences_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=partition_result_dict_for_export, a_decoded_filter_epochs_decoder_result_dict=directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict)
+            if a_heuristics_result is not None:
+                a_heuristics_result.ripple_subsequences_df = ripple_subsequences_df
+                a_heuristics_result.partition_result_dict = partition_result_dict_for_export
+                if _out_new_scores is not None:
+                    a_heuristics_result.heuristic_scores_df_dict = _out_new_scores
+            else:
+                a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=_out_new_scores, partition_result_dict=partition_result_dict_for_export, ripple_subsequences_df=ripple_subsequences_df)
+                curr_active_pipeline.global_computation_results.computed_data['Heuristics'] = a_heuristics_result
     if (ripple_subsequences_df is not None) and (len(ripple_subsequences_df) > 0):
         a_tbin_size_str: str = f"{round(float(directional_decoders_epochs_decode_result.ripple_decoding_time_bin_size), ndigits=5)}"
         a_data_identifier_str: str = f'(ripple_heuristic_subsequences_df)_tbin-{a_tbin_size_str}'
@@ -5862,7 +5868,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_build_PBE_epochs_from_subsequences_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_alphas_for_event', '_subfn_imshow_mat_with_bin_alphas', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_alphas_for_event', '_subfn_imshow_mat_with_bin_alphas', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5878,7 +5884,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `split_PBEs_on_heuristic_subsequences=True` (default), heuristic subsequence partitions are computed on this figure's 1D PBE decodes and drawn as thin pink interval strips (with subsequence_idx labels) under each 1D posterior.
 
-    When `use_PBE_epochs_from_subsequences=True`, those subsequences are treated as candidate PBEs (parent identity retained), filtered by looser per-subsequence thresholds (`min_num_time_bins_for_subsequence_pbe`, `subseq_len_ignoring_intrusions`, `subseq_track_coverage_score`; intentionally below whole-event HeuristicThresholdFiltering defaults; pass `None` to skip each) plus optional min unique aclus, and exported as `PBE_epochs_from_subsequences_df.csv`. With `keep_non_subsequence_PBEs_masked=True` (default), parent PBE columns are kept and non-subsequence time bins within each parent are drawn at `masked_pbe_opacity` (passing subsequence bins at full opacity). With `False`, the concat is replaced by subsequence-only events (pink strips disabled in both cases).
+    When `use_PBE_epochs_from_subsequences=True`, those subsequences are promoted via `HeuristicsResult.build_PBE_epochs_from_subsequences_df` (looser per-subsequence thresholds: `min_num_time_bins_for_subsequence_pbe`, `subseq_len_ignoring_intrusions`, `subseq_track_coverage_score`; intentionally below whole-event HeuristicThresholdFiltering defaults; pass `None` to skip each) plus optional min unique aclus, and exported as `PBE_epochs_from_subsequences_df.csv` (figure-only; not part of the main heuristics CSV export). With `keep_non_subsequence_PBEs_masked=True` (default), parent PBE columns are kept and non-subsequence time bins within each parent are drawn at `masked_pbe_opacity` (passing subsequence bins at full opacity). With `False`, the concat is replaced by subsequence-only events (pink strips disabled in both cases).
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -6028,91 +6034,6 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for src_label, cand_obj in candidates...
 
         return empty_df, 'none'
-
-
-    def _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in: pd.DataFrame, spikes_df_in: pd.DataFrame, track_templates_obj: TrackTemplates, pipeline_obj, required_min_percentage_of_active_cells_val: Optional[float] = None, min_num_time_bins: Optional[int] = 2, subseq_len_ignoring_intrusions: Optional[int] = 3, subseq_track_coverage_score: Optional[float] = 0.1) -> pd.DataFrame:
-        """Promote heuristic subsequences to candidate PBE epochs with looser per-subsequence inclusion thresholds (without recomputing heuristics).
-
-        NOTE: subsequence intervals from different decoders can overlap, so aclu counts are computed per-interval via sorted spike searchsorted (not `co_filter_epochs_and_spikes`, which asserts non-overlapping epochs).
-        When `required_min_percentage_of_active_cells_val` is None, the min-unique-aclu threshold filter is skipped (n_unique_aclus is still computed/attached when spikes are available).
-        `min_num_time_bins` / `subseq_len_ignoring_intrusions` / `subseq_track_coverage_score` default below whole-event HeuristicThresholdFiltering; pass None to skip each constraint.
-        """
-        empty_cols: List[str] = ['start', 'stop', 'mid', 'duration', 'label', 'parent_epoch_start', 'parent_epoch_stop', 'parent_epoch_label', 'epoch_idx', 'ripple_idx', 'decoder_name', 'subsequence_idx', 'len', 'len_excluding_intrusions', 'track_coverage_score', 'total_distance_traveled', 'is_main', 'n_unique_aclus']
-        if (ripple_subsequences_df_in is None) or (len(ripple_subsequences_df_in) < 1):
-            return pd.DataFrame(columns=empty_cols)
-
-        out_df: pd.DataFrame = deepcopy(ripple_subsequences_df_in)
-        if ('start_t' not in out_df.columns) or ('end_t' not in out_df.columns):
-            raise ValueError('ripple_subsequences_df missing required start_t/end_t columns for PBE_epochs_from_subsequences promotion.')
-        out_df['start'] = pd.to_numeric(out_df['start_t'], errors='coerce')
-        out_df['stop'] = pd.to_numeric(out_df['end_t'], errors='coerce')
-        out_df = out_df[np.isfinite(out_df['start'].to_numpy(dtype=float)) & np.isfinite(out_df['stop'].to_numpy(dtype=float)) & (out_df['stop'] > out_df['start'])].copy()
-        out_df['duration'] = out_df['stop'] - out_df['start']
-        out_df['mid'] = 0.5 * (out_df['start'] + out_df['stop'])
-
-        ## Min number of time bins (reuse precomputed `len`; do not recompute heuristics):
-        if min_num_time_bins is not None:
-            if 'len' in out_df.columns:
-                out_df = out_df[pd.to_numeric(out_df['len'], errors='coerce') >= int(min_num_time_bins)].copy()
-            else:
-                out_df = out_df[out_df['duration'] >= (float(min_num_time_bins) * float(active_ripple_decoding_time_bin_size))].copy()
-
-        ## Looser per-subsequence length / track coverage (None => skip that constraint):
-        if subseq_len_ignoring_intrusions is not None:
-            if 'len_excluding_intrusions' not in out_df.columns:
-                raise ValueError('ripple_subsequences_df missing len_excluding_intrusions required for subsequence length inclusion.')
-            out_df = out_df[pd.to_numeric(out_df['len_excluding_intrusions'], errors='coerce') >= int(subseq_len_ignoring_intrusions)].copy()
-        if subseq_track_coverage_score is not None:
-            if 'track_coverage_score' not in out_df.columns:
-                raise ValueError('ripple_subsequences_df missing track_coverage_score required for subsequence coverage inclusion.')
-            out_df = out_df[pd.to_numeric(out_df['track_coverage_score'], errors='coerce') >= float(subseq_track_coverage_score)].copy()
-        if len(out_df) < 1:
-            return out_df.reset_index(drop=True)
-
-        ## Per-interval n_unique_aclus (allows overlapping decoder×subsequence windows):
-        unique_interval_df: pd.DataFrame = out_df.drop_duplicates(subset=['start', 'stop'], keep='first')[['start', 'stop']].copy().reset_index(drop=True)
-        included_aclus = track_templates_obj.any_decoder_neuron_IDs
-        active_spikes_df = deepcopy(spikes_df_in)
-        if included_aclus is not None:
-            active_spikes_df = active_spikes_df.spikes.sliced_by_neuron_id(included_aclus)
-        spk_time_col: str = active_spikes_df.spikes.time_variable_name if ((active_spikes_df is not None) and (len(active_spikes_df) > 0) and hasattr(active_spikes_df, 'spikes')) else 't_rel_seconds'
-        if (active_spikes_df is None) or (len(active_spikes_df) < 1) or (spk_time_col not in active_spikes_df.columns) or ('aclu' not in active_spikes_df.columns):
-            unique_interval_df['n_unique_aclus'] = 0
-        else:
-            spk_t = pd.to_numeric(active_spikes_df[spk_time_col], errors='coerce').to_numpy(dtype=float)
-            spk_aclu = active_spikes_df['aclu'].to_numpy()
-            finite_spk_mask = np.isfinite(spk_t)
-            spk_t = spk_t[finite_spk_mask]
-            spk_aclu = spk_aclu[finite_spk_mask]
-            spk_order = np.argsort(spk_t, kind='mergesort')
-            spk_t = spk_t[spk_order]
-            spk_aclu = spk_aclu[spk_order]
-            starts_arr = unique_interval_df['start'].to_numpy(dtype=float)
-            stops_arr = unique_interval_df['stop'].to_numpy(dtype=float)
-            n_unique_aclus_arr = np.zeros((len(unique_interval_df),), dtype=int)
-            for i_interval, (st_i, en_i) in enumerate(zip(starts_arr, stops_arr)):
-                i0 = int(np.searchsorted(spk_t, float(st_i), side='left'))
-                i1 = int(np.searchsorted(spk_t, float(en_i), side='right'))
-                if i1 > i0:
-                    n_unique_aclus_arr[i_interval] = int(len(np.unique(spk_aclu[i0:i1])))
-            ## END for i_interval, (st_i, en_i) in enumerate(zip(starts_arr, stops_arr))...
-
-            unique_interval_df['n_unique_aclus'] = n_unique_aclus_arr
-
-        ## Optional min-unique-aclu filter (`None` => skip threshold; still attach n_unique_aclus):
-        if required_min_percentage_of_active_cells_val is None:
-            print('\tmin_num_unique_aclu_inclusions: skipped (required_min_percentage_of_active_cells=None)', flush=True)
-            filtered_unique_df: pd.DataFrame = unique_interval_df.copy()
-        else:
-            active_min_num_unique_aclu_inclusions_requirement: int = track_templates_obj.min_num_unique_aclu_inclusions_requirement(pipeline_obj, required_min_percentage_of_active_cells=float(required_min_percentage_of_active_cells_val))
-            print(f'\tmin_num_unique_aclu_inclusions: {active_min_num_unique_aclu_inclusions_requirement}', flush=True)
-            filtered_unique_df = unique_interval_df[unique_interval_df['n_unique_aclus'] >= int(active_min_num_unique_aclu_inclusions_requirement)].copy()
-        if len(filtered_unique_df) < 1:
-            return filtered_unique_df.reset_index(drop=True)
-
-        filtered_df: pd.DataFrame = out_df.merge(filtered_unique_df[['start', 'stop', 'n_unique_aclus']].drop_duplicates(subset=['start', 'stop'], keep='first'), on=['start', 'stop'], how='inner').reset_index(drop=True)
-        filtered_df['label'] = np.arange(len(filtered_df), dtype=np.int64)
-        return filtered_df
 
 
     def _subfn_extract_time_bin_edges(time_bin_container, time_window_centers: NDArray) -> NDArray:
@@ -7037,7 +6958,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 raise ValueError('use_PBE_epochs_from_subsequences=True but ripple_subsequences_df is unavailable.')
             parent_pbe_epochs_df: pd.DataFrame = pbe_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
             print(f'\tbuilding PBE_epochs_from_subsequences_df from {int(len(ripple_subsequences_df))} heuristic subsequence rows...', flush=True)
-            PBE_epochs_from_subsequences_df = _subfn_build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in=ripple_subsequences_df, spikes_df_in=global_spikes_df, track_templates_obj=track_templates, pipeline_obj=curr_active_pipeline, required_min_percentage_of_active_cells_val=required_min_percentage_of_active_cells, min_num_time_bins=min_num_time_bins_for_subsequence_pbe, subseq_len_ignoring_intrusions=subseq_len_ignoring_intrusions, subseq_track_coverage_score=subseq_track_coverage_score)
+            from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicsResult
+            PBE_epochs_from_subsequences_df = HeuristicsResult.build_PBE_epochs_from_subsequences_df(ripple_subsequences_df_in=ripple_subsequences_df, spikes_df_in=global_spikes_df, track_templates_obj=track_templates, pipeline_obj=curr_active_pipeline, required_min_percentage_of_active_cells_val=required_min_percentage_of_active_cells, min_num_time_bins=min_num_time_bins_for_subsequence_pbe, subseq_len_ignoring_intrusions=subseq_len_ignoring_intrusions, subseq_track_coverage_score=subseq_track_coverage_score, time_bin_size=float(eff_tbin))
             n_passing_subseq: int = int(len(PBE_epochs_from_subsequences_df)) if (PBE_epochs_from_subsequences_df is not None) else 0
             callback_outputs['n_pbe_epochs_from_subsequences'] = n_passing_subseq
             ## Always attempt CSV export (including empty):

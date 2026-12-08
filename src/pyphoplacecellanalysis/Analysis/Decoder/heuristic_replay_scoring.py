@@ -2372,7 +2372,7 @@ class HeuristicsResult(ComputedResult):
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['heuristic', 'subsequence', 'flatten', 'export'], input_requires=[], output_provides=[], uses=['SubsequencesPartitioningResult.subsequences_df'], used_by=['_decoded_epochs_heuristic_scoring'], creation_date='2026-03-07 00:00', related_items=[])
+    @function_attributes(short_name=None, tags=['heuristic', 'subsequence', 'flatten', 'export'], input_requires=[], output_provides=[], uses=['SubsequencesPartitioningResult.subsequences_df'], used_by=['_decoded_epochs_heuristic_scoring', 'compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_function', 'figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-03-07 00:00', related_items=['build_PBE_epochs_from_subsequences_df'])
     def build_ripple_subsequences_df(cls, partition_result_dict: Dict[types.DecoderName, List[SubsequencesPartitioningResult]], a_decoded_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult]) -> pd.DataFrame:
         """Flatten partition_result_dict into one row per contiguous subsequence with start_t/end_t and parent epoch identity.
 
@@ -2435,6 +2435,101 @@ class HeuristicsResult(ComputedResult):
         remaining_cols = [c for c in out_df.columns if c not in leading_cols]
         out_df = out_df.reindex(columns=(leading_cols + remaining_cols))
         return out_df
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['heuristic', 'subsequence', 'PBE', 'promote', 'filter'], input_requires=[], output_provides=[], uses=[], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-03-08 00:00', related_items=['build_ripple_subsequences_df'])
+    def build_PBE_epochs_from_subsequences_df(cls, ripple_subsequences_df_in: pd.DataFrame, spikes_df_in: pd.DataFrame, track_templates_obj: TrackTemplates, pipeline_obj, required_min_percentage_of_active_cells_val: Optional[float] = None,
+                                             min_num_time_bins: Optional[int] = 2, subseq_len_ignoring_intrusions: Optional[int] = 3, subseq_track_coverage_score: Optional[float] = 0.1, time_bin_size: Optional[float] = None) -> pd.DataFrame:
+        """Promote heuristic subsequences to candidate PBE epochs with looser per-subsequence inclusion thresholds (without recomputing heuristics).
+
+        NOTE: subsequence intervals from different decoders can overlap, so aclu counts are computed per-interval via sorted spike searchsorted (not `co_filter_epochs_and_spikes`, which asserts non-overlapping epochs).
+        When `required_min_percentage_of_active_cells_val` is None, the min-unique-aclu threshold filter is skipped (n_unique_aclus is still computed/attached when spikes are available).
+        `min_num_time_bins` / `subseq_len_ignoring_intrusions` / `subseq_track_coverage_score` default below whole-event HeuristicThresholdFiltering; pass None to skip each constraint.
+        `time_bin_size` is only used as a duration fallback when `len` is missing and `min_num_time_bins` is not None.
+        Centralized for reuse by the PBE figure export and by notebooks that load `(ripple_heuristic_subsequences_df)_tbin-…` CSVs; not auto-stored or exported by the main heuristics pipeline.
+
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicsResult
+        PBE_epochs_from_subsequences_df = HeuristicsResult.build_PBE_epochs_from_subsequences_df(ripple_subsequences_df, spikes_df, track_templates, curr_active_pipeline, time_bin_size=0.025)
+        """
+        empty_cols: List[str] = ['start', 'stop', 'mid', 'duration', 'label', 'parent_epoch_start', 'parent_epoch_stop', 'parent_epoch_label', 'epoch_idx', 'ripple_idx', 'decoder_name', 'subsequence_idx', 'len', 'len_excluding_intrusions', 'track_coverage_score', 'total_distance_traveled', 'is_main', 'n_unique_aclus']
+        if (ripple_subsequences_df_in is None) or (len(ripple_subsequences_df_in) < 1):
+            return pd.DataFrame(columns=empty_cols)
+
+        out_df: pd.DataFrame = deepcopy(ripple_subsequences_df_in)
+        if ('start_t' not in out_df.columns) or ('end_t' not in out_df.columns):
+            raise ValueError('ripple_subsequences_df missing required start_t/end_t columns for PBE_epochs_from_subsequences promotion.')
+        out_df['start'] = pd.to_numeric(out_df['start_t'], errors='coerce')
+        out_df['stop'] = pd.to_numeric(out_df['end_t'], errors='coerce')
+        out_df = out_df[np.isfinite(out_df['start'].to_numpy(dtype=float)) & np.isfinite(out_df['stop'].to_numpy(dtype=float)) & (out_df['stop'] > out_df['start'])].copy()
+        out_df['duration'] = out_df['stop'] - out_df['start']
+        out_df['mid'] = 0.5 * (out_df['start'] + out_df['stop'])
+
+        ## Min number of time bins (reuse precomputed `len`; do not recompute heuristics):
+        if min_num_time_bins is not None:
+            if 'len' in out_df.columns:
+                out_df = out_df[pd.to_numeric(out_df['len'], errors='coerce') >= int(min_num_time_bins)].copy()
+            else:
+                if time_bin_size is None:
+                    raise ValueError('time_bin_size is required when min_num_time_bins is set and ripple_subsequences_df lacks a `len` column.')
+                out_df = out_df[out_df['duration'] >= (float(min_num_time_bins) * float(time_bin_size))].copy()
+
+        ## Looser per-subsequence length / track coverage (None => skip that constraint):
+        if subseq_len_ignoring_intrusions is not None:
+            if 'len_excluding_intrusions' not in out_df.columns:
+                raise ValueError('ripple_subsequences_df missing len_excluding_intrusions required for subsequence length inclusion.')
+            out_df = out_df[pd.to_numeric(out_df['len_excluding_intrusions'], errors='coerce') >= int(subseq_len_ignoring_intrusions)].copy()
+        if subseq_track_coverage_score is not None:
+            if 'track_coverage_score' not in out_df.columns:
+                raise ValueError('ripple_subsequences_df missing track_coverage_score required for subsequence coverage inclusion.')
+            out_df = out_df[pd.to_numeric(out_df['track_coverage_score'], errors='coerce') >= float(subseq_track_coverage_score)].copy()
+        if len(out_df) < 1:
+            return out_df.reset_index(drop=True)
+
+        ## Per-interval n_unique_aclus (allows overlapping decoder×subsequence windows):
+        unique_interval_df: pd.DataFrame = out_df.drop_duplicates(subset=['start', 'stop'], keep='first')[['start', 'stop']].copy().reset_index(drop=True)
+        included_aclus = track_templates_obj.any_decoder_neuron_IDs
+        active_spikes_df = deepcopy(spikes_df_in)
+        if included_aclus is not None:
+            active_spikes_df = active_spikes_df.spikes.sliced_by_neuron_id(included_aclus)
+        spk_time_col: str = active_spikes_df.spikes.time_variable_name if ((active_spikes_df is not None) and (len(active_spikes_df) > 0) and hasattr(active_spikes_df, 'spikes')) else 't_rel_seconds'
+        if (active_spikes_df is None) or (len(active_spikes_df) < 1) or (spk_time_col not in active_spikes_df.columns) or ('aclu' not in active_spikes_df.columns):
+            unique_interval_df['n_unique_aclus'] = 0
+        else:
+            spk_t = pd.to_numeric(active_spikes_df[spk_time_col], errors='coerce').to_numpy(dtype=float)
+            spk_aclu = active_spikes_df['aclu'].to_numpy()
+            finite_spk_mask = np.isfinite(spk_t)
+            spk_t = spk_t[finite_spk_mask]
+            spk_aclu = spk_aclu[finite_spk_mask]
+            spk_order = np.argsort(spk_t, kind='mergesort')
+            spk_t = spk_t[spk_order]
+            spk_aclu = spk_aclu[spk_order]
+            starts_arr = unique_interval_df['start'].to_numpy(dtype=float)
+            stops_arr = unique_interval_df['stop'].to_numpy(dtype=float)
+            n_unique_aclus_arr = np.zeros((len(unique_interval_df),), dtype=int)
+            for i_interval, (st_i, en_i) in enumerate(zip(starts_arr, stops_arr)):
+                i0 = int(np.searchsorted(spk_t, float(st_i), side='left'))
+                i1 = int(np.searchsorted(spk_t, float(en_i), side='right'))
+                if i1 > i0:
+                    n_unique_aclus_arr[i_interval] = int(len(np.unique(spk_aclu[i0:i1])))
+            ## END for i_interval, (st_i, en_i) in enumerate(zip(starts_arr, stops_arr))...
+
+            unique_interval_df['n_unique_aclus'] = n_unique_aclus_arr
+
+        ## Optional min-unique-aclu filter (`None` => skip threshold; still attach n_unique_aclus):
+        if required_min_percentage_of_active_cells_val is None:
+            print('\tmin_num_unique_aclu_inclusions: skipped (required_min_percentage_of_active_cells=None)', flush=True)
+            filtered_unique_df: pd.DataFrame = unique_interval_df.copy()
+        else:
+            active_min_num_unique_aclu_inclusions_requirement: int = track_templates_obj.min_num_unique_aclu_inclusions_requirement(pipeline_obj, required_min_percentage_of_active_cells=float(required_min_percentage_of_active_cells_val))
+            print(f'\tmin_num_unique_aclu_inclusions: {active_min_num_unique_aclu_inclusions_requirement}', flush=True)
+            filtered_unique_df = unique_interval_df[unique_interval_df['n_unique_aclus'] >= int(active_min_num_unique_aclu_inclusions_requirement)].copy()
+        if len(filtered_unique_df) < 1:
+            return filtered_unique_df.reset_index(drop=True)
+
+        filtered_df: pd.DataFrame = out_df.merge(filtered_unique_df[['start', 'stop', 'n_unique_aclus']].drop_duplicates(subset=['start', 'stop'], keep='first'), on=['start', 'stop'], how='inner').reset_index(drop=True)
+        filtered_df['label'] = np.arange(len(filtered_df), dtype=np.int64)
+        return filtered_df
 
 
 
