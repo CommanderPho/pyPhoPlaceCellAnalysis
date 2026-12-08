@@ -3193,7 +3193,10 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
     theme_main_color: str = '#00C853'
     theme_secondary_colors: Tuple[str, ...] = ('#69F0AE', '#00E676', '#A5D6A7', '#81C784')
     
-    provided_params: Dict[str, Any] = {'enable_decoded_sequence_and_heuristics_curve': True, 'show_pre_merged_debug_sequences': False, 'show_heuristic_criteria_filter_epoch_inclusion_status': False} # , enable_actual_position_curve = False
+    provided_params: Dict[str, Any] = {
+        'enable_decoded_sequence_and_heuristics_curve': True, 'show_pre_merged_debug_sequences': False, 'show_heuristic_criteria_filter_epoch_inclusion_status': False,
+        'enable_heuristic_subsequence_debug_mode': False,
+    } # , enable_actual_position_curve = False
     provided_plots_data: Dict[str, Any] = {'decoded_sequence_and_heuristics_curves_data': None}
     provided_plots: Dict[str, Any] = {'decoded_sequence_and_heuristics_curves': {}}
     column_names: List[str] = [] ## #TODO 2024-11-25 13:57: - [ ] Need column names used by this data provider
@@ -3211,6 +3214,102 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
         """ListedColormap: main sequence first (#00C853), then lighter greens for secondary subsequences."""
         from matplotlib.colors import ListedColormap
         return ListedColormap([cls.theme_main_color, *cls.theme_secondary_colors], name='heuristic_sequence_greens')
+
+
+    @classmethod
+    def _format_subseq_heuristic_debug_label(cls, row_dict: Dict[str, Any]) -> str:
+        """Bare subsequence pair `(len_excluding_intrusions, track_coverage_score)` with no field names (precision=3)."""
+        with np.printoptions(precision=3, suppress=True, threshold=5):
+            def _fmt_value(v) -> str:
+                if v is None:
+                    return ''
+                try:
+                    if pd.isna(v):
+                        return ''
+                except Exception:
+                    pass
+                if isinstance(v, (int, np.integer)):
+                    return str(np.array([int(v)])).lstrip('[').rstrip(']')
+                if isinstance(v, (float, np.floating)):
+                    if not np.isfinite(float(v)):
+                        return ''
+                    return str(np.array([float(v)])).lstrip('[').rstrip(']')
+                return f'{v}'
+
+            len_txt: str = _fmt_value(row_dict.get('len_excluding_intrusions', None))
+            tcov_txt: str = _fmt_value(row_dict.get('track_coverage_score', None))
+            if (len(len_txt) < 1) and (len(tcov_txt) < 1):
+                return ''
+            if len(len_txt) < 1:
+                return tcov_txt
+            if len(tcov_txt) < 1:
+                return len_txt
+            return f'({len_txt}, {tcov_txt})'
+
+
+    @classmethod
+    def _remove_stored_epoch_artists(cls, stored) -> None:
+        """Best-effort remove of previously stored curve / debug-label artists for one epoch key."""
+        if stored is None:
+            return
+        artists_to_remove = []
+        if isinstance(stored, dict):
+            if ('curves' in stored) or ('debug_labels' in stored):
+                cls._remove_stored_epoch_artists(stored.get('curves', None))
+                for an_artist in (stored.get('debug_labels', None) or []):
+                    artists_to_remove.append(an_artist)
+                ## END for an_artist in (stored.get('debug_labels', None) or [])...
+
+                if stored.get('line', None) is not None:
+                    artists_to_remove.append(stored['line'])
+            else:
+                artists_to_remove = [v for v in stored.values() if v is not None]
+        elif hasattr(stored, 'plots'):
+            try:
+                nested = getattr(stored, 'plots', None)
+                if isinstance(nested, dict):
+                    artists_to_remove = [v for v in nested.values() if v is not None]
+                elif nested is not None:
+                    artists_to_remove = [nested]
+            except Exception:
+                artists_to_remove = []
+        elif hasattr(stored, 'remove'):
+            artists_to_remove = [stored]
+
+        for an_artist in artists_to_remove:
+            try:
+                if hasattr(an_artist, 'remove'):
+                    an_artist.remove()
+            except Exception:
+                pass
+        ## END for an_artist in artists_to_remove....
+
+
+    @classmethod
+    def _draw_subseq_heuristic_debug_labels(cls, curr_ax, partition_result, params: "VisualizationParameters") -> List:
+        """Tiny `(len_excluding_intrusions, track_coverage_score)` labels for every merged subsequence (no inclusion gates)."""
+        sub_df = getattr(partition_result, 'subsequences_df', None)
+        if (sub_df is None) or (int(len(sub_df)) < 1):
+            return []
+
+        debug_label_artists = []
+        for _, row in sub_df.iterrows():
+            len_ign = row['len_excluding_intrusions'] if ('len_excluding_intrusions' in row.index) else np.nan
+            tcov = row['track_coverage_score'] if ('track_coverage_score' in row.index) else np.nan
+            st_t = float(row['start_t']) if (('start_t' in row.index) and pd.notna(row['start_t'])) else np.nan
+            en_t = float(row['end_t']) if (('end_t' in row.index) and pd.notna(row['end_t'])) else np.nan
+            if (not np.isfinite(st_t)) or (not np.isfinite(en_t)) or (en_t <= st_t):
+                continue
+            mid_t: float = 0.5 * (st_t + en_t)
+            label_txt: str = cls._format_subseq_heuristic_debug_label({'len_excluding_intrusions': len_ign, 'track_coverage_score': tcov})
+            if len(label_txt) < 1:
+                continue
+            txt = curr_ax.annotate(label_txt, xy=(mid_t, 0.98), xycoords=('data', 'axes fraction'), ha='center', va='top', fontsize=5.25, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
+            txt.set_path_effects([patheffects.withStroke(linewidth=0.7, foreground='white', alpha=0.75)])
+            debug_label_artists.append(txt)
+        ## END for _, row in sub_df.iterrows()...
+
+        return debug_label_artists
 
     
     @classmethod
@@ -3322,6 +3421,7 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
         should_enable_plot: bool = params.enable_decoded_sequence_and_heuristics_curve
         # show_pre_merged_debug_sequences: bool = params.show_pre_merged_debug_sequences
         show_pre_merged_debug_sequences: bool = params.setdefault('show_pre_merged_debug_sequences', False)
+        enable_heuristic_subsequence_debug_mode: bool = bool(params.setdefault('enable_heuristic_subsequence_debug_mode', False))
 
 
         show_heuristic_criteria_filter_epoch_inclusion_status: bool = params.setdefault('show_heuristic_criteria_filter_epoch_inclusion_status', False)
@@ -3332,25 +3432,11 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
         if debug_print:
             print(f'{params.name}: _callback_update_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})\n\tdata_index_value: {data_index_value}')
     
-        extant_plots = plots[cls.plots_group_identifier_key].get(data_index_value, None)
-        # extant storage may be a MatplotlibRenderPlots, a dict with 'line', or missing
-        extant_line = None
-        if isinstance(extant_plots, dict):
-            extant_line = extant_plots.get('line', None)
-        # plot the radon transform line on the epoch:    
-        if (extant_line is not None):
-            # already exists, clear the existing ones. 
-            # Let's assume we want to remove the 'Quadratic' line (line2)
-            try:
-                extant_line.remove()
-            except Exception:
-                pass
-            extant_line = None
-            # Is .clear() needed? Why doesn't it remove the heatmap as well?
-            # curr_ax.clear()
-            pass
+        ## Clear any previously stored curves / debug labels for this epoch before redraw or disable:
+        cls._remove_stored_epoch_artists(plots[cls.plots_group_identifier_key].get(data_index_value, None))
 
         out = None  # initialized so disable / missing-partition paths never leave this unbound
+        debug_label_artists: List = []
 
         ## Plot the line plot. Could update this like I did for the text?        
         if should_enable_plot:
@@ -3368,7 +3454,11 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
                 
                 # Most likely position plots:
                 basic_linestyle = '-' # default
-                common_plot_time_bins_multiple_kwargs = dict(subsequence_line_color_alpha=0.95, arrow_alpha=0.4, enable_axes_formatting=False, defer_show=True, subsequence_cmap=cls.build_heuristic_subsequence_cmap()) | kwargs
+                active_subsequence_cmap = 'tab10' if enable_heuristic_subsequence_debug_mode else cls.build_heuristic_subsequence_cmap()
+                common_plot_time_bins_multiple_kwargs = dict(subsequence_line_color_alpha=0.95, arrow_alpha=0.4, enable_axes_formatting=False, defer_show=True, subsequence_cmap=active_subsequence_cmap, should_show_non_main_sequence_hlines=bool(enable_heuristic_subsequence_debug_mode)) | kwargs
+                if enable_heuristic_subsequence_debug_mode:
+                    common_plot_time_bins_multiple_kwargs['subsequence_cmap'] = 'tab10' ## force distinct colors after kwargs merge
+                    common_plot_time_bins_multiple_kwargs['should_show_non_main_sequence_hlines'] = True ## default plot_time_bins_multiple hides non-main subsequences
 
                 merged_debug_sequences_kwargs = dict(
                     sequence_position_hlines_kwargs=dict(linewidth=2, linestyle=basic_linestyle, zorder=5, alpha=1.0), # above heatmap/radon; below overlay labels (OverlayLabelsPaginatedPlotDataProvider.OVERLAY_LABEL_ZORDER)
@@ -3422,10 +3512,9 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
                                                                                          flat_time_window_centers=time_window_centers, flat_time_window_edges=time_window_edges, override_positions_list=merged_split_positions_arrays, 
                                                                                           **common_plot_time_bins_multiple_kwargs, **merged_debug_sequences_kwargs,                                                                                        
                                                                                            )
-                
 
-
-
+                if enable_heuristic_subsequence_debug_mode:
+                    debug_label_artists = cls._draw_subseq_heuristic_debug_labels(curr_ax, a_partition_result, params)
 
                 # if show_pre_merged_debug_sequences:
                     # Add the intermediate debug values to the axes
@@ -3451,34 +3540,12 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
 
 
         else:
-            ## Disable / remove path: best-effort clear of previously stored artists; never raise
-            stored = plots[cls.plots_group_identifier_key].get(data_index_value, None)
-            if stored is not None:
-                artists_to_remove = []
-                if isinstance(stored, dict):
-                    artists_to_remove = [v for v in stored.values() if v is not None]
-                elif hasattr(stored, 'plots'):
-                    # MatplotlibRenderPlots-like: attempt to walk nested artists
-                    try:
-                        nested = getattr(stored, 'plots', None)
-                        if isinstance(nested, dict):
-                            artists_to_remove = [v for v in nested.values() if v is not None]
-                        elif nested is not None:
-                            artists_to_remove = [nested]
-                    except Exception:
-                        artists_to_remove = []
-                for an_artist in artists_to_remove:
-                    try:
-                        if hasattr(an_artist, 'remove'):
-                            an_artist.remove()
-                    except Exception:
-                        pass
-                ## END for an_artist in artists_to_remove....
-
+            ## Disable / remove path: artists already cleared above; leave storage empty
             out = None
+            debug_label_artists = []
 
         # Store the plot objects for future updates:
-        plots[cls.plots_group_identifier_key][data_index_value] = out # {'line':most_likely_decoded_position_plot}
+        plots[cls.plots_group_identifier_key][data_index_value] = {'curves': out, 'debug_labels': debug_label_artists}
         
         if debug_print:
             print(f'\t success!')
