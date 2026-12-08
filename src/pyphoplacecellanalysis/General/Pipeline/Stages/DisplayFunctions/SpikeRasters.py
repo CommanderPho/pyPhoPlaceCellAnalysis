@@ -1477,7 +1477,7 @@ PairedSeparatelySortNeuronsResult = namedtuple(
 
 
 @function_attributes(short_name=None, tags=['sort', 'raster', 'sorting', 'important', 'visualization', 'order', 'neuron_ids'], input_requires=[], output_provides=[], uses=['DataSeriesColorHelpers.build_cell_colors', 'paired_incremental_sorting'], used_by=[], creation_date='2023-11-29 17:13', related_items=['paired_incremental_sort_neurons'])
-def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neuron_ids_dict_dict=None, sortable_values_list_dict=None):
+def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neuron_ids_dict_dict=None, sortable_values_list_dict=None, extra_neuron_ids_for_colormap=None):
     """ Given a set of decoders (or more generally placefields, ratemaps, or anything else with neuron_IDs and a property that can be sorted) return the iterative successive sort.
     
     History: Built from working `paired_incremental_sort_neurons` with an attempt to generalize for raster plotting.
@@ -1494,6 +1494,8 @@ def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neu
 
     sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts = paired_incremental_sort_neurons(decoders_dict=track_templates.get_decoders_dict(), included_any_context_neuron_ids=included_any_context_neuron_ids)
     sorted_pf_tuning_curves = [a_decoder.pf.ratemap.pdf_normalized_tuning_curves[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values())), :] for a_decoder, a_sort_helper_neuron_id_to_IDX_dict in zip(decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts)]
+
+    extra_neuron_ids_for_colormap: optional extra aclus (e.g. Pseudo2D-only) included in the shared unit colormap so downstream panels share one palette.
         
         
     """
@@ -1501,7 +1503,14 @@ def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neu
     # 2023-11-28 - New Sorting using `paired_individual_sorting`
     original_neuron_IDs_lists = [deepcopy(a_decoder.neuron_IDs) for a_decoder in decoders_dict.values()] # immutable, required to get proper original indicies after exclusions
     neuron_IDs_lists = [deepcopy(a_decoder.neuron_IDs) for a_decoder in decoders_dict.values()] # [A, B, C, D, ...]
-    unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps(neuron_IDs_lists)
+    color_map_neuron_IDs_lists = list(neuron_IDs_lists)
+    if extra_neuron_ids_for_colormap is not None:
+        _extra_ids = np.asarray(extra_neuron_ids_for_colormap, dtype=int)
+        if len(_extra_ids) > 0:
+            color_map_neuron_IDs_lists.append(_extra_ids)
+        ## END if len(_extra_ids) > 0...
+    ## END if extra_neuron_ids_for_colormap is not None...
+    unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps(color_map_neuron_IDs_lists)
     # `unit_colors_map` is main colors output
 
     if sortable_values_list_dict is None:

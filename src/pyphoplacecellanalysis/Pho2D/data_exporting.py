@@ -1175,6 +1175,75 @@ class PosteriorExporting:
     # Other/Testing                                                                                                        #
     # ==================================================================================================================== #
 
+    @function_attributes(short_name=None, tags=['export', 'raster', 'pseudo2D', 'image', 'pyqtgraph'], input_requires=[], output_provides=[], uses=['new_plot_raster_plot', 'export_pyqtgraph_plot', 'build_shared_sorted_neuron_color_maps'], used_by=['_perform_export_current_epoch_marginal_and_raster_images'], creation_date='2026-03-07 16:00', related_items=['RankOrderRastersDebugger.save_figure'])
+    @classmethod
+    def save_pseudo2D_decoder_raster_as_image(cls, pseudo2D_decoder: BasePositionDecoder, spikes_df: pd.DataFrame, epoch_t_start: float, epoch_t_stop: float, export_path: Path,
+                                               desired_width: int = 2048, desired_height: Optional[int] = None, filename: str = 'pseudo2D_raster.png', debug_print: bool = False, unit_colors_map: Optional[Dict]=None, **kwargs) -> Path:
+        """Save a peak-sorted spike raster for the merged Pseudo2D (`all_directional`) decoder as a PNG.
+
+        Uses the same PyQtGraph raster + `export_pyqtgraph_plot` path as the four 1D decoder rasters
+        (`RankOrderRastersDebugger.save_figure`), so title/grid/tick style match `{decoder}_raster.png`.
+
+        Uses `pseudo2D_decoder.neuron_IDs` (union across contexts) and spikes in `[epoch_t_start, epoch_t_stop]`.
+        Y-order: for each cell, take the track-x peak in the decoder band with the strongest peak
+        (max over the 4 context bands), then sort units by that peak x.
+        Prefer passing `unit_colors_map` from the live RankOrder widget so colors match the four 1D panels.
+
+        Returns
+        -------
+        Path
+            Absolute path to the written raster image (`pseudo2D_raster.png` by default).
+        """
+        import pyphoplacecellanalysis.External.pyqtgraph as pg
+        from pyphoplacecellanalysis.General.Mixins.ExportHelpers import export_pyqtgraph_plot
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.SpikeRasters import build_shared_sorted_neuron_color_maps, new_plot_raster_plot
+        from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
+
+        export_path = Path(export_path).resolve()
+        export_path.mkdir(parents=True, exist_ok=True)
+        out_path: Path = export_path.joinpath(filename).resolve()
+
+        sorted_ids = RankOrderRastersDebugger.compute_pseudo2D_peak_across_decoder_sorted_neuron_ids(pseudo2D_decoder)
+        n_cells: int = int(len(sorted_ids))
+        if n_cells == 0:
+            raise ValueError('pseudo2D_decoder has no neuron_IDs; cannot export Pseudo2D raster.')
+
+        if unit_colors_map is None:
+            unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps([sorted_ids])
+        else:
+            unit_colors_map = deepcopy(unit_colors_map)
+        ## END if unit_colors_map is None...
+        a_spikes_df = deepcopy(spikes_df).spikes.sliced_by_neuron_id(sorted_ids)
+        a_spikes_df = a_spikes_df.spikes.time_sliced(float(epoch_t_start), float(epoch_t_stop))
+        a_spikes_df, _neuron_id_to_new_IDX_map = a_spikes_df.spikes.rebuild_fragile_linear_neuron_IDXs()
+
+        raster_setup = new_plot_raster_plot(a_spikes_df, sorted_ids, unit_sort_order=np.arange(n_cells), unit_colors_list=deepcopy(unit_colors_map),
+                                            scatter_plot_kwargs=None, scatter_app_name='pho_pseudo2D_raster_export', defer_show=True, active_context=None, add_debug_header_label=False)
+        _app, _win, plots, _plots_data = raster_setup.app, raster_setup.win, raster_setup.plots, raster_setup.plots_data
+        a_root_plot = plots.root_plot
+        a_root_plot.setTitle(title='pseudo2D')
+        a_root_plot.setXRange(float(epoch_t_start), float(epoch_t_stop), padding=0.0)
+        a_root_plot.setYRange(-0.5, float(n_cells), padding=0.0)
+        ## Match RankOrderRastersDebugger.save_figure: hide tiny aclu y-tick labels for export
+        try:
+            a_root_plot.getAxis('left').setTicks([[], []])
+        except Exception:
+            pass
+
+        export_kwargs = dict(kwargs)
+        export_kwargs.setdefault('width', int(desired_width))
+        if desired_height is not None:
+            export_kwargs.setdefault('height', int(desired_height))
+        export_pyqtgraph_plot(a_root_plot, savepath=out_path, background=pg.mkColor(0, 0, 0, 0), **export_kwargs)
+        try:
+            _win.close()
+        except Exception:
+            pass
+        if debug_print:
+            print(f'saved Pseudo2D raster to: "{out_path.as_posix()}" (n_cells={n_cells})')
+        return out_path
+
+
     @function_attributes(short_name=None, tags=['export', 'images', 'marginals', 'testing'], input_requires=[], output_provides=[], uses=['.save_marginals_arrays_as_image'], used_by=['_perform_export_current_epoch_marginal_and_raster_images'], creation_date='2025-05-13 19:45', related_items=[])
     @classmethod
     def _test_export_marginals_for_figure(cls, directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, filtered_decoder_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult], clicked_epoch: NDArray, context_specific_root_export_path: Path, epoch_specific_folder: Path,
@@ -1318,11 +1387,16 @@ class PosteriorExporting:
     @function_attributes(short_name=None, tags=['marginal', 'export', 'figure-S2'], input_requires=[], output_provides=[], uses=['cls._test_export_marginals_for_figure'], used_by=[], creation_date='2024-09-06 00:00', related_items=[])
     @classmethod
     def _perform_export_current_epoch_marginal_and_raster_images(cls, _out_ripple_rasters: "RankOrderRastersDebugger", directional_merged_decoders_result, filtered_decoder_filter_epochs_decoder_result_dict, active_session_context, root_export_path: Path, epoch_id_identifier_str='lap',
-                                                                 desired_width = 2048, desired_height = 720, debug_print=False, **kwargs,
+                                                                 desired_width = 2048, desired_height = 720, debug_print=False, include_pseudo2D_raster: bool = True, **kwargs,
                                                                  ):
         """ Exports all rasters, marginals, and posteriors as images
 
         Called on `_out_ripple_rasters: RankOrderRastersDebugger`
+
+        include_pseudo2D_raster: when True (default), also writes `pseudo2D_raster.png` for
+        `directional_merged_decoders_result.all_directional_pf1D_Decoder` spikes and appends that
+        path after the four 1D raster paths in `_out_rasters_save_paths`. The 4-column merged stack
+        still uses only the first four rasters.
         
         Usage:        
             from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
@@ -1405,7 +1479,30 @@ class PosteriorExporting:
                                                                 #    height=desired_height,
                                                                 **kwargs,
                                                                 )
-        # _out_rasters_save_paths
+        # _out_rasters_save_paths — four 1D decoder rasters (+ pseudo2D if already docked in the widget)
+
+        _already_has_pseudo2D_raster: bool = any((Path(p).name == 'pseudo2D_raster.png') for p in _out_rasters_save_paths)
+        if include_pseudo2D_raster and (not _already_has_pseudo2D_raster):
+            ## Fallback when the live widget has no Pseudo2D dock: render a matching PNG via Agg/PyQt helper
+            pseudo2D_decoder = getattr(directional_merged_decoders_result, 'all_directional_pf1D_Decoder', None)
+            if pseudo2D_decoder is not None:
+                _unit_colors_map = getattr(getattr(_out_ripple_rasters, 'plots_data', None), 'unsorted_unit_colors_map', None)
+                _pseudo2D_raster_path = cls.save_pseudo2D_decoder_raster_as_image(
+                    pseudo2D_decoder=pseudo2D_decoder,
+                    spikes_df=_out_ripple_rasters.global_spikes_df,
+                    epoch_t_start=float(clicked_epoch[0]),
+                    epoch_t_stop=float(clicked_epoch[1]),
+                    export_path=a_specific_epoch_type_specific_folder,
+                    desired_width=desired_width,
+                    desired_height=desired_height,
+                    debug_print=debug_print,
+                    unit_colors_map=_unit_colors_map,
+                )
+                _out_rasters_save_paths.append(_pseudo2D_raster_path)
+            elif debug_print:
+                print('WARN: include_pseudo2D_raster=True but directional_merged_decoders_result.all_directional_pf1D_Decoder is None; skipping Pseudo2D raster.')
+            ## END if pseudo2D_decoder is not None...
+        ## END if include_pseudo2D_raster and (not _already_has_pseudo2D_raster)...
 
         # OUTPUTS: ripple_specific_folder, _out_rasters_save_paths
         out_image_save_tuple_dict = cls._test_export_marginals_for_figure(directional_merged_decoders_result=directional_merged_decoders_result,
@@ -1417,9 +1514,11 @@ class PosteriorExporting:
         # out_image_save_tuple_dict
 
         ## INPUTS: _out_rasters_save_paths, out_image_save_tuple_dict[-1]
+        ## Keep 4-column stack on the four 1D rasters only (Pseudo2D path may be appended at index 4).
+        _one_d_raster_paths = list(_out_rasters_save_paths)[:4]
 
         # Open the images
-        _raster_imgs = [Image.open(i) for i in _out_rasters_save_paths]
+        _raster_imgs = [Image.open(i) for i in _one_d_raster_paths]
         # Open the images
         _posterior_imgs = [Image.open(i) for i in list(out_image_save_tuple_dict[-1].values())]
             
@@ -1430,7 +1529,7 @@ class PosteriorExporting:
         # _out_all_decoders_posteriors_and_rasters_stack_image = horizontal_image_stack([vertical_image_stack([a_posterior_img, a_raster_img], padding=0, v_overlap=a_posterior_img.size[-1]) for a_raster_img, a_posterior_img in zip(_raster_imgs, _posterior_imgs)], padding=5) # posterior is inset to the top of the raster (raster image is taller).
 
         ## Save merged image:
-        merged_img_save_path = _out_rasters_save_paths[0].parent.resolve().joinpath(f'all_decoders_posteriors_and_rasters_stack_image.png').resolve()
+        merged_img_save_path = _one_d_raster_paths[0].parent.resolve().joinpath(f'all_decoders_posteriors_and_rasters_stack_image.png').resolve()
         _out_all_decoders_posteriors_and_rasters_stack_image.save(merged_img_save_path) # Save image to file
         print(f'saved image to: "{merged_img_save_path.as_posix()}"')
         # _out_save_tuples.append((_out_all_decoders_posteriors_and_rasters_stack_image, _sub_img_path))

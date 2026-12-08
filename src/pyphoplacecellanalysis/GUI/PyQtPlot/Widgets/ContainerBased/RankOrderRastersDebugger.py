@@ -75,7 +75,7 @@ class RankOrderRastersDebugger:
     # Examples ___________________________________________________________________________________________________________ #
     from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
 
-    _out = RankOrderRastersDebugger.init_rank_order_debugger(global_spikes_df, active_epochs_df, track_templates, RL_active_epoch_selected_spikes_fragile_linear_neuron_IDX_dict, LR_active_epoch_selected_spikes_fragile_linear_neuron_IDX_dict)
+    _out = RankOrderRastersDebugger.init_rank_order_debugger(global_spikes_df, active_epochs_df, track_templates, rank_order_results, RL_active_epoch_selected_spikes_fragile_linear_neuron_IDX_dict, LR_active_epoch_selected_spikes_fragile_linear_neuron_IDX_dict)
 
     # Example 1 __________________________________________________________________________________________________________ #
     from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
@@ -288,8 +288,18 @@ class RankOrderRastersDebugger:
 
         name:str = 'RankOrderRastersDebugger'
 
+        ## Optional Pseudo2D / extra aclus for a shared unit colormap with later add_pseudo2D_spikes_raster:
+        extra_neuron_ids_for_colormap = param_kwargs.pop('extra_neuron_ids_for_colormap', None)
+        pseudo2D_decoder = param_kwargs.pop('pseudo2D_decoder', None)
+        if (extra_neuron_ids_for_colormap is None) and (pseudo2D_decoder is not None):
+            _pseudo_ids = getattr(pseudo2D_decoder, 'neuron_IDs', None)
+            if _pseudo_ids is not None:
+                extra_neuron_ids_for_colormap = np.asarray(_pseudo_ids, dtype=int)
+            ## END if _pseudo_ids is not None...
+        ## END if (extra_neuron_ids_for_colormap is None) and (pseudo2D_decoder is not None)...
+
         ## 2023-11-30 - Newest Version using separate rasters:
-        _obj.plots_data, _obj.plots = cls._build_internal_raster_plots(_obj.global_spikes_df, _obj.active_epochs_df, _obj.track_templates, debug_print=True)
+        _obj.plots_data, _obj.plots = cls._build_internal_raster_plots(_obj.global_spikes_df, _obj.active_epochs_df, _obj.track_templates, debug_print=True, extra_neuron_ids_for_colormap=extra_neuron_ids_for_colormap)
         #TODO 2023-11-30 15:14: - [ ] Unpacking and putting in docks and such not yet finished. Update functions would need to be done separately.
         rasters_display_outputs = _obj.plots.rasters_display_outputs
         all_apps = {a_decoder_name:a_raster_setup_tuple.app for a_decoder_name, a_raster_setup_tuple in rasters_display_outputs.items()}
@@ -468,16 +478,21 @@ class RankOrderRastersDebugger:
 
         try:
             ctrl_widgets_dict = _obj.ui
-            ctrl_widgets_dict['models_dict']['combined_epoch_stats'] = SimplePandasModel(_obj.combined_epoch_stats_df.copy())
-            # Create and associate view with model
-            ctrl_widgets_dict['views_dict']['combined_epoch_stats'].setModel(ctrl_widgets_dict['models_dict']['combined_epoch_stats'])
+            if _obj.combined_epoch_stats_df is None:
+                print('WARN: combined_epoch_stats_df is None (rank_order_results not provided); skipping combined-epoch stats table.')
+            else:
+                ctrl_widgets_dict['models_dict']['combined_epoch_stats'] = SimplePandasModel(_obj.combined_epoch_stats_df.copy())
+                # Create and associate view with model
+                ctrl_widgets_dict['views_dict']['combined_epoch_stats'].setModel(ctrl_widgets_dict['models_dict']['combined_epoch_stats'])
+            ## END if _obj.combined_epoch_stats_df is None / else...
 
         except AttributeError as e:
             # AttributeError: 'NoneType' object has no attribute 'ripple_combined_epoch_stats_df'
-            print(f'WARNING: {e}')
+            print(f'WARN: combined_epoch_stats table unavailable: {e}')
 
         except Exception as e:
             raise e
+
 
         
 
@@ -588,6 +603,11 @@ class RankOrderRastersDebugger:
     def on_update_active_epoch(self, an_epoch_idx: int, an_epoch):
         """ captures: LR_on_update_active_epoch, RL_on_update_active_epoch """
         self.plots_data.on_update_active_epoch(an_epoch_idx, an_epoch=an_epoch)
+        ## Also sync any panels registered after init (e.g. Pseudo2D) — the stored plots_data callback only closes over the original four:
+        for a_decoder_name, a_root_plot in self.plots.root_plots.items():
+            a_root_plot.setXRange(an_epoch.start, an_epoch.stop)
+            a_root_plot.setAutoPan(False)
+        ## END for a_decoder_name, a_root_plot in self.plots.root_plots.items()...
         # Update window titles:
         an_epoch_string: str = f'idx: {an_epoch.Index}, t: {an_epoch.start:0.2f}, {an_epoch.stop:0.2f}, lbl: {str(an_epoch.label)}'
 
@@ -596,6 +616,7 @@ class RankOrderRastersDebugger:
             a_dock_widget = self.plots.dock_widgets[a_decoder_name]
             a_dock_widget[1].setTitle(f'{a_decoder_name} - epoch_IDX: {int(an_epoch_idx)} - epoch: {an_epoch_string}')
             a_win.setWindowTitle(f'{a_decoder_name} - epoch_IDX: {int(an_epoch_idx)} - epoch: {an_epoch_string}')
+        ## END for i, (a_decoder_name, a_win) in enumerate(self.plots.all_windows.items())...
 
         self.update_cell_y_labels()
 
@@ -794,10 +815,148 @@ class RankOrderRastersDebugger:
         found_dock_Dock.setVisible(is_visible)
 
 
+    @classmethod
+    def compute_pseudo2D_peak_across_decoder_sorted_neuron_ids(cls, pseudo2D_decoder) -> NDArray:
+        """Sort merged Pseudo2D decoder units by peak track-x in the strongest of the 4 context bands."""
+        dec_ids = np.asarray(getattr(pseudo2D_decoder, 'neuron_IDs', None), dtype=int)
+        n_cells: int = int(len(dec_ids))
+        if n_cells == 0:
+            return np.zeros((0,), dtype=int)
+        ratemap = pseudo2D_decoder.pf.ratemap
+        tc = np.asarray(getattr(ratemap, 'pdf_normalized_tuning_curves', None), dtype=float)
+        if (tc is None) or (tc.size == 0) or (tc.ndim < 2):
+            tc = np.asarray(ratemap.tuning_curves, dtype=float)
+        xbin_centers = np.asarray(ratemap.xbin_centers, dtype=float)
+        if tc.ndim == 2:
+            peak_x_bins = np.nanargmax(tc, axis=1)
+        elif tc.ndim == 3:
+            peak_height_per_decoder = np.nanmax(tc, axis=1) # (n_cells, n_ctx)
+            best_dec = np.nanargmax(peak_height_per_decoder, axis=1)
+            cell_idx = np.arange(n_cells)
+            peak_x_bins = np.nanargmax(tc[cell_idx, :, best_dec], axis=1)
+        else:
+            n_x: int = int(len(xbin_centers))
+            flat_peak = np.nanargmax(tc.reshape(n_cells, -1), axis=1)
+            peak_x_bins = np.mod(flat_peak, n_x)
+        ## END if tc.ndim == 2 / elif / else...
+        peak_x_pos = xbin_centers[np.clip(peak_x_bins, 0, len(xbin_centers) - 1)]
+        return dec_ids[np.argsort(peak_x_pos, kind='mergesort')]
+
+
+    @function_attributes(short_name=None, tags=['pseudo2D', 'raster', 'dock', 'shared-colormap'], input_requires=[], output_provides=[], uses=['new_plot_raster_plot', 'compute_pseudo2D_peak_across_decoder_sorted_neuron_ids'], used_by=['PhoPaginatedMultiDecoderDecodedEpochsWindow.build_attached_raster_viewer_widget'], creation_date='2026-03-07 16:30', related_items=[])
+    def add_pseudo2D_spikes_raster(self, pseudo2D_decoder, dock_add_location: Optional[List] = None, decoder_name: str = 'pseudo2D') -> str:
+        """Add a 5th spikes-raster dock for the merged Pseudo2D decoder beside the four 1D panels.
+
+        Unit colors reuse `plots_data.unsorted_unit_colors_map` (same palette as the four 1D decoders).
+        Any Pseudo2D-only aclus missing from that map are appended via `build_shared_sorted_neuron_color_maps`
+        over the union so shared cells keep identical colors.
+
+        Registers the panel into `main_plot_identifiers_list` / `all_windows` / `all_separate_plots` / dock dicts
+        so epoch X-range updates and tick overlays apply automatically.
+        """
+        from pyphoplacecellanalysis.GUI.PyQtPlot.DockingWidgets.DynamicDockDisplayAreaContent import CustomDockDisplayConfig, get_utility_dock_colors
+
+        if decoder_name in self.plots_data.main_plot_identifiers_list:
+            print(f'WARN: add_pseudo2D_spikes_raster: "{decoder_name}" already present; skipping.')
+            return decoder_name
+
+        sorted_ids = self.compute_pseudo2D_peak_across_decoder_sorted_neuron_ids(pseudo2D_decoder)
+        n_cells: int = int(len(sorted_ids))
+        if n_cells == 0:
+            raise ValueError('pseudo2D_decoder has no neuron_IDs; cannot add Pseudo2D spikes raster.')
+
+        ## Shared colormap with the four 1D decoders (append-only for any Pseudo2D-only aclus still missing):
+        unit_colors_map = deepcopy(getattr(self.plots_data, 'unsorted_unit_colors_map', None) or {})
+        missing_ids = [int(a) for a in sorted_ids if int(a) not in unit_colors_map]
+        if len(missing_ids) > 0:
+            from pyphoplacecellanalysis.General.Mixins.DataSeriesColorHelpers import DataSeriesColorHelpers
+            n_existing: int = int(len(unit_colors_map))
+            n_total: int = int(n_existing + len(missing_ids))
+            _neuron_qcolors_list, _neuron_colors_ndarray = DataSeriesColorHelpers.build_cell_colors(n_total, colormap_name='PAL-relaxed_bright', colormap_source=None, return_255_array=True)
+            for i, aclu_id in enumerate(missing_ids):
+                unit_colors_map[int(aclu_id)] = _neuron_qcolors_list[n_existing + i]
+            ## END for i, aclu_id in enumerate(missing_ids)...
+            self.plots_data.unsorted_unit_colors_map = unit_colors_map
+            print(f'WARN: add_pseudo2D_spikes_raster appended {len(missing_ids)} Pseudo2D-only colors (pass pseudo2D_decoder into init for a full shared palette).')
+        ## END if len(missing_ids) > 0...
+
+        a_spikes_df = deepcopy(self.global_spikes_df).spikes.sliced_by_neuron_id(sorted_ids)
+        a_spikes_df, _neuron_id_to_new_IDX_map = a_spikes_df.spikes.rebuild_fragile_linear_neuron_IDXs()
+
+        raster_setup = new_plot_raster_plot(a_spikes_df, sorted_ids, unit_sort_order=np.arange(n_cells), unit_colors_list=deepcopy(unit_colors_map),
+                                            scatter_plot_kwargs=None, scatter_app_name=f'pho_directional_laps_rasters_{decoder_name}', defer_show=True, active_context=None, add_debug_header_label=False)
+        a_win = raster_setup.win
+        a_plots = raster_setup.plots
+        a_plots_data = raster_setup.plots_data
+        a_root_plot = a_plots.root_plot
+        a_root_plot.setTitle(title=decoder_name)
+        a_root_plot.hideAxis('left')
+        a_root_plot.setYRange(-0.5, float(n_cells), padding=0.0)
+        try:
+            a_root_plot.getAxis('left').setTicks([])
+            a_root_plot.getAxis('left').setStyle(showValues=False)
+        except Exception:
+            pass
+
+        if dock_add_location is None:
+            dock_add_location = ['right']
+        dock_config = CustomDockDisplayConfig(custom_get_colors_callback_fn=get_utility_dock_colors, showCloseButton=False)
+        dock_widget_tuple = self.root_dockAreaWindow.add_display_dock(identifier=decoder_name, widget=a_win, dockSize=(300, 600), dockAddLocationOpts=dock_add_location, display_config=dock_config, autoOrientation=False)
+
+        ## Register so epoch sync / tick overlays / save_figure include this panel:
+        self.plots_data.main_plot_identifiers_list.append(decoder_name)
+        self.plots.apps[decoder_name] = raster_setup.app
+        self.plots.all_windows[decoder_name] = a_win
+        self.plots.all_separate_plots[decoder_name] = a_plots
+        self.plots.root_plots[decoder_name] = a_root_plot
+        self.plots.grids[decoder_name] = getattr(a_plots, 'grid', None)
+        self.plots.scatter_plots[decoder_name] = getattr(a_plots, 'scatter_plot', None)
+        if hasattr(self.plots, 'debug_header_labels') and (self.plots.debug_header_labels is not None):
+            self.plots.debug_header_labels[decoder_name] = getattr(a_plots, 'debug_header_label', None)
+        self.plots.dock_widgets[decoder_name] = dock_widget_tuple
+        self.ui.dock_configs[decoder_name] = dock_config
+
+        if hasattr(self.plots_data, 'seperate_new_sorted_rasters_dict') and (self.plots_data.seperate_new_sorted_rasters_dict is not None):
+            self.plots_data.seperate_new_sorted_rasters_dict[decoder_name] = getattr(a_plots_data, 'new_sorted_raster', None)
+        if hasattr(self.plots_data, 'seperate_spikes_dfs_dict') and (self.plots_data.seperate_spikes_dfs_dict is not None):
+            self.plots_data.seperate_spikes_dfs_dict[decoder_name] = getattr(a_plots_data, 'spikes_df', None)
+        if hasattr(self.plots_data, 'seperate_all_spots_dict') and (self.plots_data.seperate_all_spots_dict is not None):
+            self.plots_data.seperate_all_spots_dict[decoder_name] = getattr(a_plots_data, 'all_spots', None)
+
+        ## Sync X-range BEFORE building labels — TextItems are placed at viewRange x2 in data coords; building them on the full-session range then zooming leaves them off-screen.
+        try:
+            ep = self.active_epoch_tuple
+            a_root_plot.setXRange(float(ep.start), float(ep.stop), padding=0.0)
+            a_root_plot.setAutoPan(False)
+        except Exception:
+            pass
+
+        ## Cell y-labels are built at init for the four 1D panels only; build them here for the late-added Pseudo2D dock:
+        new_sorted_raster = getattr(a_plots_data, 'new_sorted_raster', None)
+        if new_sorted_raster is not None:
+            if getattr(self.plots, 'text_items_dict', None) is None:
+                self.plots.text_items_dict = {}
+            aclu_y_values_dict = {int(aclu): float(new_sorted_raster.neuron_y_pos[aclu]) for aclu in new_sorted_raster.neuron_IDs}
+            a_decoder_color_map = {int(k): v for k, v in deepcopy(new_sorted_raster.neuron_colors).items()}
+            self.plots.text_items_dict[a_root_plot] = self._build_neuron_y_labels(a_root_plot, a_decoder_color_map, aclu_y_values_dict)
+            ## Pin labels to the post-zoom right edge (do not rely on full update_cell_y_labels, which can fail before Pseudo2D is fully wired):
+            [[_x1, x2], [_y1, _y2]] = a_root_plot.getViewBox().viewRange()
+            for aclu, text in self.plots.text_items_dict[a_root_plot].items():
+                text.setPos(float(x2), aclu_y_values_dict[int(aclu)])
+                text.setZValue(1000)
+            ## END for aclu, text in self.plots.text_items_dict[a_root_plot].items()...
+            print(f'\t built {len(self.plots.text_items_dict[a_root_plot])} Pseudo2D cell y-labels.')
+        else:
+            print('WARN: add_pseudo2D_spikes_raster: new_sorted_raster is None; cannot build cell y-labels.')
+        ## END if new_sorted_raster is not None / else...
+
+        print(f'added Pseudo2D spikes raster dock "{decoder_name}" (n_cells={n_cells}, shared colormap with 1D panels).')
+        return decoder_name
+
 
     @function_attributes(short_name=None, tags=['export', 'raster', 'pyqtgraph'], input_requires=[], output_provides=[], uses=['export_pyqtgraph_plot'], used_by=[], creation_date='2025-05-29 20:18', related_items=[])
     def save_figure(self, export_path: Path, export_topmost_scene_element:bool=False, include_aclu_labels: bool=False, **kwargs):
-        """ Exports all four rasters to a specified file path
+        """ Exports all raster panels (four 1D + optional Pseudo2D) to `{decoder}_raster.png`
         
         _out_rank_order_event_raster_debugger.save_figure(export_path=export_path)
         
@@ -812,7 +971,14 @@ class RankOrderRastersDebugger:
         root_plots_dict['long_LR'].setYRange(-0.5, float(self.max_n_neurons))
 
         for a_decoder, a_plot in root_plots_dict.items():
-            a_plot.setYRange(-0.5, float(self.max_n_neurons))
+            n_y: float = float(self.max_n_neurons)
+            if (a_decoder == 'pseudo2D') and hasattr(self.plots_data, 'seperate_new_sorted_rasters_dict') and (self.plots_data.seperate_new_sorted_rasters_dict is not None):
+                a_sorted_raster = self.plots_data.seperate_new_sorted_rasters_dict.get(a_decoder, None)
+                if (a_sorted_raster is not None) and (getattr(a_sorted_raster, 'neuron_IDs', None) is not None):
+                    n_y = float(len(a_sorted_raster.neuron_IDs))
+                ## END if (a_sorted_raster is not None)...
+            ## END if (a_decoder == 'pseudo2D')...
+            a_plot.setYRange(-0.5, n_y)
             if export_topmost_scene_element:
                 a_plot = a_plot.parentItem()
             self.get_epoch_active_aclus()
@@ -823,6 +989,7 @@ class RankOrderRastersDebugger:
             out_path = export_path.joinpath(f'{a_decoder}_raster.png').resolve()
             export_pyqtgraph_plot(a_plot, savepath=out_path, background=pg.mkColor(0, 0, 0, 0), **kwargs)
             save_paths.append(out_path)
+        ## END for a_decoder, a_plot in root_plots_dict.items()...
     
         return save_paths
 
@@ -895,11 +1062,13 @@ class RankOrderRastersDebugger:
 
         _out_text_items = {}
         for cell_i, (aclu, a_color_vector) in enumerate(a_decoder_color_map.items()):
+            aclu_int: int = int(aclu)
             # anchor=(1,0) specifies the item's upper-right corner is what setPos specifies. We switch to right vs. left so that they are all aligned appropriately.
             # anchor=(1,0.5) should be its upper-middle point.
-            text = pg.TextItem(f"{int(aclu)}", color=pg.mkColor(a_color_vector), anchor=(1,0.5)) # , angle=15
+            text = pg.TextItem(f"{aclu_int}", color=pg.mkColor(a_color_vector), anchor=(1,0.5)) # , angle=15
             # text.setPos(x2, (cell_i+1)) # the + 1 is because the rows are seemingly 1-indexed?
-            text.setPos(x2, aclu_y_values_dict[aclu]) # the x2 part indicates that we want it aligned to the end of the window (the right-hand-side)
+            text.setPos(x2, aclu_y_values_dict[aclu_int]) # the x2 part indicates that we want it aligned to the end of the window (the right-hand-side)
+            text.setZValue(1000)
 
             # # Function to handle click event
             # def on_text_item_clicked(evt):
@@ -930,7 +1099,8 @@ class RankOrderRastersDebugger:
             # text.setParentItem(a_plot_item)
             # text.anchor(itemPos=(1,0), parentPos=(1,0), offset=(-10,(1*(cell_i+1))))
 
-            _out_text_items[aclu] = text
+            _out_text_items[aclu_int] = text
+        ## END for cell_i, (aclu, a_color_vector) in enumerate(a_decoder_color_map.items())...
 
         return _out_text_items
 
@@ -961,26 +1131,33 @@ class RankOrderRastersDebugger:
     def update_cell_y_labels(self):
         """ called whenever the window scrolls or changes to reposition the y-axis labels created with self._build_cell_y_labels """
         # Adjust based on the whether the aclu is active or not:
-        curr_active_aclus = self.get_epoch_active_aclus()
+        curr_active_aclus = np.asarray(self.get_epoch_active_aclus(), dtype=int)
         emphasis_state = SpikeEmphasisState.Default
+        if getattr(self.plots, 'text_items_dict', None) is None:
+            return
 
         for _active_plot_identifier, new_sorted_raster in self.plots_data.seperate_new_sorted_rasters_dict.items():
-            aclu_y_values_dict = {int(aclu):new_sorted_raster.neuron_y_pos[aclu] for aclu in new_sorted_raster.neuron_IDs}
-            a_plot_item = self.plots.root_plots[_active_plot_identifier]
-            # f"{int(aclu)}"
-            a_decoder_color_map = deepcopy(new_sorted_raster.neuron_colors)
-            # get the labels to update:
-            _out_text_items = self.plots.text_items_dict[a_plot_item]
+            if new_sorted_raster is None:
+                continue
+            a_plot_item = self.plots.root_plots.get(_active_plot_identifier, None)
+            if a_plot_item is None:
+                continue
+            _out_text_items = self.plots.text_items_dict.get(a_plot_item, None)
+            if _out_text_items is None:
+                continue # e.g. panel registered before labels were built
+            aclu_y_values_dict = {int(aclu): float(new_sorted_raster.neuron_y_pos[aclu]) for aclu in new_sorted_raster.neuron_IDs}
+            a_decoder_color_map = {int(k): v for k, v in deepcopy(new_sorted_raster.neuron_colors).items()}
 
             ## Perform the update:
             [[x1, x2], [y1, y2]] = a_plot_item.getViewBox().viewRange() # get the x-axis range
             # print(f'bounds: [[x1:{x1}, x2:{x2}], [y1:{y1}, y2:{y2}]]')
             for cell_i, (aclu, text) in enumerate(_out_text_items.items()):
+                aclu_int: int = int(aclu)
                 # print(f'aclu_y_values_dict[aclu={aclu}]: {aclu_y_values_dict[aclu]}')
-                text.setPos(x2, aclu_y_values_dict[aclu])
-                is_aclu_active: bool = aclu in curr_active_aclus
+                text.setPos(float(x2), aclu_y_values_dict[aclu_int])
+                is_aclu_active: bool = aclu_int in curr_active_aclus
                 if is_aclu_active:
-                    active_color = pg.mkColor(a_decoder_color_map[aclu])
+                    active_color = pg.mkColor(a_decoder_color_map[aclu_int])
                     active_color.setAlphaF(0.95)
                     text.setColor(active_color)
                     # text.setOpacity(0.95/255.)
@@ -990,6 +1167,8 @@ class RankOrderRastersDebugger:
                     text.setColor(inactive_color) # dark grey (inactive)
                     # text.setOpacity(0.5/255.)
                 # text.setVisible(is_aclu_active)
+            ## END for cell_i, (aclu, text) in enumerate(_out_text_items.items())...
+        ## END for _active_plot_identifier, new_sorted_raster in self.plots_data.seperate_new_sorted_rasters_dict.items()...
 
 
     def set_all_cell_y_labels_visibility(self, desired_is_visible: bool=True):
@@ -1046,15 +1225,23 @@ class RankOrderRastersDebugger:
         # track_templates.shared_LR_aclus_only_neuron_IDs
 
         figure_name: str = kwargs.pop('figure_name', 'rasters debugger')
+        extra_neuron_ids_for_colormap = kwargs.pop('extra_neuron_ids_for_colormap', None)
 
         decoders_dict = track_templates.get_decoders_dict() # decoders_dict = {'long_LR': track_templates.long_LR_decoder, 'long_RL': track_templates.long_RL_decoder, 'short_LR': track_templates.short_LR_decoder, 'short_RL': track_templates.short_RL_decoder, }
 
         neuron_IDs_lists = [deepcopy(a_decoder.neuron_IDs) for a_decoder in decoders_dict.values()] # [A, B, C, D, ...]
+        color_map_neuron_IDs_lists = list(neuron_IDs_lists)
+        if extra_neuron_ids_for_colormap is not None:
+            _extra_ids = np.asarray(extra_neuron_ids_for_colormap, dtype=int)
+            if len(_extra_ids) > 0:
+                color_map_neuron_IDs_lists.append(_extra_ids)
+            ## END if len(_extra_ids) > 0...
+        ## END if extra_neuron_ids_for_colormap is not None...
         # _unit_qcolors_map, unit_colors_map = build_shared_sorted_neuron_color_maps(neuron_IDs_lists)
-        unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps(neuron_IDs_lists)
+        unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps(color_map_neuron_IDs_lists)
         # `unit_colors_map` is main colors output
 
-        included_neuron_ids = np.array(list(unit_colors_map.keys())) # one list for all decoders
+        included_neuron_ids = np.array(list(unit_colors_map.keys())) # one list for all decoders (+ optional Pseudo2D extras)
         n_neurons = len(included_neuron_ids)
 
         print(f'included_neuron_ids: {included_neuron_ids}, n_neurons: {n_neurons}')
@@ -1080,7 +1267,7 @@ class RankOrderRastersDebugger:
         # INDIVIDUAL SORTING for each raster:
         # sortable_values_list_dict = {k:deepcopy(np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1)) for k, a_decoder in decoders_dict.items()} # tuning_curve peak location
         sortable_values_list_dict = {k:deepcopy(a_decoder.pf.peak_tuning_curve_center_of_masses) for k, a_decoder in decoders_dict.items()} # tuning_curve CoM location
-        sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts, (unsorted_original_neuron_IDs_lists, unsorted_neuron_IDs_lists, unsorted_sortable_values_lists, unsorted_unit_colors_map) = paired_separately_sort_neurons(decoders_dict, included_any_context_neuron_ids_dict, sortable_values_list_dict=sortable_values_list_dict)
+        sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts, (unsorted_original_neuron_IDs_lists, unsorted_neuron_IDs_lists, unsorted_sortable_values_lists, unsorted_unit_colors_map) = paired_separately_sort_neurons(decoders_dict, included_any_context_neuron_ids_dict, sortable_values_list_dict=sortable_values_list_dict, extra_neuron_ids_for_colormap=extra_neuron_ids_for_colormap)
 
         _out_data = RenderPlotsData(name=figure_name, spikes_df=spikes_df, unit_sort_orders_dict=None, included_any_context_neuron_ids_dict=included_any_context_neuron_ids_dict,
                                     sorted_neuron_IDs_lists=None, sort_helper_neuron_id_to_neuron_colors_dicts=None, sort_helper_neuron_id_to_sort_IDX_dicts=None,

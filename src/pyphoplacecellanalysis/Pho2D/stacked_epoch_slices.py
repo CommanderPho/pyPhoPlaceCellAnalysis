@@ -3032,20 +3032,33 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
                 a_pagination_controller.params.on_middle_click_item_callbacks.pop('copy_epoch_times_to_clipboard_callback', None)
 
     @function_attributes(short_name=None, tags=['spike_raster', 'attached'], input_requires=[], output_provides=[], uses=['_build_attached_raster_viewer', '_apply_xticks_to_pyqtgraph_plotitem'], used_by=[], creation_date='2024-09-25 15:50', related_items=[])
-    def build_attached_raster_viewer_widget(self, track_templates, active_spikes_df: pd.DataFrame, filtered_epochs_df: pd.DataFrame,  enable_adding_to_embedded_dockarea: bool=True) -> Tuple["RankOrderRastersDebugger", Callable]:
+    def build_attached_raster_viewer_widget(self, track_templates, active_spikes_df: pd.DataFrame, filtered_epochs_df: pd.DataFrame, enable_adding_to_embedded_dockarea: bool=True,
+                                            include_pseudo2D_raster: bool = True, pseudo2D_decoder=None) -> Tuple["RankOrderRastersDebugger", Callable]:
         """ Plots a synchronized raster_viewer_widget for the epochs in 
         Usage:
             from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
             
             __out_ripple_rasters, update_attached_raster_viewer_epoch_callback = paginated_multi_decoder_decoded_epochs_window.build_attached_raster_viewer_widget(track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_epochs_df=long_like_during_post_delta_only_filter_epochs_df) # Long-like-during-post-delta
 
+        include_pseudo2D_raster: when True (default), adds a 5th spikes-raster dock for the merged Pseudo2D decoder
+        (`pseudo2D_decoder` or `DirectionalMergedDecoders.all_directional_pf1D_Decoder`), sharing the 1D unit colormap.
         """
         from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
         from pyphocorehelpers.gui.Qt.widget_positioning_helpers import WidgetPositioningHelpers, DesiredWidgetLocation, WidgetGeometryInfo
 
         print(f'Middle-click any epoch to adjust the Attached Raster Window to that epoch.')
         
-        _out_ripple_rasters: RankOrderRastersDebugger = _build_attached_raster_viewer(self, track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_ripple_simple_pf_pearson_merged_df=filtered_epochs_df)
+        _out_ripple_rasters: RankOrderRastersDebugger = _build_attached_raster_viewer(self, track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_ripple_simple_pf_pearson_merged_df=filtered_epochs_df,
+                                                                                     pseudo2D_decoder=(pseudo2D_decoder if include_pseudo2D_raster else None))
+
+        if include_pseudo2D_raster:
+            if pseudo2D_decoder is not None:
+                _out_ripple_rasters.add_pseudo2D_spikes_raster(pseudo2D_decoder=pseudo2D_decoder)
+            else:
+                print('WARN: include_pseudo2D_raster=True but pseudo2D_decoder is None; pass DirectionalMergedDecoders.all_directional_pf1D_Decoder.')
+            ## END if pseudo2D_decoder is not None...
+        ## END if include_pseudo2D_raster...
+
 
 
         ## Get the time bin within the clicked epoch
@@ -3398,8 +3411,10 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
 
 
     @function_attributes(short_name=None, tags=['export', 'image', 'marginal'], input_requires=[], output_provides=[], uses=['PosteriorExporting._perform_export_current_epoch_marginal_and_raster_images'], used_by=['cls.export_all_epochs_to_images'], creation_date='2024-10-09 16:29', related_items=[])
-    def export_current_epoch_marginal_and_raster_images(self, directional_merged_decoders_result, root_export_path: Path, active_context: Optional[IdentifyingContext]=None):
+    def export_current_epoch_marginal_and_raster_images(self, directional_merged_decoders_result, root_export_path: Path, active_context: Optional[IdentifyingContext]=None, include_pseudo2D_raster: bool = True, **kwargs):
         """ Export Marginal Pseudo2D posteriors and rasters for middle-clicked epochs
+
+        include_pseudo2D_raster: when True (default), also writes `pseudo2D_raster.png` for the merged all_directional decoder.
         
 
         Usage:        
@@ -3438,6 +3453,8 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
             filtered_decoder_filter_epochs_decoder_result_dict=self.decoder_filter_epochs_decoder_result_dict, epoch_id_identifier_str=epoch_id_identifier_str,
             active_session_context=active_context, 
             root_export_path = root_export_path,
+            include_pseudo2D_raster=include_pseudo2D_raster,
+            **kwargs,
         )
         print(f"exported to '{epoch_specific_folder}'")
         return epoch_specific_folder, (out_image_save_tuple_dict, _out_rasters_save_paths, merged_img_save_path)
@@ -3530,6 +3547,7 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import get_proper_global_spikes_df
 
         enable_directional_template_debugger: bool = kwargs.pop('enable_directional_template_debugger', True)
+        include_pseudo2D_raster: bool = kwargs.pop('include_pseudo2D_raster', True)
 
         ## INPUTS: curr_active_pipeline, track_templates, active_spikes_df, active_decoder_decoded_epochs_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], known_epochs_type='ripple', title='Long-like post-Delta Ripples Only'
         assert known_epochs_type in ['ripple', 'laps'], f"known_epochs_type: '{known_epochs_type}' should be either 'ripple' or 'laps'"
@@ -3601,7 +3619,8 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
                                                                                                                                                            active_context=yellow_blue_plot_context)
 
         # Build Raster Widget ________________________________________________________________________________________________ #
-        ripple_rasters_plot_tuple = paginated_multi_decoder_decoded_epochs_window.build_attached_raster_viewer_widget(track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_epochs_df=active_filter_epochs_df) 
+        ripple_rasters_plot_tuple = paginated_multi_decoder_decoded_epochs_window.build_attached_raster_viewer_widget(track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_epochs_df=active_filter_epochs_df,
+                                                                                                                     include_pseudo2D_raster=include_pseudo2D_raster, pseudo2D_decoder=getattr(directional_merged_decoders_result, 'all_directional_pf1D_Decoder', None))
         _out_ripple_rasters, update_attached_raster_viewer_epoch_callback = ripple_rasters_plot_tuple    
         ## Attach TemplateViewer to raster (optional):
         if enable_directional_template_debugger:
@@ -3736,7 +3755,7 @@ def _apply_xticks_to_pyqtgraph_plotitem(plot_item, custom_ticks: List[Tuple]):
 
 
 @function_attributes(short_name=None, tags=['raster', 'attached'], input_requires=[], output_provides=[], uses=[], used_by=['build_attached_raster_viewer_widget'], creation_date='2024-04-29 17:14', related_items=[])
-def _build_attached_raster_viewer(paginated_multi_decoder_decoded_epochs_window: PhoPaginatedMultiDecoderDecodedEpochsWindow, track_templates, active_spikes_df: pd.DataFrame, filtered_ripple_simple_pf_pearson_merged_df: pd.DataFrame):
+def _build_attached_raster_viewer(paginated_multi_decoder_decoded_epochs_window: PhoPaginatedMultiDecoderDecodedEpochsWindow, track_templates, active_spikes_df: pd.DataFrame, filtered_ripple_simple_pf_pearson_merged_df: pd.DataFrame, pseudo2D_decoder=None):
     """ creates a new RankOrderRastersDebugger for use by `paginated_multi_decoder_decoded_epochs_window`.
     
     You can middle-click on any epoch heatmap in `paginated_multi_decoder_decoded_epochs_window` to display that corresponding epoch in the RankOrderRastersDebugger
@@ -3758,10 +3777,15 @@ def _build_attached_raster_viewer(paginated_multi_decoder_decoded_epochs_window:
     # long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
     # global_spikes_df = deepcopy(curr_active_pipeline.computation_results[global_epoch_name]['computed_data'].pf1D.spikes_df)
     global_spikes_df = deepcopy(active_spikes_df)
+    _init_kwargs = {}
+    if pseudo2D_decoder is not None:
+        _init_kwargs['pseudo2D_decoder'] = pseudo2D_decoder
+    ## END if pseudo2D_decoder is not None...
     _out_ripple_rasters: RankOrderRastersDebugger = RankOrderRastersDebugger.init_rank_order_debugger(global_spikes_df, deepcopy(filtered_ripple_simple_pf_pearson_merged_df),
                                                                                                     track_templates, None,
                                                                                                         None, None,
                                                                                                         dock_add_locations = dict(zip(('long_LR', 'long_RL', 'short_LR', 'short_RL'), (['right'], ['right'], ['right'], ['right']))),
+                                                                                                        **_init_kwargs,
                                                                                                         )
     _out_ripple_rasters.set_top_info_bar_visibility(False)
     _out_ripple_rasters.set_bottom_controls_visibility(False)
