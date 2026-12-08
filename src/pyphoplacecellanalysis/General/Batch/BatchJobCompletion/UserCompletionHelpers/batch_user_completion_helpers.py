@@ -6415,18 +6415,16 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
 
     def _subfn_format_subseq_heuristic_label(row_dict: Dict[str, Any]) -> str:
-        """OverlayLabelsPlotData-style multiline `short_name: value` text for one subsequence (precision=3)."""
-        field_short_names: List[Tuple[str, str]] = [
-            ('track_coverage_score', 'mseq_tcov'),
-            ('len_excluding_intrusions', 'mseq_len_-intru'),
-            ('total_distance_traveled', 'mseq_dtrav'),
-            ('forwardicity', 'fwdicty'),
-        ]
-        lines: List[str] = []
+        """Bare subsequence pair `(len_excluding_intrusions, track_coverage_score)` with no field names (precision=3)."""
         with np.printoptions(precision=3, suppress=True, threshold=5):
             def _fmt_value(v) -> str:
-                if isinstance(v, (bool, np.bool_)):
-                    return str(v)
+                if v is None:
+                    return ''
+                try:
+                    if pd.isna(v):
+                        return ''
+                except Exception:
+                    pass
                 if isinstance(v, (int, np.integer)):
                     return str(np.array([int(v)])).lstrip('[').rstrip(']')
                 if isinstance(v, (float, np.floating)):
@@ -6435,28 +6433,15 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                     return str(np.array([float(v)])).lstrip('[').rstrip(']')
                 return f'{v}'
 
-            sub_idx = row_dict.get('subsequence_idx', None)
-            if sub_idx is not None and pd.notna(sub_idx):
-                prefix = '*' if bool(row_dict.get('is_main', False)) else ''
-                lines.append(f'{prefix}#{int(sub_idx)}')
-            for col_key, short_name in field_short_names:
-                if col_key not in row_dict:
-                    continue
-                raw_v = row_dict[col_key]
-                if raw_v is None or (isinstance(raw_v, float) and (not np.isfinite(raw_v))):
-                    continue
-                try:
-                    if pd.isna(raw_v):
-                        continue
-                except Exception:
-                    pass
-                formatted = _fmt_value(raw_v)
-                if len(formatted) < 1:
-                    continue
-                lines.append(f'{short_name}: {formatted}')
-            ## END for col_key, short_name in field_short_names...
-
-        return '\n'.join(lines)
+            len_txt: str = _fmt_value(row_dict.get('len_excluding_intrusions', None))
+            tcov_txt: str = _fmt_value(row_dict.get('track_coverage_score', None))
+            if (len(len_txt) < 1) and (len(tcov_txt) < 1):
+                return ''
+            if len(len_txt) < 1:
+                return tcov_txt
+            if len(tcov_txt) < 1:
+                return len_txt
+            return f'({len_txt}, {tcov_txt})'
 
 
     def _subfn_draw_subsequence_heuristic_labels(ax_post, decoder_name_str: str, event_i0: int, event_i1: int) -> None:
@@ -6483,8 +6468,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 label_txt: str = _subfn_format_subseq_heuristic_label(a_row)
                 if len(label_txt) < 1:
                     continue
-                txt = ax_post.annotate(label_txt, xy=(mid_x, 1.02), xycoords=('data', 'axes fraction'), ha='center', va='bottom', fontsize=4.5, fontweight='bold', color='#013220', zorder=40.0, clip_on=False, linespacing=0.95)
-                txt.set_path_effects([pe.withStroke(linewidth=1.4, foreground='white', alpha=0.75)])
+                txt = ax_post.annotate(label_txt, xy=(mid_x, 1.02), xycoords=('data', 'axes fraction'), ha='center', va='bottom', fontsize=2.25, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
+                txt.set_path_effects([pe.withStroke(linewidth=0.7, foreground='white', alpha=0.75)])
             ## END for a_row in heuristic_subseq_label_lookup.get(...)...
 
         ## END for ei in range(event_i0, event_i1)...
