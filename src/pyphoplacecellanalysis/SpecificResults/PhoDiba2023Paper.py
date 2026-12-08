@@ -9779,9 +9779,17 @@ class Figure5:
             _heuristic_parent_cols = ['parent_epoch_HIGHEST_mseq_len_ignoring_intrusions', 'parent_epoch_HIGHEST_mseq_tcov']
             _missing_heuristic_cols = [c for c in _heuristic_parent_cols if c not in all_sessions_ripple_time_bin_df.columns]
             assert len(_missing_heuristic_cols) == 0, f'all_sessions_ripple_time_bin_df missing {_missing_heuristic_cols}; run the Figure S8 parent-epoch heuristic join cell first'
+        ## Subsequence filter is optional: drop configs that lack predicate/mask instead of hard-failing.
+        _resolved_pbe_filtered_configs: List[Tuple[str, str]] = []
         for _cfg_key, pred_key in pbe_filtered_configs:
+            if pred_key == 'is_in_passing_heuristic_subsequence':
+                if (pred_key not in additional_filter_predicates) or (pred_key not in all_sessions_ripple_time_bin_df.columns):
+                    print(f'WARN: Figure5 dropping optional config {_cfg_key!r} ({pred_key!r} unavailable).')
+                    continue
             assert pred_key in additional_filter_predicates, f"additional_filter_predicates[{pred_key!r}] missing (config {_cfg_key!r})"
+            _resolved_pbe_filtered_configs.append((_cfg_key, pred_key))
         ## END for _cfg_key, pred_key in pbe_filtered_configs...
+        pbe_filtered_configs = tuple(_resolved_pbe_filtered_configs)
 
         ## Constrain ripple time bins to the same PBE context the contrib export used. Laps are not part of this slice.
         ## `all_sessions_ripple_time_bin_df` is already the PBE time-bin table, so FAT-only keys may be absent — require join keys always; constrain by context cols only when present.
@@ -10148,7 +10156,7 @@ class Figure5:
 
 
     @classmethod
-    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
+    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
             session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0)) -> Dict[str, Any]:
         """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
@@ -10156,6 +10164,8 @@ class Figure5:
         When ``enable_heuristic_filtered_row=True``, adds ``Replays`` from ``decoded_seconds_by_session_dict['heuristic-filtered']``.
         When ``enable_spearman_filtered_row=True``, adds ``SpearmanReplays`` from ``decoded_seconds_by_session_dict['spearman-filtered']``
         (requires ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` with ``spearman-filtered`` / ``sig_spearman_z`` in ``pbe_filtered_configs``).
+        When ``enable_subsequence_filtered_row=True``, adds ``SubsequenceReplays`` from ``decoded_seconds_by_session_dict['subsequence-filtered']``
+        (requires ``subsequence-filtered`` / ``is_in_passing_heuristic_subsequence`` in ``pbe_filtered_configs``).
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
@@ -10193,6 +10203,13 @@ class Figure5:
             epoch_row_names_list.append('SpearmanReplays')
             title_parts.append('spearman')
         ## END if enable_spearman_filtered_row...
+        if enable_subsequence_filtered_row:
+            assert 'subsequence-filtered' in decoded_seconds_by_session_dict, "enable_subsequence_filtered_row=True requires decoded_seconds_by_session_dict['subsequence-filtered'] (load Figure5 with subsequence-filtered in pbe_filtered_configs)"
+            decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
+                decoded_seconds_by_session, decoded_seconds_by_session_dict['subsequence-filtered'], replays_key='SubsequenceReplays')
+            epoch_row_names_list.append('SubsequenceReplays')
+            title_parts.append('subsequence')
+        ## END if enable_subsequence_filtered_row...
         epoch_row_names: Tuple[str, ...] = tuple(epoch_row_names_list)
         title_suffix = f" ({' + '.join(title_parts)})" if title_parts else ''
 
@@ -10200,7 +10217,7 @@ class Figure5:
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
                             skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body, global_bounds_max=global_bounds_max)
-        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, epoch_row_names=epoch_row_names,
+        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
                                    use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max)

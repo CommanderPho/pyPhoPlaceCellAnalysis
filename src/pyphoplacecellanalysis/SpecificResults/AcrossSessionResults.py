@@ -5445,25 +5445,61 @@ class AcrossSessionHelpers:
             if len(right_asof_src) > 0:
                 asof_group_keys = [k for k in ('session_name', 'custom_replay_name') if (k in left_pbe.columns) and (k in right_asof_src.columns)]
                 left_unmatched = left_pbe.loc[unmatched].copy()
-                left_unmatched = left_unmatched.sort_values(asof_group_keys + ['_flicker_join_start'], kind='mergesort')
-                right_asof_src = right_asof_src.sort_values(asof_group_keys + ['_flicker_join_start'], kind='mergesort')
-                asof_merged = pd.merge_asof(
-                    left_unmatched[['_orig_index', '_flicker_join_start'] + asof_group_keys],
-                    right_asof_src[['_flicker_join_start'] + asof_group_keys + transfer_col_names],
-                    on='_flicker_join_start', by=asof_group_keys if len(asof_group_keys) else None,
-                    direction='nearest', tolerance=float(start_tol_sec),
-                )
-                if len(asof_merged) != len(left_unmatched):
-                    raise ValueError(f'merge_pbe_flickering_onto_fat_df: asof merge changed unmatched row count ({len(left_unmatched)} -> {len(asof_merged)}); refusing to apply')
-                asof_hit = asof_merged[transfer_col_names[0]].notna()
-                n_asof_matched = int(asof_hit.sum())
-                if n_asof_matched > 0:
-                    hit_orig = asof_merged.loc[asof_hit, '_orig_index'].to_numpy()
-                    # map orig index -> left_pbe row position
-                    orig_to_pos = {int(o): i for i, o in enumerate(left_pbe['_orig_index'].to_numpy())}
-                    hit_positions = [orig_to_pos[int(o)] for o in hit_orig]
-                    merged_values.iloc[hit_positions, :] = asof_merged.loc[asof_hit, transfer_col_names].to_numpy()
-                ## END if n_asof_matched > 0...
+                ## merge_asof forbids nulls on `on` / `by` keys; leave those rows unmatched:
+                left_valid = left_unmatched['_flicker_join_start'].notna()
+                for a_by_key in asof_group_keys:
+                    left_valid = left_valid & left_unmatched[a_by_key].notna()
+                ## END for a_by_key in asof_group_keys...
+                n_skip_left: int = int((~left_valid).sum())
+                left_unmatched = left_unmatched.loc[left_valid].copy()
+                right_valid = right_asof_src['_flicker_join_start'].notna()
+                for a_by_key in asof_group_keys:
+                    right_valid = right_valid & right_asof_src[a_by_key].notna()
+                ## END for a_by_key in asof_group_keys...
+                right_asof_src = right_asof_src.loc[right_valid].copy()
+                if debug_print and (n_skip_left > 0):
+                    print(f'WARN: merge_pbe_flickering_onto_fat_df: skipping {n_skip_left} unmatched left rows with null on/by keys for asof fallback.')
+                if (len(left_unmatched) > 0) and (len(right_asof_src) > 0):
+                    ## Per-group merge_asof (avoids global sort+by monotonic failures):
+                    asof_parts: List[pd.DataFrame] = []
+                    if len(asof_group_keys) > 0:
+                        left_groups = left_unmatched.groupby(asof_group_keys, sort=False, dropna=False)
+                        right_grouped = {k: g for k, g in right_asof_src.groupby(asof_group_keys, sort=False, dropna=False)}
+                        for group_key, left_grp in left_groups:
+                            right_grp = right_grouped.get(group_key)
+                            if (right_grp is None) or (len(right_grp) < 1):
+                                continue
+                            left_grp = left_grp.sort_values('_flicker_join_start', kind='mergesort')
+                            right_grp = right_grp.sort_values('_flicker_join_start', kind='mergesort')
+                            asof_parts.append(pd.merge_asof(
+                                left_grp[['_orig_index', '_flicker_join_start']],
+                                right_grp[['_flicker_join_start'] + transfer_col_names],
+                                on='_flicker_join_start',
+                                direction='nearest', tolerance=float(start_tol_sec),
+                            ))
+                        ## END for group_key, left_grp in left_groups...
+                    else:
+                        left_unmatched = left_unmatched.sort_values('_flicker_join_start', kind='mergesort')
+                        right_asof_src = right_asof_src.sort_values('_flicker_join_start', kind='mergesort')
+                        asof_parts.append(pd.merge_asof(
+                            left_unmatched[['_orig_index', '_flicker_join_start']],
+                            right_asof_src[['_flicker_join_start'] + transfer_col_names],
+                            on='_flicker_join_start',
+                            direction='nearest', tolerance=float(start_tol_sec),
+                        ))
+                    if len(asof_parts) > 0:
+                        asof_merged = pd.concat(asof_parts, axis='index', ignore_index=True)
+                        asof_hit = asof_merged[transfer_col_names[0]].notna()
+                        n_asof_matched = int(asof_hit.sum())
+                        if n_asof_matched > 0:
+                            hit_orig = asof_merged.loc[asof_hit, '_orig_index'].to_numpy()
+                            # map orig index -> left_pbe row position
+                            orig_to_pos = {int(o): i for i, o in enumerate(left_pbe['_orig_index'].to_numpy())}
+                            hit_positions = [orig_to_pos[int(o)] for o in hit_orig]
+                            merged_values.iloc[hit_positions, :] = asof_merged.loc[asof_hit, transfer_col_names].to_numpy()
+                        ## END if n_asof_matched > 0...
+                    ## END if len(asof_parts) > 0...
+                ## END if (len(left_unmatched) > 0) and (len(right_asof_src) > 0)...
             ## END if len(right_asof_src) > 0...
         ## END if n_unmatched > 0...
 

@@ -5868,7 +5868,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_alphas_for_event', '_subfn_imshow_mat_with_bin_alphas', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5877,14 +5877,14 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       shuffle_z_threshold: float = 1.96, pbe_epochs_source: str = 'pbe',
                                                                       split_PBEs_on_heuristic_subsequences: bool = True,
                                                                       use_PBE_epochs_from_subsequences: bool = False, required_min_percentage_of_active_cells: Optional[float] = None,
-                                                                      min_num_time_bins_for_subsequence_pbe: Optional[int] = 2, subseq_len_ignoring_intrusions: Optional[int] = 3, subseq_track_coverage_score: Optional[float] = 0.1,
-                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_opacity: float = 0.18,
+                                                                      min_num_time_bins_for_subsequence_pbe: Optional[int] = 3, subseq_len_ignoring_intrusions: Optional[int] = 5, subseq_track_coverage_score: Optional[float] = 0.15,
+                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
     When `split_PBEs_on_heuristic_subsequences=True` (default), heuristic subsequence partitions are computed on this figure's 1D PBE decodes and drawn as thin pink interval strips (with subsequence_idx labels) under each 1D posterior.
 
-    When `use_PBE_epochs_from_subsequences=True`, those subsequences are promoted via `HeuristicsResult.build_PBE_epochs_from_subsequences_df` (looser per-subsequence thresholds: `min_num_time_bins_for_subsequence_pbe`, `subseq_len_ignoring_intrusions`, `subseq_track_coverage_score`; intentionally below whole-event HeuristicThresholdFiltering defaults; pass `None` to skip each) plus optional min unique aclus, and exported as `PBE_epochs_from_subsequences_df.csv` (figure-only; not part of the main heuristics CSV export). With `keep_non_subsequence_PBEs_masked=True` (default), parent PBE columns are kept and non-subsequence time bins within each parent are drawn at `masked_pbe_opacity` (passing subsequence bins at full opacity). With `False`, the concat is replaced by subsequence-only events (pink strips disabled in both cases).
+    When `use_PBE_epochs_from_subsequences=True`, those subsequences are promoted via `HeuristicsResult.build_PBE_epochs_from_subsequences_df` (looser per-subsequence thresholds: `min_num_time_bins_for_subsequence_pbe`, `subseq_len_ignoring_intrusions`, `subseq_track_coverage_score`; intentionally below whole-event HeuristicThresholdFiltering defaults; pass `None` to skip each) plus optional min unique aclus, and exported as `PBE_epochs_from_subsequences_df.csv` (figure-only; not part of the main heuristics CSV export). With `keep_non_subsequence_PBEs_masked=True` (default), parent PBE columns are kept and non-subsequence time bins within each parent are drawn with `masked_pbe_cmap` (default grey) while passing subsequence bins use the panel primary cmap (viridis/Oranges/magma) at full opacity. With `False`, the concat is replaced by subsequence-only events (pink strips disabled in both cases).
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5948,10 +5948,9 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     if subseq_track_coverage_score is not None:
         subseq_track_coverage_score = float(subseq_track_coverage_score)
     keep_non_subsequence_PBEs_masked = bool(kwargs.pop('keep_non_subsequence_PBEs_masked', keep_non_subsequence_PBEs_masked)) if ('keep_non_subsequence_PBEs_masked' in kwargs) else bool(keep_non_subsequence_PBEs_masked)
-    masked_pbe_opacity = float(kwargs.pop('masked_pbe_opacity', masked_pbe_opacity)) if ('masked_pbe_opacity' in kwargs) else float(masked_pbe_opacity)
-    masked_pbe_opacity = float(np.clip(masked_pbe_opacity, 0.0, 1.0))
+    masked_pbe_cmap = str(kwargs.pop('masked_pbe_cmap', masked_pbe_cmap)) if ('masked_pbe_cmap' in kwargs) else str(masked_pbe_cmap)
 
-    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, use_PBE_epochs_from_subsequences={use_PBE_epochs_from_subsequences}, keep_non_subsequence_PBEs_masked={keep_non_subsequence_PBEs_masked}, ...)', flush=True)
+    print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, use_PBE_epochs_from_subsequences={use_PBE_epochs_from_subsequences}, keep_non_subsequence_PBEs_masked={keep_non_subsequence_PBEs_masked}, masked_pbe_cmap={masked_pbe_cmap}, ...)', flush=True)
     callback_outputs: Dict[str, Any] = {
         'out_path': None, 'output_dir': None, 'n_chunks': None, 'n_pbes': None, 'n_significant_pbes': None, 'pbe_source': None,
         'image_size_px': None, 'active_ripple_decoding_time_bin_size': float(active_ripple_decoding_time_bin_size),
@@ -5959,7 +5958,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'split_PBEs_on_heuristic_subsequences': bool(split_PBEs_on_heuristic_subsequences), 'n_heuristic_subsequence_rows': None,
         'use_PBE_epochs_from_subsequences': bool(use_PBE_epochs_from_subsequences), 'PBE_epochs_from_subsequences_csv_path': None,
         'n_pbe_epochs_from_subsequences': None, 'n_display_subsequence_events': None,
-        'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_opacity': float(masked_pbe_opacity), 'n_masked_parent_pbe_events': None,
+        'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_cmap': str(masked_pbe_cmap), 'n_masked_parent_pbe_events': None,
         'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
@@ -6235,46 +6234,47 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         return np.zeros((1, 0), dtype=float)
 
 
-    def _subfn_bin_alphas_for_event(n_bins: int, ev_t0: float, ev_t1: float, intervals: List[Tuple[float, float]], masked_opacity: float) -> NDArray:
-        """Per-bin alpha for one parent event: 1.0 where bin overlaps any passing subsequence interval, else `masked_opacity`."""
+    def _subfn_bin_subseq_mask_for_event(n_bins: int, ev_t0: float, ev_t1: float, intervals: List[Tuple[float, float]]) -> NDArray:
+        """Per-bin bool for one parent event: True where bin overlaps any passing subsequence interval."""
         n: int = int(max(n_bins, 0))
-        alphas = np.full((n,), float(masked_opacity), dtype=float)
+        mask = np.zeros((n,), dtype=bool)
         if n <= 0:
-            return alphas
+            return mask
         edges = np.linspace(float(ev_t0), float(ev_t1), n + 1)
         for j in range(n):
             b0, b1 = float(edges[j]), float(edges[j + 1])
             for (st, en) in intervals:
                 if max(b0, float(st)) < min(b1, float(en)):
-                    alphas[j] = 1.0
+                    mask[j] = True
                     break
             ## END for (st, en) in intervals...
 
         ## END for j in range(n)...
 
-        return alphas
+        return mask
 
 
-    def _subfn_imshow_mat_with_bin_alphas(ax, mat, extent, cmap, vmin, vmax, bin_alphas, zorder: float = 2.0):
-        """Normalize `mat` through `cmap` to RGBA and multiply column alphas by `bin_alphas`, then imshow."""
+    def _subfn_imshow_mat_with_dual_cmaps(ax, mat, extent, cmap_active, cmap_masked, vmin, vmax, bin_is_subseq, zorder: float = 2.0):
+        """Normalize `mat` once; composite column RGBA from `cmap_active` (subseq) vs `cmap_masked` (non-subseq), then imshow at full opacity."""
         arr = np.asarray(mat, dtype=float)
         if arr.ndim != 2 or int(arr.shape[1]) <= 0:
             return
         n_t: int = int(arr.shape[1])
-        alphas = np.asarray(bin_alphas, dtype=float).reshape(-1)
-        if len(alphas) != n_t:
-            if len(alphas) == 0:
-                alphas = np.ones((n_t,), dtype=float)
-            elif len(alphas) < n_t:
-                alphas = np.concatenate([alphas, np.full((n_t - len(alphas),), float(alphas[-1]), dtype=float)])
+        is_subseq = np.asarray(bin_is_subseq, dtype=bool).reshape(-1)
+        if len(is_subseq) != n_t:
+            if len(is_subseq) == 0:
+                is_subseq = np.ones((n_t,), dtype=bool)
+            elif len(is_subseq) < n_t:
+                is_subseq = np.concatenate([is_subseq, np.full((n_t - len(is_subseq),), bool(is_subseq[-1]), dtype=bool)])
             else:
-                alphas = alphas[:n_t]
+                is_subseq = is_subseq[:n_t]
         v0, v1 = float(vmin), float(vmax)
         if (not np.isfinite(v1)) or (v1 <= v0):
             v1 = v0 + 1e-9
         normed = np.clip((np.where(np.isfinite(arr), arr, v0) - v0) / (v1 - v0), 0.0, 1.0)
-        rgba = np.asarray(cmap(normed), dtype=float)
-        rgba[..., 3] = np.clip(rgba[..., 3] * alphas.reshape(1, -1), 0.0, 1.0)
+        rgba_active = np.asarray(cmap_active(normed), dtype=float)
+        rgba_masked = np.asarray(cmap_masked(normed), dtype=float)
+        rgba = np.where(is_subseq.reshape(1, -1, 1), rgba_active, rgba_masked)
         ax.imshow(rgba, origin='lower', aspect='auto', interpolation='nearest', extent=extent, animated=False, zorder=float(zorder))
 
 
@@ -6491,11 +6491,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 dx0 = float(display_x0s[ei])
                 dx1 = float(display_x1s[ei])
                 ev_alpha: float = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-                bin_alphas_ei: Optional[NDArray] = per_event_bin_alpha[ei] if (ei < len(per_event_bin_alpha)) else None
+                bin_is_subseq_ei: Optional[NDArray] = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
                 post_mat = per_event_1d_posteriors[a_name][ei]
                 if (post_mat is not None) and (np.size(post_mat) > 0) and (post_mat.shape[1] > 0):
-                    if bin_alphas_ei is not None:
-                        _subfn_imshow_mat_with_bin_alphas(ax_post, post_mat, extent=(dx0, dx1, post_ylim[0], post_ylim[1]), cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, bin_alphas=bin_alphas_ei, zorder=2.0)
+                    if bin_is_subseq_ei is not None:
+                        _subfn_imshow_mat_with_dual_cmaps(ax_post, post_mat, extent=(dx0, dx1, post_ylim[0], post_ylim[1]), cmap_active=posterior_cmap, cmap_masked=masked_heatmap_cmap, vmin=float(posterior_masking_value), vmax=1.0, bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
                     else:
                         ax_post.imshow(post_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, post_ylim[0], post_ylim[1]), animated=False, zorder=2.0, alpha=ev_alpha)
                 ev_t0 = float(pbe_epochs_df['start'].iloc[ei])
@@ -6503,18 +6503,23 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 disp_spk_x, disp_spk_y, disp_spk_rgba = _subfn_map_spikes_to_display_x(rast_info['spk_t'], rast_info['spk_y'], rast_info['spk_rgba'], ev_t0, ev_t1, dx0, dx1)
                 if len(disp_spk_x) > 0:
                     disp_spk_rgba = np.asarray(disp_spk_rgba, dtype=float).copy()
-                    if bin_alphas_ei is not None:
-                        ## Per-spike alpha from wall-clock membership in passing subsequence intervals:
+                    if bin_is_subseq_ei is not None:
+                        ## Greyscale non-subseq spikes from wall-clock membership in passing subsequence intervals:
                         intervals_ei = per_event_passing_subseq_intervals[ei] if (ei < len(per_event_passing_subseq_intervals)) else []
                         disp_span = max(float(dx1) - float(dx0), 1e-9)
                         spk_t_slice = float(ev_t0) + ((np.asarray(disp_spk_x, dtype=float) - float(dx0)) / disp_span) * (float(ev_t1) - float(ev_t0))
-                        spk_alphas = np.full((len(spk_t_slice),), float(masked_pbe_opacity), dtype=float)
+                        spk_is_subseq = np.zeros((len(spk_t_slice),), dtype=bool)
                         for (st_iv, en_iv) in intervals_ei:
                             in_iv = (spk_t_slice >= float(st_iv)) & (spk_t_slice < float(en_iv))
-                            spk_alphas[in_iv] = 1.0
+                            spk_is_subseq[in_iv] = True
                         ## END for (st_iv, en_iv) in intervals_ei...
 
-                        disp_spk_rgba[:, 3] = np.clip(disp_spk_rgba[:, 3] * spk_alphas, 0.0, 1.0)
+                        non_subseq = ~spk_is_subseq
+                        if np.any(non_subseq):
+                            y_lum = (0.299 * disp_spk_rgba[non_subseq, 0] + 0.587 * disp_spk_rgba[non_subseq, 1] + 0.114 * disp_spk_rgba[non_subseq, 2])
+                            disp_spk_rgba[non_subseq, 0] = y_lum
+                            disp_spk_rgba[non_subseq, 1] = y_lum
+                            disp_spk_rgba[non_subseq, 2] = y_lum
                     elif ev_alpha < 1.0:
                         disp_spk_rgba[:, 3] = np.clip(disp_spk_rgba[:, 3] * ev_alpha, 0.0, 1.0)
                     segs = np.empty((len(disp_spk_x), 2, 2), dtype=float)
@@ -6566,11 +6571,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
             ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-            bin_alphas_ei = per_event_bin_alpha[ei] if (ei < len(per_event_bin_alpha)) else None
+            bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
             raw_mat = per_event_pseudo2d_raw[ei]
             if (raw_mat is not None) and (np.size(raw_mat) > 0) and (raw_mat.shape[1] > 0):
-                if bin_alphas_ei is not None:
-                    _subfn_imshow_mat_with_bin_alphas(ax_raw, raw_mat, extent=(dx0, dx1, 0.0, float(raw_mat.shape[0])), cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, bin_alphas=bin_alphas_ei, zorder=2.0)
+                if bin_is_subseq_ei is not None:
+                    _subfn_imshow_mat_with_dual_cmaps(ax_raw, raw_mat, extent=(dx0, dx1, 0.0, float(raw_mat.shape[0])), cmap_active=posterior_cmap, cmap_masked=masked_heatmap_cmap, vmin=float(posterior_masking_value), vmax=1.0, bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
                     line_alpha = 0.55
                 else:
                     ax_raw.imshow(raw_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=posterior_cmap, vmin=float(posterior_masking_value), vmax=1.0, extent=(dx0, dx1, 0.0, float(raw_mat.shape[0])), animated=False, zorder=2.0, alpha=ev_alpha)
@@ -6614,11 +6619,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
             ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-            bin_alphas_ei = per_event_bin_alpha[ei] if (ei < len(per_event_bin_alpha)) else None
+            bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
             marg_mat = per_event_context_marginals[ei]
             if (marg_mat is not None) and (np.size(marg_mat) > 0) and (marg_mat.shape[1] > 0):
-                if bin_alphas_ei is not None:
-                    _subfn_imshow_mat_with_bin_alphas(ax_marg, marg_mat, extent=(dx0, dx1, 0.0, 4.0), cmap=context_cmap, vmin=0.0, vmax=1.0, bin_alphas=bin_alphas_ei, zorder=2.0)
+                if bin_is_subseq_ei is not None:
+                    _subfn_imshow_mat_with_dual_cmaps(ax_marg, marg_mat, extent=(dx0, dx1, 0.0, 4.0), cmap_active=context_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=1.0, bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
                 else:
                     ax_marg.imshow(marg_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=context_cmap, vmin=0.0, vmax=1.0, extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0, alpha=ev_alpha)
         ## END for ei in range(event_i0, event_i1)...
@@ -6649,11 +6654,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
             ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-            bin_alphas_ei = per_event_bin_alpha[ei] if (ei < len(per_event_bin_alpha)) else None
+            bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
             cum_ctx_mat = per_event_cum_context_seconds[ei]
             if (cum_ctx_mat is not None) and (np.size(cum_ctx_mat) > 0) and (cum_ctx_mat.shape[1] > 0):
-                if bin_alphas_ei is not None:
-                    _subfn_imshow_mat_with_bin_alphas(ax_cum_ctx, cum_ctx_mat, extent=(dx0, dx1, 0.0, 4.0), cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), bin_alphas=bin_alphas_ei, zorder=2.0)
+                if bin_is_subseq_ei is not None:
+                    _subfn_imshow_mat_with_dual_cmaps(ax_cum_ctx, cum_ctx_mat, extent=(dx0, dx1, 0.0, 4.0), cmap_active=occupancy_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
                 else:
                     ax_cum_ctx.imshow(cum_ctx_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0, alpha=ev_alpha)
         ## END for ei in range(event_i0, event_i1)...
@@ -6687,11 +6692,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
             ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-            bin_alphas_ei = per_event_bin_alpha[ei] if (ei < len(per_event_bin_alpha)) else None
+            bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
             cum_mat = per_event_cum_soft_occupancy_seconds[ei]
             if (cum_mat is not None) and (np.size(cum_mat) > 0) and (cum_mat.shape[1] > 0):
-                if bin_alphas_ei is not None:
-                    _subfn_imshow_mat_with_bin_alphas(ax_occ, cum_mat, extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), bin_alphas=bin_alphas_ei, zorder=2.0)
+                if bin_is_subseq_ei is not None:
+                    _subfn_imshow_mat_with_dual_cmaps(ax_occ, cum_mat, extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), cmap_active=occupancy_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
                     line_alpha = 0.65
                 else:
                     ax_occ.imshow(cum_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), animated=False, zorder=2.0, alpha=ev_alpha)
@@ -6950,7 +6955,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         PBE_epochs_from_subsequences_df: Optional[pd.DataFrame] = None
         per_event_draw_alpha: NDArray = np.ones((int(n_total_pbes),), dtype=float)
         per_event_passing_subseq_intervals: List[List[Tuple[float, float]]] = [[] for _ in range(int(n_total_pbes))]
-        per_event_bin_alpha: List[Optional[NDArray]] = []
+        per_event_bin_is_subseq: List[Optional[NDArray]] = []
         effective_keep_masked: bool = bool(use_PBE_epochs_from_subsequences) and bool(keep_non_subsequence_PBEs_masked)
         callback_outputs['keep_non_subsequence_PBEs_masked'] = bool(effective_keep_masked)
         if bool(use_PBE_epochs_from_subsequences):
@@ -6980,7 +6985,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             callback_outputs['n_display_subsequence_events'] = n_display_subseq
 
             if bool(effective_keep_masked):
-                ## Keep parent PBE columns only; map passing subsequences onto parents for in-place bin dimming:
+                ## Keep parent PBE columns only; map passing subsequences onto parents for dual-cmap in-place masking:
                 pbe_epochs_df = parent_pbe_epochs_df.copy().reset_index(drop=True)
                 n_total_pbes = int(len(pbe_epochs_df))
                 per_event_draw_alpha = np.ones((n_total_pbes,), dtype=float)
@@ -7007,7 +7012,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
                 n_parents_with_subseq: int = int(np.sum([len(v) > 0 for v in per_event_passing_subseq_intervals]))
                 callback_outputs['n_masked_parent_pbe_events'] = int(n_total_pbes)
-                print(f'\tkeep_non_subsequence_PBEs_masked (in-place): {n_total_pbes} parent PBE columns; {n_display_subseq} passing subsequence intervals covering {n_parents_with_subseq} parents (non-subseq bins @ opacity={float(masked_pbe_opacity)})', flush=True)
+                print(f'\tkeep_non_subsequence_PBEs_masked (in-place): {n_total_pbes} parent PBE columns; {n_display_subseq} passing subsequence intervals covering {n_parents_with_subseq} parents (non-subseq bins cmap={masked_pbe_cmap})', flush=True)
                 ## Reuse parent decode — do not re-decode:
             else:
                 pbe_epochs_df = display_subseq_epochs_df[['start', 'stop', 'mid', 'duration']].copy().reset_index(drop=True)
@@ -7091,21 +7096,21 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             per_event_n_bins.append(int(max(n_bins_ei, 1)))
         ## END for ei in range(n_total_pbes)...
 
-        ## In-place masked mode: per-bin alphas from wall-clock bin edges vs passing subsequence intervals:
+        ## In-place masked mode: per-bin subseq mask from wall-clock bin edges vs passing subsequence intervals:
         if bool(effective_keep_masked):
-            per_event_bin_alpha = []
+            per_event_bin_is_subseq = []
             for ei in range(n_total_pbes):
                 ev_t0_ei = float(pbe_epochs_df['start'].iloc[ei])
                 ev_t1_ei = float(pbe_epochs_df['stop'].iloc[ei])
                 n_bins_ei = int(per_event_n_bins[ei]) if (ei < len(per_event_n_bins)) else 1
                 intervals_ei = per_event_passing_subseq_intervals[ei] if (ei < len(per_event_passing_subseq_intervals)) else []
-                per_event_bin_alpha.append(_subfn_bin_alphas_for_event(n_bins=n_bins_ei, ev_t0=ev_t0_ei, ev_t1=ev_t1_ei, intervals=intervals_ei, masked_opacity=float(masked_pbe_opacity)))
+                per_event_bin_is_subseq.append(_subfn_bin_subseq_mask_for_event(n_bins=n_bins_ei, ev_t0=ev_t0_ei, ev_t1=ev_t1_ei, intervals=intervals_ei))
             ## END for ei in range(n_total_pbes)...
 
-            n_full_opacity_bins: int = int(np.sum([int(np.sum(np.asarray(a, dtype=float) >= 0.999)) for a in per_event_bin_alpha]))
-            print(f'\tin-place mask bin alphas: {n_full_opacity_bins} bins @ 1.0 across {n_total_pbes} parent events (else opacity={float(masked_pbe_opacity)})', flush=True)
+            n_subseq_bins: int = int(np.sum([int(np.sum(np.asarray(m, dtype=bool))) for m in per_event_bin_is_subseq]))
+            print(f'\tin-place dual-cmap bin mask: {n_subseq_bins} subseq bins (primary cmap) across {n_total_pbes} parent events (else cmap={masked_pbe_cmap})', flush=True)
         else:
-            per_event_bin_alpha = []
+            per_event_bin_is_subseq = []
 
         ## Resolve Δt event index early so the occupancy accumulator can reset there:
         pbe_starts = pbe_epochs_df['start'].to_numpy(dtype=float)
@@ -7222,6 +7227,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             context_cmap = get_heatmap_cmap(cmap=context_cmap_name, bad_color='black', under_color='white', over_color='white')
         occupancy_cmap_name: str = str(kwargs.get('occupancy_cmap', 'magma'))
         occupancy_cmap = get_heatmap_cmap(cmap=occupancy_cmap_name, bad_color='black', under_color='black', over_color='white')
+        masked_heatmap_cmap = get_heatmap_cmap(cmap=str(masked_pbe_cmap), bad_color='black', under_color='black', over_color='white')
 
         ## Chunk by cumulative display width (px):
         total_width_px: float = total_display_span * float(px_per_bin)
