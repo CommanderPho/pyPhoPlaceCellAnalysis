@@ -196,7 +196,7 @@ class TestExtractSpatialSubsequences(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ## Large px_per_bin so figure width tracks bin count (avoids shared figsize floor).
             cut_path = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'cut.png', px_per_bin=40, gap_bins=gap_bins, dpi=80)
-            dual_path = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'dual.png', px_per_bin=40, gap_bins=gap_bins, dpi=80, cmap_member='Blues', cmap_remainder='Reds')
+            dual_path = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'dual.png', px_per_bin=40, gap_bins=gap_bins, dpi=80, cmap_member='Blues', cmap_remainder='Reds', t_delta=12.0, parent_epoch_starts=np.asarray([5.0, 20.0], dtype=float))
             self.assertIsNotNone(cut_path)
             self.assertIsNotNone(dual_path)
             self.assertTrue(os.path.getsize(dual_path) > 1000)
