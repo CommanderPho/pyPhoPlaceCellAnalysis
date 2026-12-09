@@ -3096,34 +3096,82 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
+    def _concat_matrix_windows(cls, mat: NDArray, windows: List[Tuple[int, int, int]], gap_bins: int = 2) -> NDArray:
+        """Slice ``mat`` ``(n_rows, n_t)`` to joint windows and separate blocks with ``gap_bins`` NaN columns."""
+        arr = np.asarray(mat, dtype=float)
+        if arr.ndim != 2:
+            arr = np.zeros((1, 0), dtype=float)
+        gap = int(max(0, gap_bins))
+        blocks: List[NDArray] = []
+        for block_i, (_joint_idx, start_bin, end_bin) in enumerate(windows):
+            start_i = int(max(0, start_bin))
+            end_i = int(min(arr.shape[1] - 1, end_bin)) if (arr.shape[1] > 0) else -1
+            if end_i >= start_i:
+                block = arr[:, start_i:end_i + 1]
+            else:
+                block = np.zeros((max(arr.shape[0], 1), 1), dtype=float)
+            if (block_i > 0) and (gap > 0):
+                blocks.append(np.full((block.shape[0], gap), np.nan, dtype=float))
+            blocks.append(block)
+        ## END for block_i, (_joint_idx, start_bin, end_bin) in enumerate(windows)...
+
+        if len(blocks) < 1:
+            return np.zeros((max(arr.shape[0], 1), 1), dtype=float)
+        return np.concatenate(blocks, axis=1)
+
+
+    @classmethod
     def _concat_posterior_blocks(cls, posterior_by_decoder: Dict[str, NDArray], decoder_names: List[str], windows: List[Tuple[int, int, int]], gap_bins: int = 2) -> Dict[str, NDArray]:
         """Slice each joint window and separate blocks with ``gap_bins`` NaN columns."""
         out: Dict[str, NDArray] = {}
-        gap = int(max(0, gap_bins))
         for decoder_name in decoder_names:
             mat = np.asarray(posterior_by_decoder.get(decoder_name, np.zeros((1, 0))), dtype=float)
-            if mat.ndim != 2:
-                mat = np.zeros((1, 0), dtype=float)
-            blocks: List[NDArray] = []
-            for block_i, (_joint_idx, start_bin, end_bin) in enumerate(windows):
-                start_i = int(max(0, start_bin))
-                end_i = int(min(mat.shape[1] - 1, end_bin)) if (mat.shape[1] > 0) else -1
-                if end_i >= start_i:
-                    block = mat[:, start_i:end_i + 1]
-                else:
-                    block = np.zeros((mat.shape[0], 1), dtype=float)
-                if (block_i > 0) and (gap > 0):
-                    blocks.append(np.full((block.shape[0], gap), np.nan, dtype=float))
-                blocks.append(block)
-            ## END for block_i, (_joint_idx, start_bin, end_bin) in enumerate(windows)...
-
-            if len(blocks) < 1:
-                out[decoder_name] = np.zeros((max(mat.shape[0], 1), 1), dtype=float)
-            else:
-                out[decoder_name] = np.concatenate(blocks, axis=1)
+            out[decoder_name] = cls._concat_matrix_windows(mat, windows, gap_bins=gap_bins)
         ## END for decoder_name in decoder_names...
 
         return out
+
+
+    @classmethod
+    def _stitch_epoch_mats(cls, mats_by_epoch: List[Optional[NDArray]], epoch_idxs: List[int], gap_bins: int = 2, n_rows_fallback: int = 1) -> Optional[NDArray]:
+        """Horizontal-concat selected epoch matrices with ``gap_bins`` NaN separators; pad/crop row height to a common value."""
+        between = int(max(0, gap_bins))
+        parts: List[NDArray] = []
+        n_rows = int(max(1, n_rows_fallback))
+        for local_i, ei in enumerate(epoch_idxs):
+            mat = None
+            if (0 <= int(ei) < len(mats_by_epoch)) and (mats_by_epoch[int(ei)] is not None):
+                cand = np.asarray(mats_by_epoch[int(ei)], dtype=float)
+                if cand.ndim == 2 and cand.shape[1] > 0:
+                    mat = cand
+                    n_rows = max(n_rows, int(mat.shape[0]))
+            if mat is None:
+                continue
+            if (len(parts) > 0) and (between > 0):
+                parts.append(np.full((n_rows, between), np.nan, dtype=float))
+            if int(mat.shape[0]) != n_rows:
+                pad = np.full((n_rows, int(mat.shape[1])), np.nan, dtype=float)
+                n_copy = int(min(n_rows, int(mat.shape[0])))
+                pad[:n_copy, :] = mat[:n_copy, :]
+                mat = pad
+            parts.append(mat)
+        ## END for local_i, ei in enumerate(epoch_idxs)...
+
+        if len(parts) < 1:
+            return None
+        ## Re-pad earlier parts if n_rows grew:
+        fixed: List[NDArray] = []
+        for part in parts:
+            if int(part.shape[0]) == n_rows:
+                fixed.append(part)
+                continue
+            pad = np.full((n_rows, int(part.shape[1])), np.nan, dtype=float)
+            n_copy = int(min(n_rows, int(part.shape[0])))
+            pad[:n_copy, :] = part[:n_copy, :]
+            fixed.append(pad)
+        ## END for part in parts...
+
+        return np.concatenate(fixed, axis=1)
 
 
     @classmethod
@@ -3217,12 +3265,13 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'outcome'], input_requires=[], output_provides=[], uses=['cls._concat_posterior_blocks', 'cls._joint_windows', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'outcome'], input_requires=[], output_provides=[], uses=['cls._concat_posterior_blocks', 'cls._concat_matrix_windows', 'cls._joint_windows', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
     def save_outcome_concat_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path, px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
-    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None) -> Optional[str]:
-        """4-row posterior concat that drops bins which are not inside a joint spatial subsequence.
+    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None,
+    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None) -> Optional[str]:
+        """Posterior concat that drops bins which are not inside a joint spatial subsequence.
 
-        When ``t_delta`` is finite, draws the same full-height Δt bar as ``*_pbe_4decoder_pseudo2D_concat.png`` at the pre/post-delta kept-epoch gap.
+        Optional ``pseudo2d_by_epoch`` / ``context_marginals_by_epoch`` add the same extra rows as ``*_pbe_4decoder_pseudo2D_concat.png`` (no cumulative context). When ``t_delta`` is finite, draws the full-height Δt bar at the pre/post-delta kept-epoch gap.
         """
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
@@ -3237,6 +3286,8 @@ class SpatialSubsequenceExtraction:
         epoch_blocks: List[Dict[str, NDArray]] = []
         included_epoch_idxs: List[int] = []
         included_epoch_starts: List[float] = []
+        pseudo2d_cut_parts: List[Optional[NDArray]] = []
+        context_cut_parts: List[Optional[NDArray]] = []
         for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
             windows = cls._joint_windows(epoch_df)
             if len(windows) < 1:
@@ -3259,6 +3310,14 @@ class SpatialSubsequenceExtraction:
                 if len(finite_vals) > 0:
                     start_t = float(finite_vals[0])
             included_epoch_starts.append(float(start_t))
+            if (pseudo2d_by_epoch is not None) and (0 <= ei < len(pseudo2d_by_epoch)) and (pseudo2d_by_epoch[ei] is not None):
+                pseudo2d_cut_parts.append(cls._concat_matrix_windows(np.asarray(pseudo2d_by_epoch[ei], dtype=float), windows, gap_bins=gap_bins))
+            else:
+                pseudo2d_cut_parts.append(None)
+            if (context_marginals_by_epoch is not None) and (0 <= ei < len(context_marginals_by_epoch)) and (context_marginals_by_epoch[ei] is not None):
+                context_cut_parts.append(cls._concat_matrix_windows(np.asarray(context_marginals_by_epoch[ei], dtype=float), windows, gap_bins=gap_bins))
+            else:
+                context_cut_parts.append(None)
         ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
 
         if len(epoch_blocks) < 1:
@@ -3306,6 +3365,51 @@ class SpatialSubsequenceExtraction:
         if len(stitched) < 1:
             return None
         n_cols = int(max(mat.shape[1] for mat in stitched.values()))
+        ## Stitch optional pseudo2D / context cut-outs with the same between-epoch gaps:
+        stitched_pseudo2d: Optional[NDArray] = None
+        stitched_context: Optional[NDArray] = None
+        if any(p is not None for p in pseudo2d_cut_parts):
+            n_p2_rows = 1
+            for p2 in pseudo2d_cut_parts:
+                if p2 is not None:
+                    n_p2_rows = max(n_p2_rows, int(p2.shape[0]))
+            ## END for p2 in pseudo2d_cut_parts...
+
+            p2_parts: List[NDArray] = []
+            for block_i, p2 in enumerate(pseudo2d_cut_parts):
+                if p2 is None:
+                    n_w = int(included_epoch_col1[block_i] - included_epoch_col0[block_i]) if (block_i < len(included_epoch_col0)) else 1
+                    p2 = np.full((n_p2_rows, max(n_w, 1)), np.nan, dtype=float)
+                elif int(p2.shape[0]) != n_p2_rows:
+                    pad = np.full((n_p2_rows, int(p2.shape[1])), np.nan, dtype=float)
+                    pad[:min(n_p2_rows, int(p2.shape[0])), :] = p2[:min(n_p2_rows, int(p2.shape[0])), :]
+                    p2 = pad
+                if (block_i > 0) and (between > 0) and (len(p2_parts) > 0):
+                    p2_parts.append(np.full((n_p2_rows, between), np.nan, dtype=float))
+                p2_parts.append(p2)
+            ## END for block_i, p2 in enumerate(pseudo2d_cut_parts)...
+
+            stitched_pseudo2d = np.concatenate(p2_parts, axis=1) if len(p2_parts) > 0 else None
+        if any(c is not None for c in context_cut_parts):
+            ctx_parts: List[NDArray] = []
+            for block_i, ctx in enumerate(context_cut_parts):
+                if ctx is None:
+                    n_w = int(included_epoch_col1[block_i] - included_epoch_col0[block_i]) if (block_i < len(included_epoch_col0)) else 1
+                    ctx = np.full((4, max(n_w, 1)), np.nan, dtype=float)
+                if ctx.ndim == 1:
+                    ctx = ctx.reshape(-1, 1)
+                if ctx.shape[0] != 4 and ctx.shape[1] == 4:
+                    ctx = ctx.T
+                if int(ctx.shape[0]) != 4:
+                    pad = np.full((4, int(ctx.shape[1])), np.nan, dtype=float)
+                    pad[:min(4, int(ctx.shape[0])), :] = ctx[:min(4, int(ctx.shape[0])), :]
+                    ctx = pad
+                if (block_i > 0) and (between > 0) and (len(ctx_parts) > 0):
+                    ctx_parts.append(np.full((4, between), np.nan, dtype=float))
+                ctx_parts.append(ctx)
+            ## END for block_i, ctx in enumerate(context_cut_parts)...
+
+            stitched_context = np.concatenate(ctx_parts, axis=1) if len(ctx_parts) > 0 else None
         ## Map wall-clock ``t_delta`` into cut-out column x (midpoint of pre/post-Δ kept-epoch gap):
         plot_delta_col: Optional[float] = None
         has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
@@ -3353,21 +3457,50 @@ class SpatialSubsequenceExtraction:
             ## END for seam_k in range(1, len(chunk_ranges))...
 
         n_chunks: int = int(len(chunk_ranges))
+        n_extra_rows: int = int(stitched_pseudo2d is not None) + int(stitched_context is not None)
+        n_rows: int = int(len(names) + n_extra_rows)
         images = []
         for chunk_i, (col0, col1) in enumerate(chunk_ranges):
             n_show = int(col1 - col0)
             fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
-            fig_h = max(2.8, 1.15 * float(len(names)) + 0.35)
-            fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
+            fig_h = max(2.8, 1.15 * float(n_rows) + 0.45)
+            fig, axes = plt.subplots(n_rows, 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
             fig.set_constrained_layout_pads(h_pad=0.02, hspace=0.02, w_pad=0.02, wspace=0.02)
             axes_arr = np.atleast_1d(axes)
-            for ax, name in zip(axes_arr, names):
+            for ax_i, name in enumerate(names):
+                ax = axes_arr[ax_i]
                 mat = stitched[name][:, col0:col1]
                 ax.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
                 ax.set_ylabel(str(name), fontsize=7)
                 ax.tick_params(labelsize=6)
-            ## END for ax, name in zip(axes_arr, names)...
+            ## END for ax_i, name in enumerate(names)...
 
+            row_i = int(len(names))
+            if stitched_pseudo2d is not None:
+                ax_raw = axes_arr[row_i]
+                raw_chunk = stitched_pseudo2d[:, col0:min(col1, stitched_pseudo2d.shape[1])]
+                ax_raw.imshow(raw_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+                n_x_ref = max(1, int(raw_chunk.shape[0] // 4)) if (raw_chunk.shape[0] >= 4) else max(1, int(raw_chunk.shape[0]))
+                for ci in range(1, 4):
+                    if (ci * n_x_ref) < raw_chunk.shape[0]:
+                        ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
+                ## END for ci in range(1, 4)...
+
+                ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7)
+                ax_raw.tick_params(labelsize=6, left=False, labelleft=False)
+                row_i += 1
+            if stitched_context is not None:
+                ax_marg = axes_arr[row_i]
+                marg_chunk = stitched_context[:, col0:min(col1, stitched_context.shape[1])]
+                ax_marg.imshow(marg_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='Oranges', vmin=0.0, vmax=1.0)
+                for yi in (1.0, 2.0, 3.0):
+                    ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
+                ## END for yi in (1.0, 2.0, 3.0)...
+
+                ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7)
+                ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
+                ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=5.5, fontweight='bold')
+                ax_marg.tick_params(labelsize=6)
             axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=36)
             fig.suptitle('Spatial subsequences (non-member bins cut out)', fontsize=10)
             cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0[:n_included], included_epoch_col1[:n_included], included_epoch_starts[:n_included], included_epoch_idxs[:n_included], chunk_col0=int(col0), chunk_col1=int(col1), t_delta=t_delta)
@@ -3385,15 +3518,16 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline'], input_requires=[], output_provides=[], uses=['cls._member_bin_mask', 'cls._imshow_dual_cmap', 'cls._posterior_matrix', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 19:55', related_items=[])
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline'], input_requires=[], output_provides=[], uses=['cls._member_bin_mask', 'cls._imshow_dual_cmap', 'cls._posterior_matrix', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels', 'cls._stitch_epoch_mats'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 19:55', related_items=[])
     def save_full_timeline_dual_cmap_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path,
     px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
     cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', per_decoder_member_mask: bool = False, title: Optional[str] = None,
-    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None) -> Optional[str]:
-        """4-row concat keeping every parent-PBE time bin. Blues mark member columns; Reds mark the remainder.
+    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None,
+    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None) -> Optional[str]:
+        """Full-timeline concat keeping every parent-PBE time bin. Blues mark member columns; Reds mark the remainder.
 
         ``per_decoder_member_mask=False`` (default) uses the joint-window union on every row. ``True`` colors each decoder only from its own ``start_bin``/``end_bin`` runs. ``title=None`` keeps the spatial-subsequence title.
-        When ``t_delta`` is finite, draws the same full-height Δt bar used on ``*_pbe_4decoder_pseudo2D_concat.png`` at the pre/post-delta PBE gap (requires ``parent_epoch_starts`` or ``parent_epoch_start`` on ``spatial_df``).
+        Optional ``pseudo2d_by_epoch`` / ``context_marginals_by_epoch`` add main-concat-style extra rows (no cumulative context); pseudo2D uses the same Blues/Reds dual-cmap mask. When ``t_delta`` is finite, draws the full-height Δt bar.
         """
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
@@ -3449,7 +3583,11 @@ class SpatialSubsequenceExtraction:
         included_epoch_idxs: List[int] = []
         included_epoch_col0: List[int] = []
         included_epoch_col1: List[int] = []
+        pseudo2d_parts: List[NDArray] = []
+        context_parts: List[NDArray] = []
+        union_mask_parts: List[NDArray] = []
         running_col: int = 0
+        n_p2_rows: int = 4
         for epoch_idx in range(n_epochs):
             posterior_by_decoder: Dict[str, NDArray] = {}
             n_t = None
@@ -3475,6 +3613,7 @@ class SpatialSubsequenceExtraction:
             if (len(included_epoch_idxs) > 0) and (between > 0):
                 running_col += int(between)
             epoch_col0 = int(running_col)
+            union_mask = np.zeros((int(n_t),), dtype=bool)
             for name in names:
                 mat = posterior_by_decoder.get(name, None)
                 if mat is None:
@@ -3485,9 +3624,57 @@ class SpatialSubsequenceExtraction:
                     parts.append(np.full((mat.shape[0], between), np.nan, dtype=float))
                     mask_parts.append(np.zeros((between,), dtype=bool))
                 parts.append(mat)
-                mask_parts.append(np.asarray(masks_by_name[name], dtype=bool).reshape(-1))
+                m_i = np.asarray(masks_by_name[name], dtype=bool).reshape(-1)
+                if len(m_i) < int(n_t):
+                    m_i = np.concatenate([m_i, np.zeros((int(n_t) - len(m_i),), dtype=bool)])
+                else:
+                    m_i = m_i[:int(n_t)]
+                mask_parts.append(m_i)
+                union_mask |= m_i
             ## END for name in names...
 
+            if (len(pseudo2d_parts) > 0) and (between > 0):
+                pseudo2d_parts.append(np.full((n_p2_rows, between), np.nan, dtype=float))
+                context_parts.append(np.full((4, between), np.nan, dtype=float))
+                union_mask_parts.append(np.zeros((between,), dtype=bool))
+            p2 = None
+            if (pseudo2d_by_epoch is not None) and (0 <= int(epoch_idx) < len(pseudo2d_by_epoch)) and (pseudo2d_by_epoch[int(epoch_idx)] is not None):
+                p2 = np.asarray(pseudo2d_by_epoch[int(epoch_idx)], dtype=float)
+                if p2.ndim != 2:
+                    p2 = None
+            if p2 is None:
+                p2 = np.full((n_p2_rows, int(n_t)), np.nan, dtype=float)
+            else:
+                n_p2_rows = max(n_p2_rows, int(p2.shape[0]))
+                if int(p2.shape[1]) < int(n_t):
+                    p2 = np.concatenate([p2, np.full((p2.shape[0], int(n_t) - int(p2.shape[1])), np.nan, dtype=float)], axis=1)
+                elif int(p2.shape[1]) > int(n_t):
+                    p2 = p2[:, :int(n_t)]
+                if int(p2.shape[0]) != n_p2_rows:
+                    pad = np.full((n_p2_rows, int(n_t)), np.nan, dtype=float)
+                    pad[:min(n_p2_rows, int(p2.shape[0])), :] = p2[:min(n_p2_rows, int(p2.shape[0])), :]
+                    p2 = pad
+            pseudo2d_parts.append(p2)
+            ctx = None
+            if (context_marginals_by_epoch is not None) and (0 <= int(epoch_idx) < len(context_marginals_by_epoch)) and (context_marginals_by_epoch[int(epoch_idx)] is not None):
+                ctx = np.asarray(context_marginals_by_epoch[int(epoch_idx)], dtype=float)
+                if ctx.ndim == 1:
+                    ctx = ctx.reshape(-1, 1)
+                if ctx.ndim == 2 and ctx.shape[0] != 4 and ctx.shape[1] == 4:
+                    ctx = ctx.T
+            if (ctx is None) or (ctx.ndim != 2):
+                ctx = np.full((4, int(n_t)), np.nan, dtype=float)
+            else:
+                if int(ctx.shape[0]) != 4:
+                    pad = np.full((4, int(ctx.shape[1])), np.nan, dtype=float)
+                    pad[:min(4, int(ctx.shape[0])), :] = ctx[:min(4, int(ctx.shape[0])), :]
+                    ctx = pad
+                if int(ctx.shape[1]) < int(n_t):
+                    ctx = np.concatenate([ctx, np.full((4, int(n_t) - int(ctx.shape[1])), np.nan, dtype=float)], axis=1)
+                elif int(ctx.shape[1]) > int(n_t):
+                    ctx = ctx[:, :int(n_t)]
+            context_parts.append(ctx)
+            union_mask_parts.append(union_mask)
             running_col += int(n_t)
             included_epoch_idxs.append(int(epoch_idx))
             included_epoch_col0.append(int(epoch_col0))
@@ -3518,6 +3705,39 @@ class SpatialSubsequenceExtraction:
             else:
                 combined_masks[name] = combined_mask[:n_cols]
         ## END for name in names...
+
+        stitched_pseudo2d: Optional[NDArray] = None
+        stitched_context: Optional[NDArray] = None
+        union_member_mask: Optional[NDArray] = None
+        if (pseudo2d_by_epoch is not None) and (len(pseudo2d_parts) > 0):
+            ## Re-pad parts to final n_p2_rows:
+            fixed_p2: List[NDArray] = []
+            for part in pseudo2d_parts:
+                if int(part.shape[0]) == n_p2_rows:
+                    fixed_p2.append(part)
+                    continue
+                pad = np.full((n_p2_rows, int(part.shape[1])), np.nan, dtype=float)
+                pad[:min(n_p2_rows, int(part.shape[0])), :] = part[:min(n_p2_rows, int(part.shape[0])), :]
+                fixed_p2.append(pad)
+            ## END for part in pseudo2d_parts...
+
+            stitched_pseudo2d = np.concatenate(fixed_p2, axis=1)
+            if int(stitched_pseudo2d.shape[1]) < n_cols:
+                stitched_pseudo2d = np.concatenate([stitched_pseudo2d, np.full((n_p2_rows, n_cols - int(stitched_pseudo2d.shape[1])), np.nan, dtype=float)], axis=1)
+            elif int(stitched_pseudo2d.shape[1]) > n_cols:
+                stitched_pseudo2d = stitched_pseudo2d[:, :n_cols]
+        if (context_marginals_by_epoch is not None) and (len(context_parts) > 0):
+            stitched_context = np.concatenate(context_parts, axis=1)
+            if int(stitched_context.shape[1]) < n_cols:
+                stitched_context = np.concatenate([stitched_context, np.full((4, n_cols - int(stitched_context.shape[1])), np.nan, dtype=float)], axis=1)
+            elif int(stitched_context.shape[1]) > n_cols:
+                stitched_context = stitched_context[:, :n_cols]
+        if len(union_mask_parts) > 0:
+            union_member_mask = np.concatenate(union_mask_parts, axis=0)
+            if len(union_member_mask) < n_cols:
+                union_member_mask = np.concatenate([union_member_mask, np.zeros((n_cols - len(union_member_mask),), dtype=bool)])
+            elif len(union_member_mask) > n_cols:
+                union_member_mask = union_member_mask[:n_cols]
 
         ## Map wall-clock ``t_delta`` into stitched column x (midpoint of pre/post-Δ gap):
         plot_delta_col: Optional[float] = None
@@ -3571,22 +3791,53 @@ class SpatialSubsequenceExtraction:
 
         n_chunks: int = int(len(chunk_ranges))
         underlabel_starts = [float(epoch_start_t[int(ei)]) if (0 <= int(ei) < len(epoch_start_t)) else np.nan for ei in included_epoch_idxs]
+        n_extra_rows: int = int(stitched_pseudo2d is not None) + int(stitched_context is not None)
+        n_rows: int = int(len(names) + n_extra_rows)
         images = []
         for chunk_i, (col0, col1) in enumerate(chunk_ranges):
             n_show = int(col1 - col0)
             fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
-            fig_h = max(2.8, 1.15 * float(len(names)) + 0.35)
-            fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
+            fig_h = max(2.8, 1.15 * float(n_rows) + 0.45)
+            fig, axes = plt.subplots(n_rows, 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
             fig.set_constrained_layout_pads(h_pad=0.02, hspace=0.02, w_pad=0.02, wspace=0.02)
             axes_arr = np.atleast_1d(axes)
-            for ax, name in zip(axes_arr, names):
+            for ax_i, name in enumerate(names):
+                ax = axes_arr[ax_i]
                 mat = stitched_mats[name][:, col0:col1]
                 chunk_mask = combined_masks[name][col0:col1]
                 cls._imshow_dual_cmap(ax, mat, chunk_mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
                 ax.set_ylabel(str(name), fontsize=7)
                 ax.tick_params(labelsize=6)
-            ## END for ax, name in zip(axes_arr, names)...
+            ## END for ax_i, name in enumerate(names)...
 
+            row_i = int(len(names))
+            chunk_union = union_member_mask[col0:col1] if (union_member_mask is not None) else np.zeros((n_show,), dtype=bool)
+            if stitched_pseudo2d is not None:
+                ax_raw = axes_arr[row_i]
+                raw_chunk = stitched_pseudo2d[:, col0:col1]
+                cls._imshow_dual_cmap(ax_raw, raw_chunk, chunk_union, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
+                n_x_ref = max(1, int(raw_chunk.shape[0] // 4)) if (raw_chunk.shape[0] >= 4) else max(1, int(raw_chunk.shape[0]))
+                for ci in range(1, 4):
+                    if (ci * n_x_ref) < raw_chunk.shape[0]:
+                        ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
+                ## END for ci in range(1, 4)...
+
+                ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7)
+                ax_raw.tick_params(labelsize=6, left=False, labelleft=False)
+                row_i += 1
+            if stitched_context is not None:
+                ax_marg = axes_arr[row_i]
+                marg_chunk = stitched_context[:, col0:col1]
+                ## Context keeps Oranges for members (main-concat style) with Reds remainder:
+                cls._imshow_dual_cmap(ax_marg, marg_chunk, chunk_union, cmap_member='Oranges', cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=1.0)
+                for yi in (1.0, 2.0, 3.0):
+                    ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
+                ## END for yi in (1.0, 2.0, 3.0)...
+
+                ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7)
+                ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
+                ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=5.5, fontweight='bold')
+                ax_marg.tick_params(labelsize=6)
             axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=36)
             fig.suptitle(fig_title, fontsize=10)
             cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0, included_epoch_col1, underlabel_starts, included_epoch_idxs, chunk_col0=int(col0), chunk_col1=int(col1), t_delta=t_delta)
