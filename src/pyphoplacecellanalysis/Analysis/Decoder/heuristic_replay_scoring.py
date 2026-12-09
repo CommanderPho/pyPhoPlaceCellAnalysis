@@ -3453,6 +3453,193 @@ class SpatialSubsequenceExtraction:
         plt.close(fig)
         return str(out_path)
 
+
+@function_attributes(short_name='posterior_flow_trajectories', tags=['spatial', 'optical-flow', 'trajectory', '1D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-08 21:16', related_items=['SpatialSubsequenceExtraction'])
+def detect_posterior_flow_trajectories(posterior, x_edges, time_bin_edges=None, coherence_min: float = 0.35, max_abs_delta_v_cm: float = 25.0, min_bins: int = 3, max_lag_cm: float = 80.0) -> pd.DataFrame:
+    """Find and score 1D trajectories by column-to-column optical flow.
+
+    ``posterior`` is ``(n_pos, n_t)`` or ``{decoder_name: (n_pos, n_t)}``. Adjacent columns are matched by normalized cross-correlation; the lag of the peak is the velocity. A run continues while the match is coherent and the velocity changes by at most ``max_abs_delta_v_cm``, so a constant sweep and a smooth sigmoid stay one run and a teleport splits. Score is ``n_bins * (travel_cm / track_length) * smoothness * detail``.
+
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import detect_posterior_flow_trajectories
+    flow_df = detect_posterior_flow_trajectories(posterior, x_edges, time_bin_edges)
+    """
+    flow_columns = ['decoder_name', 'start_bin', 'end_bin', 'start_t', 'end_t', 'direction', 'n_bins', 'travel_cm', 'smoothness', 'detail', 'mean_coherence', 'score']
+
+    def _subfn_empty():
+        return pd.DataFrame(columns=flow_columns)
+
+    def _subfn_centers(n_pos: int):
+        edges = np.asarray(x_edges, dtype=float).reshape(-1)
+        if len(edges) == int(n_pos) + 1:
+            centers = 0.5 * (edges[:-1] + edges[1:])
+            track_length = float(abs(edges[-1] - edges[0]))
+        elif len(edges) == int(n_pos):
+            centers = edges.astype(float)
+            track_length = float(abs(centers[-1] - centers[0])) if (n_pos > 1) else 1.0
+        else:
+            centers = np.arange(int(n_pos), dtype=float)
+            track_length = float(max(n_pos - 1, 1))
+        if (not np.isfinite(track_length)) or (track_length <= 0.0):
+            track_length = 1.0
+        diffs = np.abs(np.diff(centers)) if (len(centers) > 1) else np.array([1.0])
+        dx = float(np.median(diffs[np.isfinite(diffs)])) if np.any(np.isfinite(diffs)) else 1.0
+        if (not np.isfinite(dx)) or (dx <= 0.0):
+            dx = 1.0
+        return centers, track_length, dx
+
+    def _subfn_times(n_t: int, start_bin: int, end_bin: int):
+        if time_bin_edges is None:
+            return float(start_bin), float(end_bin + 1)
+        edges = np.asarray(time_bin_edges, dtype=float).reshape(-1)
+        if len(edges) == int(n_t) + 1:
+            return float(edges[int(start_bin)]), float(edges[int(end_bin) + 1])
+        if len(edges) == int(n_t):
+            return float(edges[int(start_bin)]), float(edges[int(end_bin)])
+        return float(start_bin), float(end_bin + 1)
+
+    def _subfn_column_flow(col_a, col_b, max_lag_bins: int, dx: float):
+        """Return ``(v_cm, coherence)`` for one pair of posterior columns. Positive ``v_cm`` moves toward higher position."""
+        a = np.nan_to_num(np.asarray(col_a, dtype=float), nan=0.0)
+        b = np.nan_to_num(np.asarray(col_b, dtype=float), nan=0.0)
+        n = int(len(a))
+        a_sum = float(np.sum(a))
+        b_sum = float(np.sum(b))
+        if (n < 3) or (a_sum <= 0.0) or (b_sum <= 0.0):
+            return np.nan, 0.0
+        a = a / a_sum
+        b = b / b_sum
+        uniform_peak = 1.0 / float(n)
+        if (float(np.max(a)) <= (3.0 * uniform_peak)) or (float(np.max(b)) <= (3.0 * uniform_peak)):
+            return np.nan, 0.0
+        best_corr = -1.0
+        best_k = 0
+        lag_lim = int(max(0, max_lag_bins))
+        for k in range(-lag_lim, lag_lim + 1):
+            if k > 0:
+                aa = a[:n - k]
+                bb = b[k:]
+            elif k < 0:
+                aa = a[-k:]
+                bb = b[:n + k]
+            else:
+                aa = a
+                bb = b
+            if len(aa) < 3:
+                continue
+            na = float(np.linalg.norm(aa))
+            nb = float(np.linalg.norm(bb))
+            corr = float(np.dot(aa, bb) / (na * nb)) if ((na > 1e-12) and (nb > 1e-12)) else 0.0
+            if corr > best_corr:
+                best_corr = corr
+                best_k = int(k)
+        ## END for k in range(-lag_lim, lag_lim + 1)...
+
+        if best_corr < 0.0:
+            return np.nan, 0.0
+        return float(best_k) * float(dx), float(max(0.0, best_corr))
+
+    def _subfn_one_posterior(mat, decoder_name):
+        arr = np.asarray(mat, dtype=float)
+        if arr.ndim != 2:
+            return _subfn_empty()
+        n_pos, n_t = int(arr.shape[0]), int(arr.shape[1])
+        if (n_pos < 3) or (n_t < int(min_bins)):
+            return _subfn_empty()
+        centers, track_length, dx = _subfn_centers(n_pos)
+        max_lag_bins = int(max(1, round(float(max_lag_cm) / dx)))
+        mu = np.full((n_t,), np.nan, dtype=float)
+        for t_idx in range(n_t):
+            col = np.nan_to_num(arr[:, t_idx], nan=0.0)
+            col_sum = float(np.sum(col))
+            if col_sum > 0.0:
+                mu[t_idx] = float(np.dot(centers, col) / col_sum)
+        ## END for t_idx in range(n_t)...
+
+        v = np.full((n_t - 1,), np.nan, dtype=float)
+        coherence = np.zeros((n_t - 1,), dtype=float)
+        for t_idx in range(n_t - 1):
+            v_cm, coh = _subfn_column_flow(arr[:, t_idx], arr[:, t_idx + 1], max_lag_bins, dx)
+            v[t_idx] = v_cm
+            coherence[t_idx] = coh
+        ## END for t_idx in range(n_t - 1)...
+
+        runs = []
+        run_start = None
+        for step_i in range(n_t - 1):
+            coherent = bool(np.isfinite(v[step_i]) and (coherence[step_i] >= float(coherence_min)))
+            continues = False
+            if coherent and (run_start is not None) and np.isfinite(v[step_i - 1]):
+                continues = bool(abs(float(v[step_i]) - float(v[step_i - 1])) <= float(max_abs_delta_v_cm))
+            elif coherent and (run_start is None):
+                continues = True
+            if continues:
+                if run_start is None:
+                    run_start = int(step_i)
+                continue
+            if run_start is not None:
+                runs.append((int(run_start), int(step_i)))
+                run_start = None
+        ## END for step_i in range(n_t - 1)...
+
+        if run_start is not None:
+            runs.append((int(run_start), int(n_t - 1)))
+
+        rows = []
+        for start_bin, end_bin in runs:
+            n_bins = int(end_bin) - int(start_bin) + 1
+            if n_bins < int(min_bins):
+                continue
+            v_run = v[int(start_bin):int(end_bin)]
+            coh_run = coherence[int(start_bin):int(end_bin)]
+            mu_run = mu[int(start_bin):int(end_bin) + 1]
+            finite_mu = mu_run[np.isfinite(mu_run)]
+            travel_cm = float(np.sum(np.abs(np.diff(finite_mu)))) if (len(finite_mu) >= 2) else 0.0
+            finite_v = v_run[np.isfinite(v_run)]
+            if len(finite_v) >= 2:
+                smoothness = float(np.exp(-float(np.mean(np.abs(np.diff(finite_v)))) / float(max(max_abs_delta_v_cm, 1e-6))))
+                median_v = float(np.median(finite_v))
+            elif len(finite_v) == 1:
+                smoothness = 1.0
+                median_v = float(finite_v[0])
+            else:
+                smoothness = 0.0
+                median_v = 0.0
+            if abs(median_v) < 1e-6:
+                direction = 0
+            else:
+                direction = int(np.sign(median_v))
+            peakiness = []
+            for t_idx in range(int(start_bin), int(end_bin) + 1):
+                col = np.nan_to_num(arr[:, t_idx], nan=0.0)
+                col_sum = float(np.sum(col))
+                peakiness.append((float(np.max(col)) / col_sum) if (col_sum > 0.0) else 0.0)
+            ## END for t_idx in range(int(start_bin), int(end_bin) + 1)...
+
+            detail = float(np.mean(peakiness)) if (len(peakiness) > 0) else 0.0
+            mean_coherence = float(np.mean(coh_run[np.isfinite(coh_run)])) if np.any(np.isfinite(coh_run)) else 0.0
+            score = float(n_bins) * (travel_cm / float(track_length)) * float(smoothness) * float(detail)
+            start_t, end_t = _subfn_times(n_t, int(start_bin), int(end_bin))
+            rows.append(dict(decoder_name=decoder_name, start_bin=int(start_bin), end_bin=int(end_bin), start_t=start_t, end_t=end_t, direction=int(direction), n_bins=int(n_bins), travel_cm=travel_cm, smoothness=float(smoothness), detail=detail, mean_coherence=mean_coherence, score=score))
+        ## END for start_bin, end_bin in runs...
+
+        if len(rows) < 1:
+            return _subfn_empty()
+        return pd.DataFrame(rows, columns=flow_columns)
+
+    if isinstance(posterior, dict):
+        parts = []
+        for decoder_name, mat in posterior.items():
+            part = _subfn_one_posterior(mat, str(decoder_name))
+            if len(part) > 0:
+                parts.append(part)
+        ## END for decoder_name, mat in posterior.items()...
+
+        if len(parts) < 1:
+            return _subfn_empty()
+        return pd.concat(parts, axis='index', ignore_index=True)
+    return _subfn_one_posterior(posterior, None)
+
+
 class SequenceScoringComputations:
     """Class encapsulating all scoring computation methods."""
 
