@@ -3175,6 +3175,72 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
+    def _make_vertical_export_figure(cls, n_decoder_rows: int, has_pseudo2d: bool, has_context: bool, data_width_in: float, dpi: int,
+    figsize_height: float = 21.5, is_first_chunk: bool = True, is_last_chunk: bool = True):
+        """Same vertical stack as ``_subfn_render_event_chunk_figure``: fixed ``figsize_height``, GridSpec height ratios, pseudo2D then context under the 1D rows.
+
+        No ``constrained_layout`` (that collapses extra rows on a ~30k-px-wide chunk and leaves a ribbon). Y-label pad is only on the first chunk so horizontal stitches stay seamless.
+        """
+        import matplotlib.pyplot as plt
+        from matplotlib.gridspec import GridSpec
+
+        ## Ratios copied from the PBE concat (decoder posterior 2.2, pseudo2D raw 2.6, context 1.1, thin spacers). Rasters / cum-ctx / occ are omitted.
+        height_ratios: List[float] = []
+        content_slots: List[int] = []
+        n_dec: int = int(max(1, n_decoder_rows))
+        for dec_i in range(n_dec):
+            content_slots.append(int(len(height_ratios)))
+            height_ratios.append(2.2)
+            if dec_i < (n_dec - 1):
+                height_ratios.append(0.28)
+        ## END for dec_i in range(n_dec)...
+
+        if bool(has_pseudo2d):
+            height_ratios.append(0.14)
+            content_slots.append(int(len(height_ratios)))
+            height_ratios.append(2.6)
+        if bool(has_context):
+            height_ratios.append(0.14)
+            content_slots.append(int(len(height_ratios)))
+            height_ratios.append(1.1)
+        left_pad_in: float = 1.35 if bool(is_first_chunk) else 0.0
+        right_pad_in: float = 0.30 if bool(is_last_chunk) else 0.0
+        fig_w_in: float = left_pad_in + max(float(data_width_in), 1.5) + right_pad_in
+        fig_h_in: float = float(figsize_height)
+        fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=int(dpi), facecolor='white')
+        gs_left = left_pad_in / fig_w_in
+        gs_right = (fig_w_in - right_pad_in) / fig_w_in
+        gs = GridSpec(nrows=len(height_ratios), ncols=1, figure=fig, height_ratios=height_ratios, hspace=0.03, left=gs_left, right=gs_right, top=0.952, bottom=0.095)
+        axes_list = []
+        share_ax = None
+        for slot in content_slots:
+            ax = fig.add_subplot(gs[int(slot), 0], sharex=share_ax)
+            if share_ax is None:
+                share_ax = ax
+            axes_list.append(ax)
+        ## END for slot in content_slots...
+
+        return fig, np.asarray(axes_list, dtype=object)
+
+
+    @classmethod
+    def _style_export_chunk_axis(cls, ax, is_first_chunk: bool, is_last_chunk: bool, ylabel: Optional[str] = None, ylabel_fontsize: float = 7.0, show_yticklabels: bool = True) -> None:
+        """Match main PBE-concat chunk seams: ylabels only on first chunk; hide abutting spines on middle chunks."""
+        if bool(is_first_chunk):
+            if ylabel is not None:
+                ax.set_ylabel(str(ylabel), fontsize=float(ylabel_fontsize))
+            if not bool(show_yticklabels):
+                ax.tick_params(axis='y', left=False, labelleft=False)
+        else:
+            ax.tick_params(axis='y', left=False, labelleft=False)
+            ax.spines['left'].set_visible(False)
+            ax.set_ylabel('')
+        if not bool(is_last_chunk):
+            ax.spines['right'].set_visible(False)
+        ax.tick_params(labelsize=6)
+
+
+    @classmethod
     def _save_rgba_chunks(cls, images: List[Any], out_path) -> None:
         from PIL import Image as PILImage
         if len(images) < 1:
@@ -3267,8 +3333,9 @@ class SpatialSubsequenceExtraction:
     @classmethod
     @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'outcome'], input_requires=[], output_provides=[], uses=['cls._concat_posterior_blocks', 'cls._concat_matrix_windows', 'cls._joint_windows', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
     def save_outcome_concat_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path, px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
-    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None,
-    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None) -> Optional[str]:
+            t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None,
+            pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None, figsize_height: float = 21.5,
+        ) -> Optional[str]:
         """Posterior concat that drops bins which are not inside a joint spatial subsequence.
 
         Optional ``pseudo2d_by_epoch`` / ``context_marginals_by_epoch`` add the same extra rows as ``*_pbe_4decoder_pseudo2D_concat.png`` (no cumulative context). When ``t_delta`` is finite, draws the full-height Δt bar at the pre/post-delta kept-epoch gap.
@@ -3457,27 +3524,28 @@ class SpatialSubsequenceExtraction:
             ## END for seam_k in range(1, len(chunk_ranges))...
 
         n_chunks: int = int(len(chunk_ranges))
-        n_extra_rows: int = int(stitched_pseudo2d is not None) + int(stitched_context is not None)
-        n_rows: int = int(len(names) + n_extra_rows)
+        has_pseudo2d: bool = stitched_pseudo2d is not None
+        has_context: bool = stitched_context is not None
         images = []
         for chunk_i, (col0, col1) in enumerate(chunk_ranges):
             n_show = int(col1 - col0)
-            fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
-            fig_h = max(2.8, 1.15 * float(n_rows) + 0.45)
-            fig, axes = plt.subplots(n_rows, 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
-            fig.set_constrained_layout_pads(h_pad=0.02, hspace=0.02, w_pad=0.02, wspace=0.02)
-            axes_arr = np.atleast_1d(axes)
+            is_first_chunk: bool = (int(chunk_i) == 0)
+            is_last_chunk: bool = (int(chunk_i) == (n_chunks - 1))
+            data_w_in: float = (n_show * float(px_per_bin)) / float(max(dpi, 1))
+            fig, axes_arr = cls._make_vertical_export_figure(len(names), has_pseudo2d, has_context, data_w_in, int(dpi), figsize_height=float(figsize_height), is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk)
             for ax_i, name in enumerate(names):
                 ax = axes_arr[ax_i]
+                ax.set_facecolor('black')
                 mat = stitched[name][:, col0:col1]
                 ax.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
-                ax.set_ylabel(str(name), fontsize=7)
-                ax.tick_params(labelsize=6)
+                cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel=str(name))
+                ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             ## END for ax_i, name in enumerate(names)...
 
             row_i = int(len(names))
-            if stitched_pseudo2d is not None:
+            if has_pseudo2d:
                 ax_raw = axes_arr[row_i]
+                ax_raw.set_facecolor('black')
                 raw_chunk = stitched_pseudo2d[:, col0:min(col1, stitched_pseudo2d.shape[1])]
                 ax_raw.imshow(raw_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
                 n_x_ref = max(1, int(raw_chunk.shape[0] // 4)) if (raw_chunk.shape[0] >= 4) else max(1, int(raw_chunk.shape[0]))
@@ -3486,23 +3554,26 @@ class SpatialSubsequenceExtraction:
                         ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
                 ## END for ci in range(1, 4)...
 
-                ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7)
-                ax_raw.tick_params(labelsize=6, left=False, labelleft=False)
+                cls._style_export_chunk_axis(ax_raw, is_first_chunk, is_last_chunk, ylabel='pseudo2D raw\n(4 contexts)', show_yticklabels=False)
+                ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
                 row_i += 1
-            if stitched_context is not None:
+            if has_context:
                 ax_marg = axes_arr[row_i]
+                ax_marg.set_facecolor('white')
                 marg_chunk = stitched_context[:, col0:min(col1, stitched_context.shape[1])]
                 ax_marg.imshow(marg_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='Oranges', vmin=0.0, vmax=1.0)
                 for yi in (1.0, 2.0, 3.0):
                     ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
                 ## END for yi in (1.0, 2.0, 3.0)...
 
-                ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7)
-                ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
-                ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=5.5, fontweight='bold')
-                ax_marg.tick_params(labelsize=6)
+                cls._style_export_chunk_axis(ax_marg, is_first_chunk, is_last_chunk, ylabel='Context P\n(4-way)')
+                if is_first_chunk:
+                    ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
+                    ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold')
+                ax_marg.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=36)
-            fig.suptitle('Spatial subsequences (non-member bins cut out)', fontsize=10)
+            if is_first_chunk:
+                fig.text(0.01, 0.981, 'Spatial subsequences (non-member bins cut out)', ha='left', va='bottom', fontsize=10, fontweight='bold')
             cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0[:n_included], included_epoch_col1[:n_included], included_epoch_starts[:n_included], included_epoch_idxs[:n_included], chunk_col0=int(col0), chunk_col1=int(col1), t_delta=t_delta)
             if (plot_delta_col is not None) and (float(col0) <= float(plot_delta_col) <= float(col1)):
                 local_x = float(plot_delta_col) - float(col0)
@@ -3523,7 +3594,7 @@ class SpatialSubsequenceExtraction:
     px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
     cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', per_decoder_member_mask: bool = False, title: Optional[str] = None,
     t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None,
-    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None) -> Optional[str]:
+    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None, figsize_height: float = 21.5) -> Optional[str]:
         """Full-timeline concat keeping every parent-PBE time bin. Blues mark member columns; Reds mark the remainder.
 
         ``per_decoder_member_mask=False`` (default) uses the joint-window union on every row. ``True`` colors each decoder only from its own ``start_bin``/``end_bin`` runs. ``title=None`` keeps the spatial-subsequence title.
@@ -3791,29 +3862,30 @@ class SpatialSubsequenceExtraction:
 
         n_chunks: int = int(len(chunk_ranges))
         underlabel_starts = [float(epoch_start_t[int(ei)]) if (0 <= int(ei) < len(epoch_start_t)) else np.nan for ei in included_epoch_idxs]
-        n_extra_rows: int = int(stitched_pseudo2d is not None) + int(stitched_context is not None)
-        n_rows: int = int(len(names) + n_extra_rows)
+        has_pseudo2d: bool = stitched_pseudo2d is not None
+        has_context: bool = stitched_context is not None
         images = []
         for chunk_i, (col0, col1) in enumerate(chunk_ranges):
             n_show = int(col1 - col0)
-            fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
-            fig_h = max(2.8, 1.15 * float(n_rows) + 0.45)
-            fig, axes = plt.subplots(n_rows, 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
-            fig.set_constrained_layout_pads(h_pad=0.02, hspace=0.02, w_pad=0.02, wspace=0.02)
-            axes_arr = np.atleast_1d(axes)
+            is_first_chunk: bool = (int(chunk_i) == 0)
+            is_last_chunk: bool = (int(chunk_i) == (n_chunks - 1))
+            data_w_in: float = (n_show * float(px_per_bin)) / float(max(dpi, 1))
+            fig, axes_arr = cls._make_vertical_export_figure(len(names), has_pseudo2d, has_context, data_w_in, int(dpi), figsize_height=float(figsize_height), is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk)
             for ax_i, name in enumerate(names):
                 ax = axes_arr[ax_i]
+                ax.set_facecolor('white')
                 mat = stitched_mats[name][:, col0:col1]
                 chunk_mask = combined_masks[name][col0:col1]
                 cls._imshow_dual_cmap(ax, mat, chunk_mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
-                ax.set_ylabel(str(name), fontsize=7)
-                ax.tick_params(labelsize=6)
+                cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel=str(name))
+                ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             ## END for ax_i, name in enumerate(names)...
 
             row_i = int(len(names))
             chunk_union = union_member_mask[col0:col1] if (union_member_mask is not None) else np.zeros((n_show,), dtype=bool)
-            if stitched_pseudo2d is not None:
+            if has_pseudo2d:
                 ax_raw = axes_arr[row_i]
+                ax_raw.set_facecolor('white')
                 raw_chunk = stitched_pseudo2d[:, col0:col1]
                 cls._imshow_dual_cmap(ax_raw, raw_chunk, chunk_union, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
                 n_x_ref = max(1, int(raw_chunk.shape[0] // 4)) if (raw_chunk.shape[0] >= 4) else max(1, int(raw_chunk.shape[0]))
@@ -3822,11 +3894,12 @@ class SpatialSubsequenceExtraction:
                         ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
                 ## END for ci in range(1, 4)...
 
-                ax_raw.set_ylabel('pseudo2D raw\n(4 contexts)', fontsize=7)
-                ax_raw.tick_params(labelsize=6, left=False, labelleft=False)
+                cls._style_export_chunk_axis(ax_raw, is_first_chunk, is_last_chunk, ylabel='pseudo2D raw\n(4 contexts)', show_yticklabels=False)
+                ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
                 row_i += 1
-            if stitched_context is not None:
+            if has_context:
                 ax_marg = axes_arr[row_i]
+                ax_marg.set_facecolor('white')
                 marg_chunk = stitched_context[:, col0:col1]
                 ## Context keeps Oranges for members (main-concat style) with Reds remainder:
                 cls._imshow_dual_cmap(ax_marg, marg_chunk, chunk_union, cmap_member='Oranges', cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=1.0)
@@ -3834,12 +3907,14 @@ class SpatialSubsequenceExtraction:
                     ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
                 ## END for yi in (1.0, 2.0, 3.0)...
 
-                ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7)
-                ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
-                ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=5.5, fontweight='bold')
-                ax_marg.tick_params(labelsize=6)
+                cls._style_export_chunk_axis(ax_marg, is_first_chunk, is_last_chunk, ylabel='Context P\n(4-way)')
+                if is_first_chunk:
+                    ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
+                    ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold')
+                ax_marg.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=36)
-            fig.suptitle(fig_title, fontsize=10)
+            if is_first_chunk:
+                fig.text(0.01, 0.981, fig_title, ha='left', va='bottom', fontsize=10, fontweight='bold')
             cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0, included_epoch_col1, underlabel_starts, included_epoch_idxs, chunk_col0=int(col0), chunk_col1=int(col1), t_delta=t_delta)
             if (plot_delta_col is not None) and (float(col0) <= float(plot_delta_col) <= float(col1)):
                 local_x = float(plot_delta_col) - float(col0)
