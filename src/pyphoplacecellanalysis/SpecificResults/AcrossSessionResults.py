@@ -5521,6 +5521,162 @@ class AcrossSessionHelpers:
         return fat_df
 
 
+    @function_attributes(short_name=None, tags=['traj', 'phenotype', 'FAT', 'merge', 'PBE', 'spatial', 'flow'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-09 07:55', related_items=['merge_pbe_flickering_onto_fat_df', 'classify_both_methods'])
+    @classmethod
+    def merge_pbe_traj_phenotypes_onto_fat_df(cls, fat_df: pd.DataFrame, phenotypes_by_method: Optional[Dict[str, pd.DataFrame]], start_tol_sec: float = 0.05, debug_print: bool = True) -> pd.DataFrame:
+        """Left-merge dual-method traj phenotype labels onto FAT PBE/ripple rows without changing row count.
+
+        ``phenotypes_by_method`` maps method name (``spatial_pli``, ``flow``) -> per-epoch phenotype dataframe from
+        ``classify_both_methods``. Transfer columns are prefixed with ``{method}_`` (e.g. ``flow_phenotype``).
+        Adds ``traj_phenotype_agree`` when both methods are present.
+        """
+        if (fat_df is None) or (len(fat_df) == 0) or (phenotypes_by_method is None) or (len(phenotypes_by_method) == 0):
+            return fat_df
+
+        fat_df = deepcopy(fat_df)
+        n_rows_before: int = len(fat_df)
+
+        left_join_col: Optional[str] = None
+        for a_candidate_col in ('parent_epoch_start_t', 'parent_epoch_start', 'epoch_start_t', 'ripple_start_t', 'start'):
+            if a_candidate_col in fat_df.columns:
+                left_join_col = a_candidate_col
+                break
+        ## END for a_candidate_col in (...)....
+        if left_join_col is None:
+            if debug_print:
+                print('WARN: merge_pbe_traj_phenotypes_onto_fat_df: FAT_df missing epoch-start join column; skipping.')
+            return fat_df
+
+        if 'known_named_decoding_epochs_type' in fat_df.columns:
+            is_pbe_row = fat_df['known_named_decoding_epochs_type'].isin(['pbe', 'ripple'])
+        else:
+            if debug_print:
+                print('WARN: merge_pbe_traj_phenotypes_onto_fat_df: FAT_df missing known_named_decoding_epochs_type; merging all rows.')
+            is_pbe_row = pd.Series(True, index=fat_df.index)
+
+        n_pbe_rows: int = int(is_pbe_row.sum())
+        if n_pbe_rows == 0:
+            if debug_print:
+                print('WARN: merge_pbe_traj_phenotypes_onto_fat_df: no PBE/ripple rows on FAT_df; skipping.')
+            return fat_df
+
+        reserved_cols = {'session_name', 'epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'method', 'start', 'stop', 'label'}
+        phenotype_core_cols = ['phenotype', 'is_concurrent', 'is_time_multiplex', 'is_solo_context', 'is_non_replay',
+                               'n_qualifying_runs', 'n_active_decoders', 'n_active_track_contexts', 'max_concurrent_decoders',
+                               'coverage_frac', 'dominant_track_context', 'best_quality']
+
+        left_pbe = fat_df.loc[is_pbe_row].copy()
+        left_pbe = left_pbe.reset_index(names='_orig_index')
+        if 'session_name' in left_pbe.columns:
+            left_pbe['session_name'] = left_pbe['session_name'].astype(str).str.replace('_', '-', regex=False)
+        left_pbe['_traj_join_start'] = pd.to_numeric(left_pbe[left_join_col], errors='coerce')
+
+        merged_method_phenotype_cols: List[str] = []
+        for method_name, phenotypes_df in phenotypes_by_method.items():
+            if (phenotypes_df is None) or (len(phenotypes_df) == 0):
+                continue
+            method_key = str(method_name).strip()
+            right_df = deepcopy(phenotypes_df)
+            if 'session_name' in right_df.columns:
+                right_df['session_name'] = right_df['session_name'].astype(str).str.replace('_', '-', regex=False)
+            if 'parent_epoch_start' not in right_df.columns:
+                if debug_print:
+                    print(f'WARN: merge_pbe_traj_phenotypes_onto_fat_df: phenotypes for {method_key} missing parent_epoch_start; skipping.')
+                continue
+            right_df['_traj_join_start'] = pd.to_numeric(right_df['parent_epoch_start'], errors='coerce')
+
+            transfer_src_cols = [c for c in phenotype_core_cols if c in right_df.columns]
+            if len(transfer_src_cols) == 0:
+                transfer_src_cols = [c for c in right_df.columns if (c not in reserved_cols) and (not str(c).startswith('_')) and (c not in fat_df.columns)]
+            if len(transfer_src_cols) == 0:
+                continue
+
+            prefixed = {c: f'{method_key}_{c}' for c in transfer_src_cols}
+            right_xfer = right_df[['_traj_join_start'] + ([c for c in ('session_name',) if c in right_df.columns]) + transfer_src_cols].copy()
+            right_xfer = right_xfer.rename(columns=prefixed)
+            transfer_col_names = list(prefixed.values())
+            for a_col in transfer_col_names:
+                if a_col not in fat_df.columns:
+                    fat_df[a_col] = np.nan
+            ## END for a_col in transfer_col_names....
+
+            exact_keys = ['_traj_join_start']
+            if ('session_name' in left_pbe.columns) and ('session_name' in right_xfer.columns):
+                exact_keys.append('session_name')
+
+            right_exact = right_xfer[exact_keys + transfer_col_names].drop_duplicates(subset=exact_keys, keep='first')
+            exact_merged = left_pbe[exact_keys + ['_orig_index']].merge(right_exact, how='left', on=exact_keys)
+            if len(exact_merged) != len(left_pbe):
+                raise ValueError(f'merge_pbe_traj_phenotypes_onto_fat_df: exact left-merge changed PBE row count for {method_key} ({len(left_pbe)} -> {len(exact_merged)}); refusing to apply')
+
+            exact_hit = exact_merged[transfer_col_names[0]].notna()
+            if int(exact_hit.sum()) > 0:
+                fat_df.loc[exact_merged.loc[exact_hit, '_orig_index'].to_numpy(), transfer_col_names] = exact_merged.loc[exact_hit, transfer_col_names].to_numpy()
+
+            unmatched_mask = ~exact_hit
+            n_asof = 0
+            if int(unmatched_mask.sum()) > 0:
+                left_unmatched = left_pbe.loc[unmatched_mask.to_numpy()].copy()
+                left_valid = left_unmatched['_traj_join_start'].notna()
+                if 'session_name' in exact_keys:
+                    left_valid = left_valid & left_unmatched['session_name'].notna()
+                left_unmatched = left_unmatched.loc[left_valid].copy()
+                right_asof = right_xfer.copy()
+                right_valid = right_asof['_traj_join_start'].notna()
+                if 'session_name' in exact_keys:
+                    right_valid = right_valid & right_asof['session_name'].notna()
+                right_asof = right_asof.loc[right_valid].copy()
+                asof_parts: List[pd.DataFrame] = []
+                if ('session_name' in exact_keys) and (len(left_unmatched) > 0) and (len(right_asof) > 0):
+                    right_grouped = {k: g for k, g in right_asof.groupby('session_name', sort=False, dropna=False)}
+                    for sess_name, left_grp in left_unmatched.groupby('session_name', sort=False, dropna=False):
+                        right_grp = right_grouped.get(sess_name)
+                        if (right_grp is None) or (len(right_grp) < 1):
+                            continue
+                        left_grp = left_grp.sort_values('_traj_join_start', kind='mergesort')
+                        right_grp = right_grp.sort_values('_traj_join_start', kind='mergesort')
+                        asof_parts.append(pd.merge_asof(
+                            left_grp[['_orig_index', '_traj_join_start']],
+                            right_grp[['_traj_join_start'] + transfer_col_names],
+                            on='_traj_join_start',
+                            direction='nearest', tolerance=float(start_tol_sec),
+                        ))
+                    ## END for sess_name, left_grp in left_unmatched.groupby(...)...
+                elif (len(left_unmatched) > 0) and (len(right_asof) > 0):
+                    left_unmatched = left_unmatched.sort_values('_traj_join_start', kind='mergesort')
+                    right_asof = right_asof.sort_values('_traj_join_start', kind='mergesort')
+                    asof_parts.append(pd.merge_asof(
+                        left_unmatched[['_orig_index', '_traj_join_start']],
+                        right_asof[['_traj_join_start'] + transfer_col_names],
+                        on='_traj_join_start',
+                        direction='nearest', tolerance=float(start_tol_sec),
+                    ))
+                if len(asof_parts) > 0:
+                    asof_merged = pd.concat(asof_parts, axis='index', ignore_index=True)
+                    asof_hit = asof_merged[transfer_col_names[0]].notna()
+                    n_asof = int(asof_hit.sum())
+                    if n_asof > 0:
+                        fat_df.loc[asof_merged.loc[asof_hit, '_orig_index'].to_numpy(), transfer_col_names] = asof_merged.loc[asof_hit, transfer_col_names].to_numpy()
+            ## END if int(unmatched_mask.sum()) > 0...
+
+            if f'{method_key}_phenotype' in transfer_col_names:
+                merged_method_phenotype_cols.append(f'{method_key}_phenotype')
+            n_matched_method = int(fat_df.loc[left_pbe['_orig_index'].to_numpy(), transfer_col_names[0]].notna().sum())
+            if debug_print:
+                print(f'merge_pbe_traj_phenotypes_onto_fat_df[{method_key}]: matched {n_matched_method}/{n_pbe_rows} (exact={int(exact_hit.sum())}, asof={n_asof}); added {len(transfer_col_names)} columns.')
+        ## END for method_name, phenotypes_df in phenotypes_by_method.items()...
+
+        if ('spatial_pli_phenotype' in fat_df.columns) and ('flow_phenotype' in fat_df.columns):
+            spat = fat_df['spatial_pli_phenotype'].astype(str)
+            flow = fat_df['flow_phenotype'].astype(str)
+            both = fat_df['spatial_pli_phenotype'].notna() & fat_df['flow_phenotype'].notna()
+            fat_df['traj_phenotype_agree'] = np.where(both, spat.eq(flow), np.nan)
+
+        if len(fat_df) != n_rows_before:
+            raise ValueError(f'merge_pbe_traj_phenotypes_onto_fat_df: FAT row count changed ({n_rows_before} -> {len(fat_df)}); refusing to apply')
+        return fat_df
+
+
     @function_attributes(short_name=None, tags=['parse', 'PBE_epochs_from_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_filename'], used_by=['load_PBE_epochs_from_subsequences_csvs'], creation_date='2026-12-08 07:45', related_items=[])
     @classmethod
     def parse_PBE_epochs_from_subsequences_filename(cls, path: Union[Path, str], should_print_unparsable_filenames: bool = False) -> Tuple[Optional[datetime], Optional[str], Optional[str], Optional[str], Optional[str]]:
