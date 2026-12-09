@@ -5910,7 +5910,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       min_num_time_bins_for_subsequence_pbe: Optional[int] = 3, subseq_len_ignoring_intrusions: Optional[int] = 5, subseq_track_coverage_score: Optional[float] = 0.15,
                                                                       keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
-                                                                      export_spatial_subsequences: bool = True, spatial_subseq_example_epoch_idx: Optional[int] = None,
+                                                                      export_spatial_subsequences: bool = True, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
@@ -5920,7 +5920,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `subseq_heuristic_enable_debug_labels=True`, tiny OverlayLabels-style heuristic scores are drawn centered above each per-decoder subsequence interval in the white gutter above each 1D posterior.
 
-    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar), a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar), and one step-by-step explainer (`_spatial_subsequence_steps.png`). The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar). `spatial_subseq_example_epoch_idx` picks the explainer epoch; the default is the first event with at least two joint subsequences and one concurrent decoder pair.
+    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar) and a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar). Step-by-step explainers (`*_spatial_subsequence_steps_epoch{i}.png`) are skipped unless `spatial_subseq_steps_epoch_idxs` is a non-empty list (e.g. `[3, 19, 150]`). The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar).
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5987,10 +5987,19 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     masked_pbe_cmap = str(kwargs.pop('masked_pbe_cmap', masked_pbe_cmap)) if ('masked_pbe_cmap' in kwargs) else str(masked_pbe_cmap)
     subseq_heuristic_enable_debug_labels = bool(kwargs.pop('subseq_heuristic_enable_debug_labels', subseq_heuristic_enable_debug_labels)) if ('subseq_heuristic_enable_debug_labels' in kwargs) else bool(subseq_heuristic_enable_debug_labels)
     export_spatial_subsequences = bool(kwargs.pop('export_spatial_subsequences', export_spatial_subsequences)) if ('export_spatial_subsequences' in kwargs) else bool(export_spatial_subsequences)
+    if 'spatial_subseq_steps_epoch_idxs' in kwargs:
+        spatial_subseq_steps_epoch_idxs = kwargs.pop('spatial_subseq_steps_epoch_idxs')
+    # Legacy singular override → one-element list (no auto-pick when omitted)
     if 'spatial_subseq_example_epoch_idx' in kwargs:
-        spatial_subseq_example_epoch_idx = kwargs.pop('spatial_subseq_example_epoch_idx')
-    if spatial_subseq_example_epoch_idx is not None:
-        spatial_subseq_example_epoch_idx = int(spatial_subseq_example_epoch_idx)
+        _legacy_steps_epoch_idx = kwargs.pop('spatial_subseq_example_epoch_idx')
+        if (spatial_subseq_steps_epoch_idxs is None) and (_legacy_steps_epoch_idx is not None):
+            spatial_subseq_steps_epoch_idxs = [int(_legacy_steps_epoch_idx)]
+    if spatial_subseq_steps_epoch_idxs is None:
+        spatial_subseq_steps_epoch_idxs = []
+    elif isinstance(spatial_subseq_steps_epoch_idxs, (int, np.integer)):
+        spatial_subseq_steps_epoch_idxs = [int(spatial_subseq_steps_epoch_idxs)]
+    else:
+        spatial_subseq_steps_epoch_idxs = [int(x) for x in list(spatial_subseq_steps_epoch_idxs)]
 
     print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, use_PBE_epochs_from_subsequences={use_PBE_epochs_from_subsequences}, keep_non_subsequence_PBEs_masked={keep_non_subsequence_PBEs_masked}, masked_pbe_cmap={masked_pbe_cmap}, subseq_heuristic_enable_debug_labels={subseq_heuristic_enable_debug_labels}, ...)', flush=True)
     callback_outputs: Dict[str, Any] = {
@@ -6003,7 +6012,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_cmap': str(masked_pbe_cmap), 'n_masked_parent_pbe_events': None,
         'subseq_heuristic_enable_debug_labels': bool(subseq_heuristic_enable_debug_labels), 'n_subseq_heuristic_debug_label_entries': None,
         'export_spatial_subsequences': bool(export_spatial_subsequences), 'spatial_subsequences_csv_path': None, 'n_spatial_subsequence_rows': None,
-        'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subseq_example_epoch_idx': None,
+        'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subsequences_steps_paths': None, 'spatial_subseq_steps_epoch_idxs': list(spatial_subseq_steps_epoch_idxs),
         'posterior_flow_trajectories_csv_path': None, 'n_posterior_flow_trajectory_rows': None, 'posterior_flow_trajectories_dual_cmap_path': None,
         'error': None,
     }
@@ -7594,9 +7603,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 callback_outputs['spatial_subsequences_dual_cmap_path'] = saved_dual
                 if saved_dual is not None:
                     print(f'\tsaved spatial subsequence dual-cmap full-timeline figure -> {Path(saved_dual).resolve().as_uri()}', flush=True)
-                example_epoch_idx = SpatialSubsequenceExtraction.choose_example_epoch_idx(spatial_subsequences_df, override_epoch_idx=spatial_subseq_example_epoch_idx)
-                callback_outputs['spatial_subseq_example_epoch_idx'] = example_epoch_idx
-                if (example_epoch_idx is not None) and (spatial_parent_epochs_ref is not None) and (0 <= int(example_epoch_idx) < int(len(spatial_parent_epochs_ref))):
+                # Steps explainers only when caller passes an explicit epoch list (e.g. [3, 19, 150]); never auto-picked.
+                saved_steps_paths: List[Any] = []
+                for example_epoch_idx in list(spatial_subseq_steps_epoch_idxs):
+                    if (spatial_parent_epochs_ref is None) or (not (0 <= int(example_epoch_idx) < int(len(spatial_parent_epochs_ref)))):
+                        print(f'WARN: skip spatial subsequence steps export for epoch_idx={int(example_epoch_idx)} (out of range or missing parent epochs)', flush=True)
+                        continue
                     example_posts: Dict[str, NDArray] = {}
                     for a_name in decoder_names:
                         if (a_name not in spatial_decoder_results_ref) or (a_name not in spatial_x_edges):
@@ -7604,16 +7616,21 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                         example_posts[a_name] = SpatialSubsequenceExtraction._posterior_matrix(spatial_decoder_results_ref[a_name], int(example_epoch_idx))
                     ## END for a_name in decoder_names...
 
-                    if len(example_posts) > 0:
-                        example_n_t = int(next(iter(example_posts.values())).shape[1])
-                        example_t0 = float(spatial_parent_epochs_ref['start'].iloc[int(example_epoch_idx)])
-                        example_t1 = float(spatial_parent_epochs_ref['stop'].iloc[int(example_epoch_idx)])
-                        example_edges = SpatialSubsequenceExtraction._time_edges_for_epoch(spatial_decoder_results_ref[next(iter(example_posts.keys()))], int(example_epoch_idx), example_n_t, example_t0, example_t1)
-                        steps_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequence_steps_epoch{int(example_epoch_idx)}.png')
-                        saved_steps = SpatialSubsequenceExtraction.save_steps_png(example_posts, {k: spatial_x_edges[k] for k in example_posts.keys()}, example_edges, parent_epoch_start=example_t0, parent_epoch_stop=example_t1, epoch_idx=int(example_epoch_idx), out_path=steps_path, same_thresh_cm=float(spatial_same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=spatial_track_lengths, dpi=int(dpi))
-                        callback_outputs['spatial_subsequences_steps_path'] = saved_steps
-                        if saved_steps is not None:
-                            print(f'\tsaved spatial subsequence step figure (epoch {int(example_epoch_idx)}) -> {Path(saved_steps).resolve().as_uri()}', flush=True)
+                    if len(example_posts) < 1:
+                        continue
+                    example_n_t = int(next(iter(example_posts.values())).shape[1])
+                    example_t0 = float(spatial_parent_epochs_ref['start'].iloc[int(example_epoch_idx)])
+                    example_t1 = float(spatial_parent_epochs_ref['stop'].iloc[int(example_epoch_idx)])
+                    example_edges = SpatialSubsequenceExtraction._time_edges_for_epoch(spatial_decoder_results_ref[next(iter(example_posts.keys()))], int(example_epoch_idx), example_n_t, example_t0, example_t1)
+                    steps_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequence_steps_epoch{int(example_epoch_idx)}.png')
+                    saved_steps = SpatialSubsequenceExtraction.save_steps_png(example_posts, {k: spatial_x_edges[k] for k in example_posts.keys()}, example_edges, parent_epoch_start=example_t0, parent_epoch_stop=example_t1, epoch_idx=int(example_epoch_idx), out_path=steps_path, same_thresh_cm=float(spatial_same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=spatial_track_lengths, dpi=int(dpi))
+                    if saved_steps is not None:
+                        saved_steps_paths.append(saved_steps)
+                        print(f'\tsaved spatial subsequence step figure (epoch {int(example_epoch_idx)}) -> {Path(saved_steps).resolve().as_uri()}', flush=True)
+                ## END for example_epoch_idx in list(spatial_subseq_steps_epoch_idxs)...
+
+                callback_outputs['spatial_subsequences_steps_paths'] = list(saved_steps_paths)
+                callback_outputs['spatial_subsequences_steps_path'] = saved_steps_paths[0] if (len(saved_steps_paths) > 0) else None
             except Exception as spatial_fig_err:
                 print(f'WARN: spatial subsequence figure export failed ({spatial_fig_err})', flush=True)
                 if debug_print:
