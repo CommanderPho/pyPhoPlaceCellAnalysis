@@ -6486,20 +6486,38 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for ei in range(event_i0, event_i1)...
 
 
-    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 5.25, half_gap_bins: float = 0.35, y_axes_frac: float = -0.04) -> None:
-        """Two vertical labels under each PBE: ``start_t`` (left) and epoch ID (right); pair centered on column mid."""
+    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 5.5, half_gap_bins: float = 1.6, y_axes_frac: float = -0.06) -> None:
+        """Two vertical labels under each PBE: ``delta_rel_start_t`` (left) and epoch ID (right); pair centered on column mid.
+
+        ``delta_rel_start_t = start_t - t_delta`` when ``t_delta`` is finite. Gap is floored from font size so rotated time text does not hide the epoch ID.
+        """
+        has_t_delta_lbl: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        t_offset: float = float(t_delta) if has_t_delta_lbl else 0.0
+        fig = ax.figure
+        try:
+            fig.canvas.draw()
+            bbox = ax.get_window_extent()
+            x_left, x_right = ax.get_xlim()
+            data_per_px = float(abs(x_right - x_left)) / float(max(bbox.width, 1.0))
+            font_gap_bins = float(fontsize) * 0.85 * (float(fig.dpi) / 72.0) * data_per_px
+        except Exception:
+            font_gap_bins = float(half_gap_bins)
+        dx_nominal = float(max(float(half_gap_bins), font_gap_bins))
         xform = ax.get_xaxis_transform()
-        text_kw = dict(rotation=90, ha='right', va='top', fontsize=float(fontsize), clip_on=False, color='#222222', zorder=50.0)
+        start_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize), clip_on=False, color='#333333', zorder=50.0)
+        id_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize) + 0.5, fontweight='bold', clip_on=False, color='#111111', zorder=51.0)
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
             mid_x = 0.5 * (dx0 + dx1)
             width = max(dx1 - dx0, 1e-6)
-            dx = float(min(float(half_gap_bins), 0.25 * width))
+            dx = float(max(0.55, min(dx_nominal, 0.42 * width)))
             start_t = float(pbe_epochs_df['start'].iloc[ei])
             if np.isfinite(start_t):
-                ax.text(mid_x - dx, float(y_axes_frac), f'{start_t:.1f}', transform=xform, **text_kw)
-            ax.text(mid_x + dx, float(y_axes_frac), f'{int(ei)}', transform=xform, **text_kw)
+                delta_rel_start_t = float(start_t) - t_offset
+                time_txt = f'{delta_rel_start_t:+.1f}' if has_t_delta_lbl else f'{start_t:.1f}'
+                ax.text(mid_x - dx, float(y_axes_frac), time_txt, transform=xform, **start_kw)
+            ax.text(mid_x + dx, float(y_axes_frac), f'{int(ei)}', transform=xform, **id_kw)
         ## END for ei in range(event_i0, event_i1)...
 
 
@@ -6551,7 +6569,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             slot_occ = 18
         gs_left_frac: float = left_pad_in / fig_w_in
         gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
-        gs_bottom_frac: float = 0.078
+        gs_bottom_frac: float = 0.095
         gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
                       left=gs_left_frac, right=gs_right_frac, top=0.952, bottom=gs_bottom_frac)
 

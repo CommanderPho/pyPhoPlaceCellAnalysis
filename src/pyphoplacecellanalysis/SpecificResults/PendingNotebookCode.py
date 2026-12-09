@@ -8753,12 +8753,93 @@ class SpatialSubsequencePosthocExplorer:
 
 
     @classmethod
-    def extract_epoch_posteriors_from_h5_dict(cls, out_dict: Dict[str, Any], epoch_idx: int, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None) -> Tuple[Dict[str, NDArray], NDArray, Dict[str, NDArray]]:
+    def resolve_target_start_t_from_epoch_df(cls, epoch_df: pd.DataFrame, t_delta: Optional[float] = None) -> Optional[float]:
+        """Absolute wall-clock start for H5 matching: ``parent_epoch_start``, else ``start_t``, else ``delta_aligned_* + t_delta``."""
+        if (epoch_df is None) or (len(epoch_df) < 1):
+            return None
+        for col in ('parent_epoch_start', 'start_t', 'start'):
+            if col not in epoch_df.columns:
+                continue
+            vals = pd.to_numeric(epoch_df[col], errors='coerce').to_numpy(dtype=float)
+            finite_vals = vals[np.isfinite(vals)]
+            if len(finite_vals) > 0:
+                return float(np.nanmin(finite_vals))
+        ## END for col in ('parent_epoch_start', 'start_t', 'start')...
+
+        has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        for col in ('delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_rel_start_t'):
+            if (not has_t_delta) or (col not in epoch_df.columns):
+                continue
+            vals = pd.to_numeric(epoch_df[col], errors='coerce').to_numpy(dtype=float)
+            finite_vals = vals[np.isfinite(vals)]
+            if len(finite_vals) > 0:
+                return float(np.nanmin(finite_vals) + float(t_delta))
+        ## END for col in ('delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_rel_start_t')...
+
+        return None
+
+
+    @classmethod
+    def resolve_h5_epoch_idx_by_start_t(cls, out_dict: Dict[str, Any], target_start_t: float, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None, start_tol_sec: float = 0.01) -> Optional[int]:
+        """Nearest H5 epoch whose ``time_bin_edges[0]`` is within ``start_tol_sec`` of ``target_start_t`` (same 0.01s tolerance as batch PBE joins)."""
+        if (out_dict is None) or (not np.isfinite(float(target_start_t))):
+            return None
+        names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
+        edges_list = None
+        for decoder_name in names:
+            dec_blob = out_dict.get(decoder_name, {}).get(epochs_name, None)
+            if dec_blob is None:
+                continue
+            cand = dec_blob.get('time_bin_edges', None)
+            if (cand is not None) and (len(cand) > 0):
+                edges_list = cand
+                break
+        ## END for decoder_name in names...
+
+        if edges_list is None:
+            return None
+        starts = np.full((len(edges_list),), np.nan, dtype=float)
+        for ei, edges in enumerate(edges_list):
+            if edges is None:
+                continue
+            arr = np.asarray(edges, dtype=float).reshape(-1)
+            if len(arr) > 0 and np.isfinite(arr[0]):
+                starts[ei] = float(arr[0])
+        ## END for ei, edges in enumerate(edges_list)...
+
+        finite_mask = np.isfinite(starts)
+        if not np.any(finite_mask):
+            return None
+        diffs = np.abs(starts - float(target_start_t))
+        diffs = np.where(finite_mask, diffs, np.inf)
+        best_i = int(np.argmin(diffs))
+        if (not np.isfinite(diffs[best_i])) or (float(diffs[best_i]) > float(start_tol_sec)):
+            return None
+        return int(best_i)
+
+
+    @classmethod
+    def extract_epoch_posteriors_from_h5_dict(cls, out_dict: Dict[str, Any], epoch_idx: Optional[int] = None, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None,
+    target_start_t: Optional[float] = None, start_tol_sec: float = 0.01) -> Tuple[Dict[str, NDArray], NDArray, Dict[str, NDArray]]:
         """Pull ``(n_pos, n_t)`` posteriors, shared time edges, and per-decoder x-edges for one ripple/laps epoch from an H5 load dict.
+
+        Prefer matching ``target_start_t`` to H5 ``time_bin_edges[0]`` within ``start_tol_sec`` (default 0.01s). Falls back to ordinal ``epoch_idx`` only if time match fails.
 
         Returns:
             (posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
         """
+        resolved_idx: Optional[int] = None
+        if (target_start_t is not None) and np.isfinite(float(target_start_t)):
+            resolved_idx = cls.resolve_h5_epoch_idx_by_start_t(out_dict, float(target_start_t), epochs_name=epochs_name, decoder_names=decoder_names, start_tol_sec=float(start_tol_sec))
+            if resolved_idx is not None:
+                print(f'H5 epoch resolved by start_t≈{float(target_start_t):.6f} (tol={float(start_tol_sec)}s) -> h5_epoch_idx={int(resolved_idx)}' + (f' (csv epoch_idx={int(epoch_idx)})' if (epoch_idx is not None) else ''))
+            elif epoch_idx is not None:
+                print(f'WARN: no H5 epoch within {float(start_tol_sec)}s of start_t={float(target_start_t):.6f}; falling back to ordinal epoch_idx={int(epoch_idx)}')
+        if resolved_idx is None:
+            if epoch_idx is None:
+                return {}, np.asarray([], dtype=float), {}
+            resolved_idx = int(epoch_idx)
+
         names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
         posterior_by_decoder: Dict[str, NDArray] = {}
         time_bin_edges: Optional[NDArray] = None
@@ -8768,9 +8849,9 @@ class SpatialSubsequencePosthocExplorer:
             if dec_blob is None:
                 continue
             p_list = dec_blob.get('p_x_given_n', None)
-            if (p_list is None) or (int(epoch_idx) >= len(p_list)):
+            if (p_list is None) or (int(resolved_idx) >= len(p_list)):
                 continue
-            mat = np.asarray(p_list[int(epoch_idx)], dtype=float)
+            mat = np.asarray(p_list[int(resolved_idx)], dtype=float)
             if mat.ndim == 3:
                 mat = np.squeeze(mat)
             if mat.ndim != 2:
@@ -8778,8 +8859,8 @@ class SpatialSubsequencePosthocExplorer:
             posterior_by_decoder[decoder_name] = mat
             if time_bin_edges is None:
                 edges_list = dec_blob.get('time_bin_edges', None)
-                if (edges_list is not None) and (int(epoch_idx) < len(edges_list)) and (edges_list[int(epoch_idx)] is not None):
-                    time_bin_edges = np.asarray(edges_list[int(epoch_idx)], dtype=float).reshape(-1)
+                if (edges_list is not None) and (int(resolved_idx) < len(edges_list)) and (edges_list[int(resolved_idx)] is not None):
+                    time_bin_edges = np.asarray(edges_list[int(resolved_idx)], dtype=float).reshape(-1)
             n_pos = int(mat.shape[0])
             x_edges_by_decoder[decoder_name] = np.linspace(0.0, float(max(n_pos, 1)), n_pos + 1)
         ## END for decoder_name in names...

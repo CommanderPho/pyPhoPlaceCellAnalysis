@@ -3173,13 +3173,30 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    def _draw_epoch_underlabels(cls, ax, epoch_col0s, epoch_col1s, epoch_starts, epoch_ids, chunk_col0: int, chunk_col1: int, fontsize: float = 5.25, half_gap_bins: float = 0.35, y_axes_frac: float = -0.04) -> None:
-        """Two vertical labels under each epoch column: ``start_t`` (left) and epoch ID (right); pair centered on column mid."""
+    def _draw_epoch_underlabels(cls, ax, epoch_col0s, epoch_col1s, epoch_starts, epoch_ids, chunk_col0: int, chunk_col1: int, t_delta: Optional[float] = None, fontsize: float = 5.5, half_gap_bins: float = 1.6, y_axes_frac: float = -0.06) -> None:
+        """Two vertical labels under each epoch column: ``delta_rel_start_t`` (left) and epoch ID (right); pair centered on column mid.
+
+        ``delta_rel_start_t = start_t - t_delta`` when ``t_delta`` is finite; otherwise absolute ``start_t``. Gap is floored from font size in display pixels so rotated strings do not overlap.
+        """
         n = int(min(len(epoch_col0s), len(epoch_col1s), len(epoch_starts), len(epoch_ids)))
         if n < 1:
             return
+        has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        t_offset: float = float(t_delta) if has_t_delta else 0.0
+        fig = ax.figure
+        try:
+            fig.canvas.draw()
+            bbox = ax.get_window_extent()
+            x_left, x_right = ax.get_xlim()
+            data_per_px = float(abs(x_right - x_left)) / float(max(bbox.width, 1.0))
+            ## ~0.85×fontsize of horizontal separation between the two rotated strings:
+            font_gap_bins = float(fontsize) * 0.85 * (float(fig.dpi) / 72.0) * data_per_px
+        except Exception:
+            font_gap_bins = float(half_gap_bins)
+        dx_nominal = float(max(float(half_gap_bins), font_gap_bins))
         xform = ax.get_xaxis_transform()
-        text_kw = dict(rotation=90, ha='right', va='top', fontsize=float(fontsize), clip_on=False, color='#222222', zorder=50.0)
+        start_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize), clip_on=False, color='#333333', zorder=50.0)
+        id_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize) + 0.5, fontweight='bold', clip_on=False, color='#111111', zorder=51.0)
         for i in range(n):
             x0 = float(epoch_col0s[i])
             x1 = float(epoch_col1s[i])
@@ -3188,11 +3205,14 @@ class SpatialSubsequenceExtraction:
             mid = 0.5 * (x0 + x1)
             local_mid = mid - float(chunk_col0)
             width = max(x1 - x0, 1e-6)
-            dx = float(min(float(half_gap_bins), 0.25 * width))
+            ## Keep the pair inside the column when possible; never collapse below ~0.55 bins:
+            dx = float(max(0.55, min(dx_nominal, 0.42 * width)))
             start_t = epoch_starts[i]
             if np.isfinite(start_t):
-                ax.text(local_mid - dx, float(y_axes_frac), f'{float(start_t):.1f}', transform=xform, **text_kw)
-            ax.text(local_mid + dx, float(y_axes_frac), f'{int(epoch_ids[i])}', transform=xform, **text_kw)
+                delta_rel_start_t = float(start_t) - t_offset
+                time_txt = f'{delta_rel_start_t:+.1f}' if has_t_delta else f'{float(start_t):.1f}'
+                ax.text(local_mid - dx, float(y_axes_frac), time_txt, transform=xform, **start_kw)
+            ax.text(local_mid + dx, float(y_axes_frac), f'{int(epoch_ids[i])}', transform=xform, **id_kw)
         ## END for i in range(n)...
 
 
@@ -3348,9 +3368,9 @@ class SpatialSubsequenceExtraction:
                 ax.tick_params(labelsize=6)
             ## END for ax, name in zip(axes_arr, names)...
 
-            axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=28)
+            axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=36)
             fig.suptitle('Spatial subsequences (non-member bins cut out)', fontsize=10)
-            cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0[:n_included], included_epoch_col1[:n_included], included_epoch_starts[:n_included], included_epoch_idxs[:n_included], chunk_col0=int(col0), chunk_col1=int(col1))
+            cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0[:n_included], included_epoch_col1[:n_included], included_epoch_starts[:n_included], included_epoch_idxs[:n_included], chunk_col0=int(col0), chunk_col1=int(col1), t_delta=t_delta)
             if (plot_delta_col is not None) and (float(col0) <= float(plot_delta_col) <= float(col1)):
                 local_x = float(plot_delta_col) - float(col0)
                 draw_label = (float(col0) < float(plot_delta_col) < float(col1)) or (n_chunks == 1)
@@ -3567,9 +3587,9 @@ class SpatialSubsequenceExtraction:
                 ax.tick_params(labelsize=6)
             ## END for ax, name in zip(axes_arr, names)...
 
-            axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=28)
+            axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=36)
             fig.suptitle(fig_title, fontsize=10)
-            cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0, included_epoch_col1, underlabel_starts, included_epoch_idxs, chunk_col0=int(col0), chunk_col1=int(col1))
+            cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0, included_epoch_col1, underlabel_starts, included_epoch_idxs, chunk_col0=int(col0), chunk_col1=int(col1), t_delta=t_delta)
             if (plot_delta_col is not None) and (float(col0) <= float(plot_delta_col) <= float(col1)):
                 local_x = float(plot_delta_col) - float(col0)
                 draw_label = (float(col0) < float(plot_delta_col) < float(col1)) or (n_chunks == 1)
