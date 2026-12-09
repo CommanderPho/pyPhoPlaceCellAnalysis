@@ -3058,8 +3058,12 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    def _imshow_dual_cmap(cls, ax, mat: NDArray, member_mask: NDArray, cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', vmin: float = 0.0, vmax: Optional[float] = None, zorder: float = 2.0) -> None:
-        """Normalize ``mat`` once; composite column RGBA from member vs remainder colormaps, then ``imshow``."""
+    def _imshow_dual_cmap(cls, ax, mat: NDArray, member_mask: NDArray, cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', vmin: float = 0.0, vmax: Optional[float] = None, zorder: float = 2.0,
+    extent: Optional[Tuple[float, float, float, float]] = None) -> None:
+        """Normalize ``mat`` once; composite column RGBA from member vs remainder colormaps, then ``imshow``.
+
+        Optional ``extent`` matches the main PBE-concat contract (``(x0, x1, y0, y1)``) so band seams/`ylim` line up.
+        """
         import matplotlib.pyplot as plt
 
         arr = np.asarray(mat, dtype=float)
@@ -3092,7 +3096,10 @@ class SpatialSubsequenceExtraction:
         all_nan_cols = ~np.any(np.isfinite(arr), axis=0)
         if np.any(all_nan_cols):
             rgba[:, all_nan_cols, :] = 0.0
-        ax.imshow(rgba, origin='lower', aspect='auto', interpolation='nearest', zorder=float(zorder))
+        imshow_kw = dict(origin='lower', aspect='auto', interpolation='nearest', zorder=float(zorder))
+        if extent is not None:
+            imshow_kw['extent'] = tuple(float(v) for v in extent)
+        ax.imshow(rgba, **imshow_kw)
 
 
     @classmethod
@@ -3238,6 +3245,68 @@ class SpatialSubsequenceExtraction:
         if not bool(is_last_chunk):
             ax.spines['right'].set_visible(False)
         ax.tick_params(labelsize=6)
+
+
+    @classmethod
+    def _draw_pseudo2d_context_export_rows(cls, ax_raw, ax_marg, raw_chunk: Optional[NDArray], marg_chunk: Optional[NDArray], n_cols: int,
+    is_first_chunk: bool, is_last_chunk: bool, member_mask: Optional[NDArray] = None,
+    pseudo2d_mode: str = 'viridis', cmap_member: str = 'Blues', cmap_remainder: str = 'Reds') -> None:
+        """Draw pseudo2D + 4-way context with the main-concat y contract: ``extent``/``ylim`` so band seams sit on edges.
+
+        ``pseudo2d_mode='viridis'`` for cut-out exports; ``'dual'`` uses Blues/Reds via ``member_mask``. Context uses Oranges (cut-out) or Oranges/Reds (dual).
+        """
+        x1 = float(max(int(n_cols), 1))
+        ctx_labels = [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']
+        if ax_raw is not None:
+            ax_raw.set_facecolor('black')
+            if (raw_chunk is not None) and (np.ndim(raw_chunk) == 2) and (int(raw_chunk.shape[1]) > 0):
+                n_y = int(raw_chunk.shape[0])
+                n_x_ref = max(1, int(n_y // 4)) if (n_y >= 4) else max(1, n_y)
+                y_top = float(4 * n_x_ref)
+                extent_raw = (0.0, x1, 0.0, float(n_y))
+                if str(pseudo2d_mode) == 'dual':
+                    mask = np.zeros((int(raw_chunk.shape[1]),), dtype=bool) if (member_mask is None) else np.asarray(member_mask, dtype=bool).reshape(-1)
+                    cls._imshow_dual_cmap(ax_raw, raw_chunk, mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None, extent=extent_raw)
+                else:
+                    ax_raw.imshow(raw_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0, extent=extent_raw)
+                for ci in range(1, 4):
+                    ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
+                ## END for ci in range(1, 4)...
+
+                ax_raw.set_ylim(0.0, y_top)
+                ax_raw.set_xlim(0.0, x1)
+                cls._style_export_chunk_axis(ax_raw, is_first_chunk, is_last_chunk, ylabel='pseudo2D raw\n(4 contexts)', show_yticklabels=False)
+                if bool(is_first_chunk):
+                    try:
+                        from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import PlottingHelpers
+                        PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=ctx_labels, enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                                                                                      additional_label_kwargs=dict(color='white', fontsize=7.5, fontweight='bold', alpha=1.0))
+                    except Exception:
+                        for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ctx_labels):
+                            ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
+                        ## END for _yi, _lab in zip(...)...
+
+                ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+        if ax_marg is not None:
+            ax_marg.set_facecolor('white')
+            if (marg_chunk is not None) and (np.ndim(marg_chunk) == 2) and (int(marg_chunk.shape[1]) > 0):
+                extent_ctx = (0.0, x1, 0.0, 4.0)
+                if str(pseudo2d_mode) == 'dual':
+                    mask = np.zeros((int(marg_chunk.shape[1]),), dtype=bool) if (member_mask is None) else np.asarray(member_mask, dtype=bool).reshape(-1)
+                    cls._imshow_dual_cmap(ax_marg, marg_chunk, mask, cmap_member='Oranges', cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=1.0, extent=extent_ctx)
+                else:
+                    ax_marg.imshow(marg_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='Oranges', vmin=0.0, vmax=1.0, extent=extent_ctx)
+                for yi in (1.0, 2.0, 3.0):
+                    ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
+                ## END for yi in (1.0, 2.0, 3.0)...
+
+                ax_marg.set_ylim(0.0, 4.0)
+                ax_marg.set_xlim(0.0, x1)
+                cls._style_export_chunk_axis(ax_marg, is_first_chunk, is_last_chunk, ylabel='Context P\n(4-way)')
+                if bool(is_first_chunk):
+                    ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
+                    ax_marg.set_yticklabels(ctx_labels, fontsize=6.5, fontweight='bold')
+                ax_marg.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
 
 
     @classmethod
@@ -3537,40 +3606,22 @@ class SpatialSubsequenceExtraction:
                 ax = axes_arr[ax_i]
                 ax.set_facecolor('black')
                 mat = stitched[name][:, col0:col1]
-                ax.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+                n_pos = int(mat.shape[0]) if (mat.ndim == 2) else 1
+                ax.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0, extent=(0.0, float(n_show), 0.0, float(n_pos)))
+                ax.set_ylim(0.0, float(max(n_pos, 1)))
+                ax.set_xlim(0.0, float(n_show))
                 cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel=str(name))
                 ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             ## END for ax_i, name in enumerate(names)...
 
             row_i = int(len(names))
+            ax_raw = axes_arr[row_i] if has_pseudo2d else None
+            raw_chunk = stitched_pseudo2d[:, col0:min(col1, stitched_pseudo2d.shape[1])] if has_pseudo2d else None
             if has_pseudo2d:
-                ax_raw = axes_arr[row_i]
-                ax_raw.set_facecolor('black')
-                raw_chunk = stitched_pseudo2d[:, col0:min(col1, stitched_pseudo2d.shape[1])]
-                ax_raw.imshow(raw_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
-                n_x_ref = max(1, int(raw_chunk.shape[0] // 4)) if (raw_chunk.shape[0] >= 4) else max(1, int(raw_chunk.shape[0]))
-                for ci in range(1, 4):
-                    if (ci * n_x_ref) < raw_chunk.shape[0]:
-                        ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
-                ## END for ci in range(1, 4)...
-
-                cls._style_export_chunk_axis(ax_raw, is_first_chunk, is_last_chunk, ylabel='pseudo2D raw\n(4 contexts)', show_yticklabels=False)
-                ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
                 row_i += 1
-            if has_context:
-                ax_marg = axes_arr[row_i]
-                ax_marg.set_facecolor('white')
-                marg_chunk = stitched_context[:, col0:min(col1, stitched_context.shape[1])]
-                ax_marg.imshow(marg_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='Oranges', vmin=0.0, vmax=1.0)
-                for yi in (1.0, 2.0, 3.0):
-                    ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
-                ## END for yi in (1.0, 2.0, 3.0)...
-
-                cls._style_export_chunk_axis(ax_marg, is_first_chunk, is_last_chunk, ylabel='Context P\n(4-way)')
-                if is_first_chunk:
-                    ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
-                    ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold')
-                ax_marg.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            ax_marg = axes_arr[row_i] if has_context else None
+            marg_chunk = stitched_context[:, col0:min(col1, stitched_context.shape[1])] if has_context else None
+            cls._draw_pseudo2d_context_export_rows(ax_raw, ax_marg, raw_chunk, marg_chunk, n_show, is_first_chunk, is_last_chunk, member_mask=None, pseudo2d_mode='viridis')
             axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=36)
             if is_first_chunk:
                 fig.text(0.01, 0.981, 'Spatial subsequences (non-member bins cut out)', ha='left', va='bottom', fontsize=10, fontweight='bold')
@@ -3876,42 +3927,23 @@ class SpatialSubsequenceExtraction:
                 ax.set_facecolor('white')
                 mat = stitched_mats[name][:, col0:col1]
                 chunk_mask = combined_masks[name][col0:col1]
-                cls._imshow_dual_cmap(ax, mat, chunk_mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
+                n_pos = int(mat.shape[0]) if (mat.ndim == 2) else 1
+                cls._imshow_dual_cmap(ax, mat, chunk_mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None, extent=(0.0, float(n_show), 0.0, float(n_pos)))
+                ax.set_ylim(0.0, float(max(n_pos, 1)))
+                ax.set_xlim(0.0, float(n_show))
                 cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel=str(name))
                 ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
             ## END for ax_i, name in enumerate(names)...
 
             row_i = int(len(names))
             chunk_union = union_member_mask[col0:col1] if (union_member_mask is not None) else np.zeros((n_show,), dtype=bool)
+            ax_raw = axes_arr[row_i] if has_pseudo2d else None
+            raw_chunk = stitched_pseudo2d[:, col0:col1] if has_pseudo2d else None
             if has_pseudo2d:
-                ax_raw = axes_arr[row_i]
-                ax_raw.set_facecolor('white')
-                raw_chunk = stitched_pseudo2d[:, col0:col1]
-                cls._imshow_dual_cmap(ax_raw, raw_chunk, chunk_union, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
-                n_x_ref = max(1, int(raw_chunk.shape[0] // 4)) if (raw_chunk.shape[0] >= 4) else max(1, int(raw_chunk.shape[0]))
-                for ci in range(1, 4):
-                    if (ci * n_x_ref) < raw_chunk.shape[0]:
-                        ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
-                ## END for ci in range(1, 4)...
-
-                cls._style_export_chunk_axis(ax_raw, is_first_chunk, is_last_chunk, ylabel='pseudo2D raw\n(4 contexts)', show_yticklabels=False)
-                ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
                 row_i += 1
-            if has_context:
-                ax_marg = axes_arr[row_i]
-                ax_marg.set_facecolor('white')
-                marg_chunk = stitched_context[:, col0:col1]
-                ## Context keeps Oranges for members (main-concat style) with Reds remainder:
-                cls._imshow_dual_cmap(ax_marg, marg_chunk, chunk_union, cmap_member='Oranges', cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=1.0)
-                for yi in (1.0, 2.0, 3.0):
-                    ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
-                ## END for yi in (1.0, 2.0, 3.0)...
-
-                cls._style_export_chunk_axis(ax_marg, is_first_chunk, is_last_chunk, ylabel='Context P\n(4-way)')
-                if is_first_chunk:
-                    ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
-                    ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold')
-                ax_marg.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            ax_marg = axes_arr[row_i] if has_context else None
+            marg_chunk = stitched_context[:, col0:col1] if has_context else None
+            cls._draw_pseudo2d_context_export_rows(ax_raw, ax_marg, raw_chunk, marg_chunk, n_show, is_first_chunk, is_last_chunk, member_mask=chunk_union, pseudo2d_mode='dual', cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder))
             axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=36)
             if is_first_chunk:
                 fig.text(0.01, 0.981, fig_title, ha='left', va='bottom', fontsize=10, fontweight='bold')
