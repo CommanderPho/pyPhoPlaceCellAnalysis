@@ -187,20 +187,26 @@ class TestExtractSpatialSubsequences(unittest.TestCase):
             'short_LR': _EpochResult([stack0.copy(), stack1.copy()]),
         }
         gap_bins = 2
+        member = SpatialSubsequenceExtraction._member_bin_mask(spatial_df[spatial_df['epoch_idx'] == 0], n_t=n_t0)
+        n_member = int(np.sum(member))
+        n_full = int(n_t0 + gap_bins + n_t1)
+        self.assertGreater(n_member, 0)
+        self.assertLess(n_member, n_t0)
+        self.assertGreater(n_full, n_member)
         with tempfile.TemporaryDirectory() as tmp:
-            cut_path = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'cut.png', px_per_bin=8, gap_bins=gap_bins, dpi=80)
-            dual_path = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'dual.png', px_per_bin=8, gap_bins=gap_bins, dpi=80, cmap_member='Blues', cmap_remainder='Reds')
+            ## Large px_per_bin so figure width tracks bin count (avoids shared figsize floor).
+            cut_path = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'cut.png', px_per_bin=40, gap_bins=gap_bins, dpi=80)
+            dual_path = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'dual.png', px_per_bin=40, gap_bins=gap_bins, dpi=80, cmap_member='Blues', cmap_remainder='Reds')
             self.assertIsNotNone(cut_path)
             self.assertIsNotNone(dual_path)
             self.assertTrue(os.path.getsize(dual_path) > 1000)
             from PIL import Image
-            cut_w = Image.open(cut_path).size[0]
-            dual_w = Image.open(dual_path).size[0]
-            ## Full timeline includes epoch0 (14) + gap (2) + epoch1 (10) = 26 bins; cut-out is only member bins of epoch0.
+            with Image.open(cut_path) as cut_im, Image.open(dual_path) as dual_im:
+                cut_w, dual_w = cut_im.size[0], dual_im.size[0]
+            ## END with Image.open...
+
+            ## Full timeline includes epoch0 + gap + epoch1; cut-out is only member bins of epoch0.
             self.assertGreater(dual_w, cut_w)
-            member = SpatialSubsequenceExtraction._member_bin_mask(spatial_df[spatial_df['epoch_idx'] == 0], n_t=n_t0)
-            self.assertGreater(int(np.sum(member)), 0)
-            self.assertLess(int(np.sum(member)), n_t0)
 
 
 if __name__ == '__main__':
