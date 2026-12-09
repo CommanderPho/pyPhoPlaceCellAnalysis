@@ -1,9 +1,10 @@
+import json
 import sys
 from copy import deepcopy
 from datetime import timedelta, datetime
 from enum import unique, Enum
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 import tables as tb
@@ -280,6 +281,14 @@ class BatchSessionCompletionHandler:
     track_body_filter_included_qclu_values: Optional[List] = field(default=None)
 
     export_filename_extra_suffix_parts: List[str] = field(default=Factory(list)) # e.g. ['variant_trackBodyPeakOnly'] - parser-safe extra suffix parts appended to export filenames (each part must contain an underscore separating key and value)
+
+    # Post-complete Globus transfer (Scratch → Apogee); opt-in via ProcessBatchOutputs --globus-transfer
+    session_run_output_paths: List[Path] = field(default=Factory(list))
+    enable_post_complete_globus_transfer: bool = field(default=False)
+    globus_include_session_files: bool = field(default=False)
+    last_run_outputs_manifest_path: Optional[Path] = field(default=None)
+    last_globus_task_ids: List[str] = field(default=Factory(list))
+    last_hdf5_output_path: Optional[Path] = field(default=None)
 
     # @property
     # def override_session_computation_results_pickle_filename(self) -> Optional[str]:
@@ -802,6 +811,10 @@ class BatchSessionCompletionHandler:
         """
         print(f'>>> on_complete_success_execution_session(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, ...): BEGIN ======')
         # print(f'curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}')
+        self.session_run_output_paths = []
+        self.last_run_outputs_manifest_path = None
+        self.last_globus_task_ids = []
+        self.last_hdf5_output_path = None
         is_kdiba_session: bool = (curr_active_pipeline.active_sess_config.format_name.lower() in ['kdiba'])
         if is_kdiba_session:
             long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
@@ -884,6 +897,7 @@ class BatchSessionCompletionHandler:
             hdf5_output_path, hdf5_output_err = self.try_export_pipeline_hdf5_if_needed(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context)
         else:
             hdf5_output_path, hdf5_output_err = None, None
+        self.last_hdf5_output_path = hdf5_output_path
 
 
         # print(f'\t doing specific instantaneous firing rate computation for context: {curr_session_context}...')
@@ -950,6 +964,14 @@ class BatchSessionCompletionHandler:
                     a_found_override_kwargs = {} # no override
 
                 across_session_results_extended_dict = a_fn(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict, **a_found_override_kwargs)
+
+        ## Persist this-run output manifest (collected_outputs + optional session pickles/h5):
+        try:
+            self.last_run_outputs_manifest_path = self.write_session_run_outputs_manifest(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context, curr_session_basedir=curr_session_basedir, across_session_results_extended_dict=across_session_results_extended_dict, hdf5_output_path=hdf5_output_path)
+            if self.last_run_outputs_manifest_path is not None:
+                across_session_results_extended_dict['run_outputs_manifest_path'] = str(self.last_run_outputs_manifest_path)
+        except Exception as e:
+            print(f'WARN: write_session_run_outputs_manifest failed: {e}')
             
         print(f'<<< on_complete_success_execution_session(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, ...): COMPLETED ======')
 
@@ -957,6 +979,111 @@ class BatchSessionCompletionHandler:
         if is_kdiba_session:
             return KDibaPipelineCompletionResult(long_epoch_name=long_epoch_name, long_laps=long_laps, long_replays=long_replays, short_epoch_name=short_epoch_name, short_laps=short_laps, short_replays=short_replays, **common_completion_result_kwargs)
         return PipelineCompletionResult(**common_completion_result_kwargs)
+
+
+    def _collect_session_run_output_entries(self, curr_active_pipeline, curr_session_context: IdentifyingContext, across_session_results_extended_dict: Optional[Dict]=None, hdf5_output_path: Optional[Path]=None) -> List[Dict[str, Any]]:
+        """Build manifest entries from tracked paths (+ optional session pickle/h5 when globus_include_session_files)."""
+        collected_root: Optional[Path] = Path(self.collected_outputs_path).resolve() if self.collected_outputs_path is not None else None
+        entries: List[Dict[str, Any]] = []
+        seen = set()
+
+        def _add(path_like, kind: str, metadata: Optional[Dict]=None):
+            if path_like is None:
+                return
+            try:
+                p = Path(path_like).resolve()
+            except Exception:
+                return
+            key = str(p)
+            if key in seen:
+                return
+            seen.add(key)
+            entries.append({'path': key, 'kind': kind, 'metadata': metadata or {}})
+
+        ## END def _add...
+
+        for p in list(getattr(self, 'session_run_output_paths', None) or []):
+            kind = 'collected_outputs'
+            try:
+                if collected_root is not None and collected_root in Path(p).resolve().parents:
+                    kind = 'collected_outputs'
+                else:
+                    kind = 'other'
+            except Exception:
+                kind = 'other'
+            _add(p, kind=kind)
+        ## END for p in list(...)...
+
+        try:
+            for p, meta in (curr_active_pipeline.registered_output_files or {}).items():
+                kind = 'collected_outputs'
+                try:
+                    if collected_root is not None and collected_root in Path(p).resolve().parents:
+                        kind = 'collected_outputs'
+                    else:
+                        kind = 'registered_output'
+                except Exception:
+                    kind = 'registered_output'
+                _add(p, kind=kind, metadata=dict(meta) if isinstance(meta, dict) else {})
+        except Exception as e:
+            print(f'WARN: could not read registered_output_files: {e}')
+
+        if bool(self.globus_include_session_files):
+            _add(getattr(curr_active_pipeline, 'pickle_path', None), kind='session_data', metadata={'artifact': 'loadedSessPickle'})
+            _add(getattr(curr_active_pipeline, 'global_computation_results_pickle_path', None), kind='session_data', metadata={'artifact': 'global_computation_results'})
+            _add(hdf5_output_path, kind='session_data', metadata={'artifact': 'pipeline_results_h5'})
+
+        return entries
+
+
+    def write_session_run_outputs_manifest(self, curr_active_pipeline, curr_session_context: IdentifyingContext, curr_session_basedir: Path, across_session_results_extended_dict: Optional[Dict]=None, hdf5_output_path: Optional[Path]=None) -> Optional[Path]:
+        """Write run_outputs_manifest.json for this session run; return path or None."""
+        entries = self._collect_session_run_output_entries(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context, across_session_results_extended_dict=across_session_results_extended_dict, hdf5_output_path=hdf5_output_path)
+        if not bool(self.globus_include_session_files):
+            # Default A: only collected_outputs (+ registered under that root)
+            collected_root: Optional[Path] = Path(self.collected_outputs_path).resolve() if self.collected_outputs_path is not None else None
+            if collected_root is not None:
+                filtered = []
+                for e in entries:
+                    try:
+                        p = Path(e['path']).resolve()
+                        if collected_root == p or collected_root in p.parents:
+                            filtered.append(e)
+                    except Exception:
+                        continue
+                ## END for e in entries...
+                entries = filtered
+
+        session_desc = curr_session_context.get_description(separator='_', include_property_names=False)
+        manifest_name = f'{session_desc}_run_outputs_manifest.json'
+        out_path: Optional[Path] = None
+        # Prefer gen_scripts run dir when basedir has a sibling script folder pattern; else collected_outputs dated folder
+        try:
+            script_parent = Path(sys.argv[0]).resolve().parent if sys.argv and sys.argv[0] else None
+            if script_parent is not None and script_parent.exists():
+                out_path = script_parent.joinpath(manifest_name)
+        except Exception:
+            out_path = None
+        if out_path is None:
+            if self.collected_outputs_path is None:
+                print('WARN: no collected_outputs_path; skipping run_outputs_manifest write')
+                return None
+            dated_dir = Path(self.collected_outputs_path).joinpath(str(self.BATCH_DATE_TO_USE))
+            dated_dir.mkdir(parents=True, exist_ok=True)
+            out_path = dated_dir.joinpath(manifest_name)
+
+        payload = {
+            'batch_date_to_use': self.BATCH_DATE_TO_USE,
+            'session_context': curr_session_context.get_description(separator='/', include_property_names=False),
+            'session_basedir': Path(curr_session_basedir).as_posix() if curr_session_basedir is not None else None,
+            'include_session_files': bool(self.globus_include_session_files),
+            'globus_task_ids': list(getattr(self, 'last_globus_task_ids', None) or []),
+            'files': entries,
+        }
+        with open(out_path, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2)
+        print(f'Wrote run_outputs_manifest ({len(entries)} file(s)): {out_path}')
+        return out_path
 
 
 

@@ -93,6 +93,31 @@ def apply_export_filename_extra_suffix_parts_to_pipeline(curr_active_pipeline, e
     if export_filename_extra_suffix_parts:
         curr_active_pipeline._export_filename_extra_suffix_parts = list(export_filename_extra_suffix_parts)
 
+
+def register_batch_output_file(curr_active_pipeline, path, metadata: Optional[Dict]=None, result_handler=None) -> Optional[Path]:
+    """Register a batch-written output on the pipeline and optional result_handler.session_run_output_paths list.
+
+    Usage:
+        from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import register_batch_output_file
+        register_batch_output_file(curr_active_pipeline, out_path, metadata=dict(kind='csv'), result_handler=self)
+    """
+    if path is None:
+        return None
+    out_path = Path(path)
+    try:
+        curr_active_pipeline.register_output_file(output_path=out_path, output_metadata=metadata or {})
+    except Exception as e:
+        print(f'WARN: register_output_file failed for {out_path}: {e}')
+    if result_handler is not None:
+        try:
+            if not hasattr(result_handler, 'session_run_output_paths') or result_handler.session_run_output_paths is None:
+                result_handler.session_run_output_paths = []
+            result_handler.session_run_output_paths.append(out_path)
+        except Exception as e:
+            print(f'WARN: could not append to result_handler.session_run_output_paths for {out_path}: {e}')
+    return out_path
+
+
 # ==================================================================================================================== #
 # Specific Decoding Parameter Sweeps                                                                                   #
 # ==================================================================================================================== #
@@ -176,22 +201,24 @@ def perform_sweep_decoding_time_bin_sizes_marginals_dfs_completion_function(self
     # Export CSVs:
     def export_marginals_df_csv(marginals_df: pd.DataFrame, data_identifier_str: str, parent_output_path: Path, active_context: IdentifyingContext):
         """ 
-        captures: curr_active_pipeline,
+        captures: curr_active_pipeline, self
         
         Outputs: '2024-01-04-kdiba_gor01_one_2006-6-09_1-22-43|(laps_marginals_df).csv'
         
         """
         out_path, out_filename, out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=get_now_day_str(), data_identifier_str=data_identifier_str, parent_output_path=parent_output_path, out_extension='.csv')
         marginals_df.to_csv(out_path)
+        register_batch_output_file(curr_active_pipeline, out_path, metadata=dict(kind='csv', data_identifier_str=data_identifier_str), result_handler=self)
         return out_path 
 
 
     def _subfn_custom_export_df_to_csv(export_df: pd.DataFrame, data_identifier_str: str = f'(laps_marginals_df)', parent_output_path: Path=None):
-        """ captures `curr_active_pipeline`
+        """ captures `curr_active_pipeline`, `self`
         """
         out_path, out_filename, out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=get_now_rounded_time_str(rounded_minutes=10), data_identifier_str=data_identifier_str,
                                                                                                                  parent_output_path=parent_output_path, out_extension='.csv')
         export_df.to_csv(out_path)
+        register_batch_output_file(curr_active_pipeline, out_path, metadata=dict(kind='csv', data_identifier_str=data_identifier_str), result_handler=self)
         return out_path 
     
     custom_export_df_to_csv_fn = _subfn_custom_export_df_to_csv
@@ -812,13 +839,14 @@ def compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_fu
     
 
     def _subfn_custom_export_df_to_csv(export_df: pd.DataFrame, data_identifier_str: str = f'(laps_marginals_df)', parent_output_path: Path=None):
-        """ captures CURR_BATCH_DATE_TO_USE, `curr_active_pipeline`
+        """ captures CURR_BATCH_DATE_TO_USE, `curr_active_pipeline`, `self`
         """
         output_date_str: str = deepcopy(CURR_BATCH_DATE_TO_USE)
         if (output_date_str is None) or (len(output_date_str) < 1):
             output_date_str = get_now_rounded_time_str(rounded_minutes=10)
         out_path, out_filename, out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=output_date_str, data_identifier_str=data_identifier_str, parent_output_path=parent_output_path, out_extension='.csv')
         export_df.to_csv(out_path)
+        register_batch_output_file(curr_active_pipeline, out_path, metadata=dict(kind='csv', data_identifier_str=data_identifier_str), result_handler=self)
         return out_path 
     
 
@@ -1554,11 +1582,12 @@ def compute_and_export_session_epoch_score_shuffles_completion_function(self, gl
     from neuropy.utils.mixins.indexing_helpers import get_dict_subset
 
     def _subfn_custom_export_df_to_csv(export_df: pd.DataFrame, data_identifier_str: str = f'(laps_marginals_df)', parent_output_path: Path=None):
-        """ captures `curr_active_pipeline`
+        """ captures `curr_active_pipeline`, `self`
         """
         out_path, out_filename, out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=get_now_rounded_time_str(rounded_minutes=10), data_identifier_str=data_identifier_str,
                                                                                                                  parent_output_path=parent_output_path, out_extension='.csv')
         export_df.to_csv(out_path)
+        register_batch_output_file(curr_active_pipeline, out_path, metadata=dict(kind='csv', data_identifier_str=data_identifier_str), result_handler=self)
         return out_path 
     
     custom_export_df_to_csv_fn = _subfn_custom_export_df_to_csv
@@ -3391,6 +3420,7 @@ def compute_and_export_pbe_flickering_completion_function(self, global_data_root
         if f'_tbin-{tbin_str}' not in out_path.name:
             out_path = out_path.with_name(out_path.stem + f'_tbin-{tbin_str}' + out_path.suffix)
         export_df.to_csv(out_path)
+        register_batch_output_file(curr_active_pipeline, out_path, metadata=dict(kind='csv', data_identifier_str=data_identifier_str), result_handler=self)
         return out_path
 
     epoch_csv_path = _subfn_export(epoch_df, data_identifier_str='(pbe_flickering_df)') if len(epoch_df) else None
@@ -7555,12 +7585,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
                 spatial_parent_starts = spatial_parent_epochs_ref['start'].to_numpy(dtype=float) if (spatial_parent_epochs_ref is not None) and ('start' in spatial_parent_epochs_ref.columns) else None
                 outcome_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequences.png')
-                saved_outcome = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=outcome_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), t_delta=t_delta, parent_epoch_starts=spatial_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals)
+                saved_outcome = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=outcome_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), t_delta=t_delta, parent_epoch_starts=spatial_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals, figsize_height=float(figsize_height))
                 callback_outputs['spatial_subsequences_outcome_path'] = saved_outcome
                 if saved_outcome is not None:
                     print(f'\tsaved spatial subsequence cut-out figure -> {Path(saved_outcome).resolve().as_uri()}', flush=True)
                 dual_cmap_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequences_dual_cmap.png')
-                saved_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=dual_cmap_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', t_delta=t_delta, parent_epoch_starts=spatial_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals)
+                saved_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=dual_cmap_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', t_delta=t_delta, parent_epoch_starts=spatial_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals, figsize_height=float(figsize_height))
                 callback_outputs['spatial_subsequences_dual_cmap_path'] = saved_dual
                 if saved_dual is not None:
                     print(f'\tsaved spatial subsequence dual-cmap full-timeline figure -> {Path(saved_dual).resolve().as_uri()}', flush=True)
@@ -7594,7 +7624,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
                 flow_dual_path = output_dir.joinpath(f'{combined_image_basename}_posterior_flow_trajectories_dual_cmap.png')
                 flow_parent_starts = spatial_parent_epochs_ref['start'].to_numpy(dtype=float) if (spatial_parent_epochs_ref is not None) and ('start' in spatial_parent_epochs_ref.columns) else None
-                saved_flow_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=posterior_flow_trajectories_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=flow_dual_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', per_decoder_member_mask=True, title='Posterior flow trajectories (Blues=flow run, Reds=remainder)', t_delta=t_delta, parent_epoch_starts=flow_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals)
+                saved_flow_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=posterior_flow_trajectories_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=flow_dual_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', per_decoder_member_mask=True, title='Posterior flow trajectories (Blues=flow run, Reds=remainder)', t_delta=t_delta, parent_epoch_starts=flow_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals, figsize_height=float(figsize_height))
                 callback_outputs['posterior_flow_trajectories_dual_cmap_path'] = saved_flow_dual
                 if saved_flow_dual is not None:
                     print(f'\tsaved posterior flow dual-cmap full-timeline figure -> {Path(saved_flow_dual).resolve().as_uri()}', flush=True)
@@ -8422,6 +8452,7 @@ import traceback
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Callable, Union, Any
 from pyphocorehelpers.function_helpers import function_attributes
+from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import register_batch_output_file
 
 
 custom_user_completion_functions = []
@@ -8441,6 +8472,118 @@ def write_test_script(custom_user_completion_function_template_code: str, script
         script_file.write(script_content)
     print(f'wrote: {test_python_script_path}')
     return test_python_script_path
+
+
+@function_attributes(short_name=None, tags=['globus', 'transfer', 'post-complete', 'pure'], input_requires=[], output_provides=[], uses=['phoglobushelpers.lab_transfers.copy_file_list'], used_by=[], creation_date='2026-12-09 11:50', related_items=[])
+def globus_transfer_registered_outputs_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
+                                                             enable: Optional[bool]=None, include_session_files: Optional[bool]=None, source: str = 'scratch', dest: str = 'apogee', dry_run: bool = False, interactive: bool = False, **kwargs) -> dict:
+    """Async Scratch→Apogee Globus transfer of this-run tracked outputs (opt-in).
+
+    Skips unless ``self.enable_post_complete_globus_transfer`` or kwargs ``enable=True``.
+    Default transfers collected_outputs paths only; set ``include_session_files`` / ``self.globus_include_session_files`` for session pickles/h5.
+    """
+    print(f'<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<')
+    print(f'globus_transfer_registered_outputs_completion_function(curr_session_context: {curr_session_context}, ...)')
+    _callback_key = 'globus_transfer_registered_outputs_completion_function'
+    should_enable = bool(enable) if enable is not None else bool(getattr(self, 'enable_post_complete_globus_transfer', False))
+    should_include_session = bool(include_session_files) if include_session_files is not None else bool(getattr(self, 'globus_include_session_files', False))
+    if not should_enable:
+        print('\tskipping Globus transfer (enable_post_complete_globus_transfer=False).')
+        across_session_results_extended_dict[_callback_key] = {'skipped': True, 'reason': 'disabled'}
+        return across_session_results_extended_dict
+
+    hdf5_output_path = getattr(self, 'last_hdf5_output_path', None)
+    if hdf5_output_path is None:
+        try:
+            _candidate_h5 = Path(curr_active_pipeline.get_output_path()).joinpath('pipeline_results.h5')
+            if _candidate_h5.exists():
+                hdf5_output_path = _candidate_h5.resolve()
+        except Exception:
+            hdf5_output_path = None
+
+    # Temporarily honor kwargs include_session_files for _collect even if the handler flag is still False
+    _prev_include = bool(getattr(self, 'globus_include_session_files', False))
+    if should_include_session and (not _prev_include):
+        self.globus_include_session_files = True
+    try:
+        entries = self._collect_session_run_output_entries(curr_active_pipeline=curr_active_pipeline, curr_session_context=curr_session_context, across_session_results_extended_dict=across_session_results_extended_dict, hdf5_output_path=hdf5_output_path)
+    except Exception as e:
+        print(f'\tWARN: _collect_session_run_output_entries failed: {e}; falling back to session_run_output_paths only.')
+        entries = [{'path': str(p), 'kind': 'collected_outputs'} for p in (getattr(self, 'session_run_output_paths', None) or [])]
+    finally:
+        self.globus_include_session_files = _prev_include
+
+    if not should_include_session:
+        collected_root = Path(self.collected_outputs_path).resolve() if getattr(self, 'collected_outputs_path', None) is not None else None
+        if collected_root is not None:
+            filtered = []
+            for e in entries:
+                try:
+                    p = Path(e['path']).resolve()
+                    if collected_root == p or collected_root in p.parents:
+                        filtered.append(e)
+                except Exception:
+                    continue
+            ## END for e in entries...
+            entries = filtered
+    else:
+        # Ensure session artifacts are present when requested (deduped below)
+        for p, art in [
+            (getattr(curr_active_pipeline, 'pickle_path', None), 'loadedSessPickle'),
+            (getattr(curr_active_pipeline, 'global_computation_results_pickle_path', None), 'global_computation_results'),
+            (hdf5_output_path, 'pipeline_results_h5'),
+        ]:
+            if p is None:
+                continue
+            try:
+                entries.append({'path': str(Path(p).resolve()), 'kind': 'session_data', 'metadata': {'artifact': art}})
+            except Exception:
+                continue
+        ## END for p, art in ...
+
+    paths = []
+    seen = set()
+    for e in entries:
+        key = str(e.get('path'))
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        paths.append(key)
+    ## END for e in entries...
+    if not paths:
+        print('\tno tracked output files; nothing to transfer.')
+        across_session_results_extended_dict[_callback_key] = {'skipped': True, 'reason': 'empty', 'n_files': 0, 'globus_task_ids': []}
+        return across_session_results_extended_dict
+
+    print(f'\ttransferring {len(paths)} file(s) via Globus ({source} -> {dest}, async)...')
+    try:
+        from phoglobushelpers.lab_transfers import copy_file_list
+        path_df = copy_file_list(
+            paths=paths,
+            source=source,
+            dest=dest,
+            synchronous_wait=False,
+            dry_run=bool(dry_run),
+            interactive=bool(interactive),
+            transfer_label_prefix=f"batch {getattr(self, 'BATCH_DATE_TO_USE', '')} {curr_session_context.get_description(separator='_', include_property_names=False)}",
+        )
+        task_ids = list(path_df.attrs.get('globus_task_ids') or [])
+        self.last_globus_task_ids = list(task_ids)
+        across_session_results_extended_dict[_callback_key] = {
+            'skipped': False,
+            'n_files': int(len(paths)),
+            'globus_task_ids': task_ids,
+            'include_session_files': should_include_session,
+            'dry_run': bool(dry_run),
+        }
+        print(f'\tGlobus task id(s): {task_ids}')
+    except Exception as e:
+        print(f'\tERROR: Globus transfer failed: {e}')
+        across_session_results_extended_dict[_callback_key] = {'skipped': False, 'error': str(e), 'n_files': int(len(paths)), 'globus_task_ids': []}
+        if bool(getattr(self, 'fail_on_exception', False)):
+            raise
+    print(f'>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>')
+    return across_session_results_extended_dict
 
 
 def MAIN_get_template_string(BATCH_DATE_TO_USE: str, collected_outputs_path:Path, override_custom_user_completion_functions_dict: Optional[Dict]=None):
@@ -8479,6 +8622,7 @@ def MAIN_get_template_string(BATCH_DATE_TO_USE: str, collected_outputs_path:Path
                                     'figures_export_continuous_4decoder_rasters_and_context_completion_function': figures_export_continuous_4decoder_rasters_and_context_completion_function,
                                     'figures_export_pbe_4decoder_pseudo2D_concat_completion_function': figures_export_pbe_4decoder_pseudo2D_concat_completion_function,
                                     'figures_export_2d_position_over_time_completion_function': figures_export_2d_position_over_time_completion_function,
+                                    'globus_transfer_registered_outputs_completion_function': globus_transfer_registered_outputs_completion_function,  # opt-in via enable_post_complete_globus_transfer; keep last among export fns when used
                                     # 'generalized_export_figures_customizazble_completion_function': generalized_export_figures_customizazble_completion_function,
                                     'compute_and_export_bapun_train_test_decoder_error_distance_completion_function': compute_and_export_bapun_train_test_decoder_error_distance_completion_function,
                                     'figures_plot_bapun_train_test_decoder_error_distance_completion_function': figures_plot_bapun_train_test_decoder_error_distance_completion_function,

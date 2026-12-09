@@ -351,6 +351,17 @@ new_print(f'/* batch_session_completion_handler_kwargs: {batch_session_completio
 # Write a status_file that can be read by the powershell script:
 try:
     status_file = Path(script_file_parent_path) / "status.json"
+    _outputs_manifest_path = getattr(result_handler, 'last_run_outputs_manifest_path', None)
+    if _outputs_manifest_path is None:
+        _candidate_manifests = sorted(Path(script_file_parent_path).glob('*_run_outputs_manifest.json'))
+        _outputs_manifest_path = _candidate_manifests[-1] if _candidate_manifests else None
+    _globus_task_ids = list(getattr(result_handler, 'last_globus_task_ids', None) or [])
+    if (not _globus_task_ids) and (run_outputs is not None):
+        try:
+            _globus_info = (getattr(run_outputs, 'across_session_results', None) or {}).get('globus_transfer_registered_outputs_completion_function', {}) or {}
+            _globus_task_ids = list(_globus_info.get('globus_task_ids') or [])
+        except Exception:
+            _globus_task_ids = []
     status_data = {
         "status": f"{run_status}",
         "session_complete_identifier": curr_session_complete_identifier,
@@ -360,6 +371,8 @@ try:
         "log_file": str(final_log_file_path),
         "completion_time": str(datetime.now()) if 'datetime' in sys.modules else None,
         "session_basedir": curr_session_basedir.as_posix() if curr_session_basedir else None,
+        "outputs_manifest": Path(_outputs_manifest_path).as_posix() if _outputs_manifest_path is not None else None,
+        "globus_task_ids": _globus_task_ids,
     }
 
     with open(status_file, 'w') as f:
