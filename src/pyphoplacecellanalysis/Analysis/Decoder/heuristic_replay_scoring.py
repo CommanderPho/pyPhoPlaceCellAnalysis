@@ -3151,9 +3151,59 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'outcome'], input_requires=[], output_provides=[], uses=['cls._concat_posterior_blocks', 'cls._joint_windows'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
-    def save_outcome_concat_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path, px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120) -> Optional[str]:
-        """4-row posterior concat that drops bins which are not inside a joint spatial subsequence."""
+    def _draw_full_height_delta_bar(cls, fig, axes_arr, delta_x_data: float, draw_label: bool = True) -> None:
+        """Full-height black Δt bar with white halo (same style as ``*_pbe_4decoder_pseudo2D_concat.png``)."""
+        from matplotlib.lines import Line2D
+        import matplotlib.patheffects as pe
+
+        axes = np.atleast_1d(axes_arr)
+        if len(axes) < 1:
+            return
+        ax0 = axes[0]
+        ax_last = axes[-1]
+        fig.canvas.draw()
+        x_fig = float(fig.transFigure.inverted().transform(ax0.transData.transform((float(delta_x_data), 0.0)))[0])
+        y_top = float(ax0.get_position().y1)
+        y_bot = float(ax_last.get_position().y0)
+        delta_bar_line = Line2D([x_fig, x_fig], [y_bot, y_top], transform=fig.transFigure, color='#000000', linewidth=4.5, solid_capstyle='butt', zorder=100.0)
+        delta_bar_line.set_path_effects([pe.withStroke(linewidth=7.5, foreground='white')])
+        fig.add_artist(delta_bar_line)
+        if bool(draw_label):
+            fig.text(x_fig, y_top + 0.004, '\u0394t', ha='center', va='bottom', fontsize=8.5, fontweight='bold', color='white', bbox=dict(boxstyle='round,pad=0.20', facecolor='#000000', edgecolor='white', linewidth=0.9), zorder=110.0)
+
+
+    @classmethod
+    def _draw_epoch_underlabels(cls, ax, epoch_col0s, epoch_col1s, epoch_starts, epoch_ids, chunk_col0: int, chunk_col1: int, fontsize: float = 5.25, half_gap_bins: float = 0.35, y_axes_frac: float = -0.04) -> None:
+        """Two vertical labels under each epoch column: ``start_t`` (left) and epoch ID (right); pair centered on column mid."""
+        n = int(min(len(epoch_col0s), len(epoch_col1s), len(epoch_starts), len(epoch_ids)))
+        if n < 1:
+            return
+        xform = ax.get_xaxis_transform()
+        text_kw = dict(rotation=90, ha='right', va='top', fontsize=float(fontsize), clip_on=False, color='#222222', zorder=50.0)
+        for i in range(n):
+            x0 = float(epoch_col0s[i])
+            x1 = float(epoch_col1s[i])
+            if (x1 <= float(chunk_col0)) or (x0 >= float(chunk_col1)):
+                continue
+            mid = 0.5 * (x0 + x1)
+            local_mid = mid - float(chunk_col0)
+            width = max(x1 - x0, 1e-6)
+            dx = float(min(float(half_gap_bins), 0.25 * width))
+            start_t = epoch_starts[i]
+            if np.isfinite(start_t):
+                ax.text(local_mid - dx, float(y_axes_frac), f'{float(start_t):.1f}', transform=xform, **text_kw)
+            ax.text(local_mid + dx, float(y_axes_frac), f'{int(epoch_ids[i])}', transform=xform, **text_kw)
+        ## END for i in range(n)...
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'outcome'], input_requires=[], output_provides=[], uses=['cls._concat_posterior_blocks', 'cls._joint_windows', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
+    def save_outcome_concat_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path, px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
+    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None) -> Optional[str]:
+        """4-row posterior concat that drops bins which are not inside a joint spatial subsequence.
+
+        When ``t_delta`` is finite, draws the same full-height Δt bar as ``*_pbe_4decoder_pseudo2D_concat.png`` at the pre/post-delta kept-epoch gap.
+        """
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
         import matplotlib
@@ -3165,6 +3215,8 @@ class SpatialSubsequenceExtraction:
             return None
         names = [str(name) for name in decoder_names]
         epoch_blocks: List[Dict[str, NDArray]] = []
+        included_epoch_idxs: List[int] = []
+        included_epoch_starts: List[float] = []
         for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
             windows = cls._joint_windows(epoch_df)
             if len(windows) < 1:
@@ -3174,12 +3226,28 @@ class SpatialSubsequenceExtraction:
                 continue
             epoch_blocks.append(cls._concat_posterior_blocks(posterior_by_decoder, list(posterior_by_decoder.keys()), windows, gap_bins=gap_bins))
             names = list(posterior_by_decoder.keys())
+            ei = int(epoch_idx)
+            included_epoch_idxs.append(ei)
+            start_t = np.nan
+            if parent_epoch_starts is not None:
+                starts_in = np.asarray(parent_epoch_starts, dtype=float).reshape(-1)
+                if (0 <= ei < len(starts_in)) and np.isfinite(starts_in[ei]):
+                    start_t = float(starts_in[ei])
+            if (not np.isfinite(start_t)) and ('parent_epoch_start' in epoch_df.columns):
+                vals = pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').to_numpy(dtype=float)
+                finite_vals = vals[np.isfinite(vals)]
+                if len(finite_vals) > 0:
+                    start_t = float(finite_vals[0])
+            included_epoch_starts.append(float(start_t))
         ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
 
         if len(epoch_blocks) < 1:
             return None
         stitched: Dict[str, NDArray] = {}
         between = int(max(gap_bins, 1))
+        included_epoch_col0: List[int] = []
+        included_epoch_col1: List[int] = []
+        running_col: int = 0
         for name in names:
             parts: List[NDArray] = []
             for block_i, block in enumerate(epoch_blocks):
@@ -3195,18 +3263,83 @@ class SpatialSubsequenceExtraction:
                 stitched[name] = np.concatenate(parts, axis=1)
         ## END for name in names...
 
+        ## Column spans for kept epochs (use first decoder's block widths; gaps match ``between``):
+        for block_i, block in enumerate(epoch_blocks):
+            mat0 = None
+            for name in names:
+                cand = block.get(name, None)
+                if (cand is not None) and (cand.ndim == 2):
+                    mat0 = cand
+                    break
+            ## END for name in names...
+
+            if mat0 is None:
+                continue
+            if (len(included_epoch_col0) > 0) and (between > 0):
+                running_col += int(between)
+            epoch_col0 = int(running_col)
+            running_col += int(mat0.shape[1])
+            included_epoch_col0.append(int(epoch_col0))
+            included_epoch_col1.append(int(running_col))
+        ## END for block_i, block in enumerate(epoch_blocks)...
+
         if len(stitched) < 1:
             return None
         n_cols = int(max(mat.shape[1] for mat in stitched.values()))
+        ## Map wall-clock ``t_delta`` into cut-out column x (midpoint of pre/post-Δ kept-epoch gap):
+        plot_delta_col: Optional[float] = None
+        has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        n_included: int = int(min(len(included_epoch_idxs), len(included_epoch_col0), len(included_epoch_starts)))
+        if has_t_delta and (n_included > 0):
+            starts_arr = np.asarray(included_epoch_starts[:n_included], dtype=float)
+            if np.any(np.isfinite(starts_arr)):
+                first_post_local: Optional[int] = None
+                for li, st in enumerate(starts_arr):
+                    if np.isfinite(st) and (float(st) >= float(t_delta)):
+                        first_post_local = int(li)
+                        break
+                ## END for li, st in enumerate(starts_arr)...
+
+                if first_post_local is None:
+                    first_post_local = int(n_included)
+                if first_post_local <= 0:
+                    plot_delta_col = float(included_epoch_col0[0])
+                elif first_post_local >= n_included:
+                    plot_delta_col = float(included_epoch_col1[-1] - 1) if (included_epoch_col1[-1] > included_epoch_col0[-1]) else float(included_epoch_col0[-1])
+                else:
+                    plot_delta_col = 0.5 * (float(included_epoch_col1[first_post_local - 1]) + float(included_epoch_col0[first_post_local]))
+
         chunk_cols = int(max(20, int(max_chunk_width_px) // int(max(px_per_bin, 1))))
-        images = []
+        chunk_ranges: List[Tuple[int, int]] = []
         col0 = 0
         while col0 < n_cols:
             col1 = int(min(n_cols, col0 + chunk_cols))
+            chunk_ranges.append((col0, col1))
+            col0 = col1
+        ## END while col0 < n_cols...
+
+        if (plot_delta_col is not None) and (len(chunk_ranges) > 1):
+            for seam_k in range(1, len(chunk_ranges)):
+                prev_c0, prev_c1 = chunk_ranges[seam_k - 1]
+                curr_c0, curr_c1 = chunk_ranges[seam_k]
+                if abs(float(curr_c0) - float(plot_delta_col)) > 1.5:
+                    continue
+                if (curr_c1 > (curr_c0 + 1)):
+                    chunk_ranges[seam_k - 1] = (prev_c0, curr_c0 + 1)
+                    chunk_ranges[seam_k] = (curr_c0 + 1, curr_c1)
+                elif (prev_c1 > (prev_c0 + 1)):
+                    chunk_ranges[seam_k - 1] = (prev_c0, prev_c1 - 1)
+                    chunk_ranges[seam_k] = (prev_c1 - 1, curr_c1)
+            ## END for seam_k in range(1, len(chunk_ranges))...
+
+        n_chunks: int = int(len(chunk_ranges))
+        images = []
+        for chunk_i, (col0, col1) in enumerate(chunk_ranges):
             n_show = int(col1 - col0)
             fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
-            fig_h = max(2.4, 1.15 * float(len(names)))
+            fig_h = max(2.8, 1.15 * float(len(names)) + 0.35)
             fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
+            fig.set_constrained_layout_pads(h_pad=0.02, hspace=0.02, w_pad=0.02, wspace=0.02)
             axes_arr = np.atleast_1d(axes)
             for ax, name in zip(axes_arr, names):
                 mat = stitched[name][:, col0:col1]
@@ -3215,11 +3348,15 @@ class SpatialSubsequenceExtraction:
                 ax.tick_params(labelsize=6)
             ## END for ax, name in zip(axes_arr, names)...
 
-            axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)')
+            axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=28)
             fig.suptitle('Spatial subsequences (non-member bins cut out)', fontsize=10)
+            cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0[:n_included], included_epoch_col1[:n_included], included_epoch_starts[:n_included], included_epoch_idxs[:n_included], chunk_col0=int(col0), chunk_col1=int(col1))
+            if (plot_delta_col is not None) and (float(col0) <= float(plot_delta_col) <= float(col1)):
+                local_x = float(plot_delta_col) - float(col0)
+                draw_label = (float(col0) < float(plot_delta_col) < float(col1)) or (n_chunks == 1)
+                cls._draw_full_height_delta_bar(fig, axes_arr, delta_x_data=local_x, draw_label=bool(draw_label))
             images.append(cls._fig_to_pil(fig))
-            col0 = col1
-        ## END while col0 < n_cols...
+        ## END for chunk_i, (col0, col1) in enumerate(chunk_ranges)...
 
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3228,13 +3365,15 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline'], input_requires=[], output_provides=[], uses=['cls._member_bin_mask', 'cls._imshow_dual_cmap', 'cls._posterior_matrix'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 19:55', related_items=[])
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline'], input_requires=[], output_provides=[], uses=['cls._member_bin_mask', 'cls._imshow_dual_cmap', 'cls._posterior_matrix', 'cls._draw_full_height_delta_bar', 'cls._draw_epoch_underlabels'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 19:55', related_items=[])
     def save_full_timeline_dual_cmap_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path,
     px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
-    cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', per_decoder_member_mask: bool = False, title: Optional[str] = None) -> Optional[str]:
+    cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', per_decoder_member_mask: bool = False, title: Optional[str] = None,
+    t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None) -> Optional[str]:
         """4-row concat keeping every parent-PBE time bin. Blues mark member columns; Reds mark the remainder.
 
         ``per_decoder_member_mask=False`` (default) uses the joint-window union on every row. ``True`` colors each decoder only from its own ``start_bin``/``end_bin`` runs. ``title=None`` keeps the spatial-subsequence title.
+        When ``t_delta`` is finite, draws the same full-height Δt bar used on ``*_pbe_4decoder_pseudo2D_concat.png`` at the pre/post-delta PBE gap (requires ``parent_epoch_starts`` or ``parent_epoch_start`` on ``spatial_df``).
         """
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
@@ -3265,10 +3404,32 @@ class SpatialSubsequenceExtraction:
                 spatial_by_epoch[int(epoch_idx)] = epoch_df
             ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
 
+        ## Resolve per-epoch wall-clock starts for Δt placement (prefer explicit array; else spatial_df):
+        epoch_start_t = np.full((int(n_epochs),), np.nan, dtype=float)
+        if parent_epoch_starts is not None:
+            starts_in = np.asarray(parent_epoch_starts, dtype=float).reshape(-1)
+            n_copy = int(min(len(starts_in), int(n_epochs)))
+            if n_copy > 0:
+                epoch_start_t[:n_copy] = starts_in[:n_copy]
+        elif (spatial_df is not None) and (len(spatial_df) > 0) and ('parent_epoch_start' in spatial_df.columns) and ('epoch_idx' in spatial_df.columns):
+            for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
+                ei = int(epoch_idx)
+                if (ei < 0) or (ei >= int(n_epochs)):
+                    continue
+                vals = pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').to_numpy(dtype=float)
+                finite_vals = vals[np.isfinite(vals)]
+                if len(finite_vals) > 0:
+                    epoch_start_t[ei] = float(finite_vals[0])
+            ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
+
         between = int(max(0, gap_bins))
         use_per_decoder_mask = bool(per_decoder_member_mask)
         stitched_parts: Dict[str, List[NDArray]] = {name: [] for name in names}
         stitched_masks: Dict[str, List[NDArray]] = {name: [] for name in names}
+        included_epoch_idxs: List[int] = []
+        included_epoch_col0: List[int] = []
+        included_epoch_col1: List[int] = []
+        running_col: int = 0
         for epoch_idx in range(n_epochs):
             posterior_by_decoder: Dict[str, NDArray] = {}
             n_t = None
@@ -3291,6 +3452,9 @@ class SpatialSubsequenceExtraction:
             else:
                 shared_mask = cls._member_bin_mask(epoch_df, int(n_t))
                 masks_by_name = {name: shared_mask for name in names}
+            if (len(included_epoch_idxs) > 0) and (between > 0):
+                running_col += int(between)
+            epoch_col0 = int(running_col)
             for name in names:
                 mat = posterior_by_decoder.get(name, None)
                 if mat is None:
@@ -3303,6 +3467,11 @@ class SpatialSubsequenceExtraction:
                 parts.append(mat)
                 mask_parts.append(np.asarray(masks_by_name[name], dtype=bool).reshape(-1))
             ## END for name in names...
+
+            running_col += int(n_t)
+            included_epoch_idxs.append(int(epoch_idx))
+            included_epoch_col0.append(int(epoch_col0))
+            included_epoch_col1.append(int(running_col))
         ## END for epoch_idx in range(n_epochs)...
 
         stitched_mats: Dict[str, NDArray] = {}
@@ -3330,16 +3499,65 @@ class SpatialSubsequenceExtraction:
                 combined_masks[name] = combined_mask[:n_cols]
         ## END for name in names...
 
+        ## Map wall-clock ``t_delta`` into stitched column x (midpoint of pre/post-Δ gap):
+        plot_delta_col: Optional[float] = None
+        has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
+        n_included: int = int(len(included_epoch_idxs))
+        if has_t_delta and (n_included > 0):
+            included_starts = np.asarray([epoch_start_t[int(ei)] if (0 <= int(ei) < len(epoch_start_t)) else np.nan for ei in included_epoch_idxs], dtype=float)
+            if np.any(np.isfinite(included_starts)):
+                first_post_local: Optional[int] = None
+                for li, st in enumerate(included_starts):
+                    if np.isfinite(st) and (float(st) >= float(t_delta)):
+                        first_post_local = int(li)
+                        break
+                ## END for li, st in enumerate(included_starts)...
+
+                if first_post_local is None:
+                    ## No included epoch starts at/after Δt → place bar after the last included column:
+                    first_post_local = int(n_included)
+                if first_post_local <= 0:
+                    plot_delta_col = float(included_epoch_col0[0])
+                elif first_post_local >= n_included:
+                    plot_delta_col = float(included_epoch_col1[-1] - 1) if (included_epoch_col1[-1] > included_epoch_col0[-1]) else float(included_epoch_col0[-1])
+                else:
+                    plot_delta_col = 0.5 * (float(included_epoch_col1[first_post_local - 1]) + float(included_epoch_col0[first_post_local]))
+
         fig_title = str(title) if (title is not None) else f'Spatial subsequences dual-cmap ({cmap_member}=member, {cmap_remainder}=remainder)'
         chunk_cols = int(max(20, int(max_chunk_width_px) // int(max(px_per_bin, 1))))
-        images = []
+        ## Build chunk ranges; nudge seams off Δt when possible (same intent as main PBE concat):
+        chunk_ranges: List[Tuple[int, int]] = []
         col0 = 0
         while col0 < n_cols:
             col1 = int(min(n_cols, col0 + chunk_cols))
+            chunk_ranges.append((col0, col1))
+            col0 = col1
+        ## END while col0 < n_cols...
+
+        if (plot_delta_col is not None) and (len(chunk_ranges) > 1):
+            for seam_k in range(1, len(chunk_ranges)):
+                prev_c0, prev_c1 = chunk_ranges[seam_k - 1]
+                curr_c0, curr_c1 = chunk_ranges[seam_k]
+                if abs(float(curr_c0) - float(plot_delta_col)) > 1.5:
+                    continue
+                ## Prefer extending previous chunk one bin past Δt:
+                if (curr_c1 > (curr_c0 + 1)):
+                    chunk_ranges[seam_k - 1] = (prev_c0, curr_c0 + 1)
+                    chunk_ranges[seam_k] = (curr_c0 + 1, curr_c1)
+                elif (prev_c1 > (prev_c0 + 1)):
+                    chunk_ranges[seam_k - 1] = (prev_c0, prev_c1 - 1)
+                    chunk_ranges[seam_k] = (prev_c1 - 1, curr_c1)
+            ## END for seam_k in range(1, len(chunk_ranges))...
+
+        n_chunks: int = int(len(chunk_ranges))
+        underlabel_starts = [float(epoch_start_t[int(ei)]) if (0 <= int(ei) < len(epoch_start_t)) else np.nan for ei in included_epoch_idxs]
+        images = []
+        for chunk_i, (col0, col1) in enumerate(chunk_ranges):
             n_show = int(col1 - col0)
             fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
-            fig_h = max(2.4, 1.15 * float(len(names)))
+            fig_h = max(2.8, 1.15 * float(len(names)) + 0.35)
             fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
+            fig.set_constrained_layout_pads(h_pad=0.02, hspace=0.02, w_pad=0.02, wspace=0.02)
             axes_arr = np.atleast_1d(axes)
             for ax, name in zip(axes_arr, names):
                 mat = stitched_mats[name][:, col0:col1]
@@ -3349,11 +3567,15 @@ class SpatialSubsequenceExtraction:
                 ax.tick_params(labelsize=6)
             ## END for ax, name in zip(axes_arr, names)...
 
-            axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)')
+            axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=28)
             fig.suptitle(fig_title, fontsize=10)
+            cls._draw_epoch_underlabels(axes_arr[-1], included_epoch_col0, included_epoch_col1, underlabel_starts, included_epoch_idxs, chunk_col0=int(col0), chunk_col1=int(col1))
+            if (plot_delta_col is not None) and (float(col0) <= float(plot_delta_col) <= float(col1)):
+                local_x = float(plot_delta_col) - float(col0)
+                draw_label = (float(col0) < float(plot_delta_col) < float(col1)) or (n_chunks == 1)
+                cls._draw_full_height_delta_bar(fig, axes_arr, delta_x_data=local_x, draw_label=bool(draw_label))
             images.append(cls._fig_to_pil(fig))
-            col0 = col1
-        ## END while col0 < n_cols...
+        ## END for chunk_i, (col0, col1) in enumerate(chunk_ranges)...
 
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)

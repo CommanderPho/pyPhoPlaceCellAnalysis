@@ -5868,7 +5868,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_format_subseq_heuristic_label', '_subfn_draw_subsequence_heuristic_labels', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df', 'SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.save_outcome_concat_png', 'SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png', 'SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_format_subseq_heuristic_label', '_subfn_draw_subsequence_heuristic_labels', '_subfn_draw_pbe_epoch_underlabels', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df', 'SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.save_outcome_concat_png', 'SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png', 'SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5890,7 +5890,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `subseq_heuristic_enable_debug_labels=True`, tiny OverlayLabels-style heuristic scores are drawn centered above each per-decoder subsequence interval in the white gutter above each 1D posterior.
 
-    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`), a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder), and one step-by-step explainer (`_spatial_subsequence_steps.png`). The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder). `spatial_subseq_example_epoch_idx` picks the explainer epoch; the default is the first event with at least two joint subsequences and one concurrent decoder pair.
+    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar), a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar), and one step-by-step explainer (`_spatial_subsequence_steps.png`). The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar). `spatial_subseq_example_epoch_idx` picks the explainer epoch; the default is the first event with at least two joint subsequences and one concurrent decoder pair.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -6486,6 +6486,23 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for ei in range(event_i0, event_i1)...
 
 
+    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 5.25, half_gap_bins: float = 0.35, y_axes_frac: float = -0.04) -> None:
+        """Two vertical labels under each PBE: ``start_t`` (left) and epoch ID (right); pair centered on column mid."""
+        xform = ax.get_xaxis_transform()
+        text_kw = dict(rotation=90, ha='right', va='top', fontsize=float(fontsize), clip_on=False, color='#222222', zorder=50.0)
+        for ei in range(event_i0, event_i1):
+            dx0 = float(display_x0s[ei])
+            dx1 = float(display_x1s[ei])
+            mid_x = 0.5 * (dx0 + dx1)
+            width = max(dx1 - dx0, 1e-6)
+            dx = float(min(float(half_gap_bins), 0.25 * width))
+            start_t = float(pbe_epochs_df['start'].iloc[ei])
+            if np.isfinite(start_t):
+                ax.text(mid_x - dx, float(y_axes_frac), f'{start_t:.1f}', transform=xform, **text_kw)
+            ax.text(mid_x + dx, float(y_axes_frac), f'{int(ei)}', transform=xform, **text_kw)
+        ## END for ei in range(event_i0, event_i1)...
+
+
     def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int) -> Image.Image:
         """Render contiguous event indices `[event_i0, event_i1)` across all tracks into one Agg PIL image."""
         is_first_chunk: bool = (chunk_idx == 0)
@@ -6534,8 +6551,9 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             slot_occ = 18
         gs_left_frac: float = left_pad_in / fig_w_in
         gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
+        gs_bottom_frac: float = 0.078
         gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
-                      left=gs_left_frac, right=gs_right_frac, top=0.952, bottom=0.048)
+                      left=gs_left_frac, right=gs_right_frac, top=0.952, bottom=gs_bottom_frac)
 
         ## Top→bottom 1D row order matches pseudo2D `origin='lower'` stack (long_LR at bottom, short_RL at top):
         display_decoder_names_top_to_bottom: List[str] = list(reversed(decoder_names))
@@ -6806,7 +6824,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                     ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
                 ## END for _yi, _lab in zip(...)...
 
-            ax_occ.set_xlabel('PBE display bins (fixed px/bin; events concatenated; cum. tracks reset at \u0394t)', fontsize=8.0, fontweight='bold', loc='left')
+            ax_occ.set_xlabel('PBE display bins (fixed px/bin; events concatenated; cum. tracks reset at \u0394t)', fontsize=8.0, fontweight='bold', loc='left', labelpad=22)
         else:
             ax_occ.tick_params(axis='y', left=False, labelleft=False)
             ax_occ.spines['left'].set_visible(False)
@@ -6816,6 +6834,9 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
         else:
             ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+
+        ## Vertical start_t + epoch-ID pair under each PBE column (pair centered on column mid):
+        _subfn_draw_pbe_epoch_underlabels(ax_occ, event_i0=event_i0, event_i1=event_i1)
 
         ## Limegreen full-column borders for heuristic-shuffle-significant events in this chunk:
         for ei in range(event_i0, event_i1):
@@ -6835,7 +6856,6 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         ## Prominent full-height vertical bar at Long↔Short `t_delta` (mapped into concatenated display-x):
         gs_top_frac: float = 0.952
-        gs_bottom_frac: float = 0.048
         if (plot_delta_display_x is not None) and (chunk_x0 <= float(plot_delta_display_x) <= chunk_x1):
             delta_x_fig: float = gs_left_frac + ((float(plot_delta_display_x) - chunk_x0) / max(chunk_x1 - chunk_x0, 1e-9)) * (gs_right_frac - gs_left_frac)
             delta_bar_line = Line2D(
@@ -7515,13 +7535,14 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if bool(export_spatial_subsequences) and (spatial_subsequences_df is not None) and (spatial_decoder_results_ref is not None) and (int(len(spatial_subsequences_df)) > 0):
             try:
                 from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+                spatial_parent_starts = spatial_parent_epochs_ref['start'].to_numpy(dtype=float) if (spatial_parent_epochs_ref is not None) and ('start' in spatial_parent_epochs_ref.columns) else None
                 outcome_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequences.png')
-                saved_outcome = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=outcome_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi))
+                saved_outcome = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=outcome_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), t_delta=t_delta, parent_epoch_starts=spatial_parent_starts)
                 callback_outputs['spatial_subsequences_outcome_path'] = saved_outcome
                 if saved_outcome is not None:
                     print(f'\tsaved spatial subsequence cut-out figure -> {Path(saved_outcome).resolve().as_uri()}', flush=True)
                 dual_cmap_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequences_dual_cmap.png')
-                saved_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=dual_cmap_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds')
+                saved_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=dual_cmap_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', t_delta=t_delta, parent_epoch_starts=spatial_parent_starts)
                 callback_outputs['spatial_subsequences_dual_cmap_path'] = saved_dual
                 if saved_dual is not None:
                     print(f'\tsaved spatial subsequence dual-cmap full-timeline figure -> {Path(saved_dual).resolve().as_uri()}', flush=True)
@@ -7554,7 +7575,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             try:
                 from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
                 flow_dual_path = output_dir.joinpath(f'{combined_image_basename}_posterior_flow_trajectories_dual_cmap.png')
-                saved_flow_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=posterior_flow_trajectories_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=flow_dual_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', per_decoder_member_mask=True, title='Posterior flow trajectories (Blues=flow run, Reds=remainder)')
+                flow_parent_starts = spatial_parent_epochs_ref['start'].to_numpy(dtype=float) if (spatial_parent_epochs_ref is not None) and ('start' in spatial_parent_epochs_ref.columns) else None
+                saved_flow_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=posterior_flow_trajectories_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=flow_dual_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds', per_decoder_member_mask=True, title='Posterior flow trajectories (Blues=flow run, Reds=remainder)', t_delta=t_delta, parent_epoch_starts=flow_parent_starts)
                 callback_outputs['posterior_flow_trajectories_dual_cmap_path'] = saved_flow_dual
                 if saved_flow_dual is not None:
                     print(f'\tsaved posterior flow dual-cmap full-timeline figure -> {Path(saved_flow_dual).resolve().as_uri()}', flush=True)
