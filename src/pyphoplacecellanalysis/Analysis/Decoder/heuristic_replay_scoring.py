@@ -3253,7 +3253,7 @@ class SpatialSubsequenceExtraction:
     pseudo2d_mode: str = 'viridis', cmap_member: str = 'Blues', cmap_remainder: str = 'Reds') -> None:
         """Draw pseudo2D + 4-way context with the main-concat y contract: ``extent``/``ylim`` so band seams sit on edges.
 
-        ``pseudo2d_mode='viridis'`` for cut-out exports; ``'dual'`` uses Blues/Reds via ``member_mask``. Context uses Oranges (cut-out) or Oranges/Reds (dual).
+        ``pseudo2d_mode='viridis'`` for cut-out exports; ``'dual'`` uses Blues/Reds via ``member_mask``. Context is always ``gray`` (readable next to Blues/Reds). Black band seams + bold arrow labels on both.
         """
         x1 = float(max(int(n_cols), 1))
         ctx_labels = [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']
@@ -3270,7 +3270,7 @@ class SpatialSubsequenceExtraction:
                 else:
                     ax_raw.imshow(raw_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0, extent=extent_raw)
                 for ci in range(1, 4):
-                    ax_raw.axhline(float(ci * n_x_ref), color='white', linewidth=0.6, alpha=0.55, zorder=8.0)
+                    ax_raw.axhline(float(ci * n_x_ref), color='black', linewidth=0.7, alpha=0.85, zorder=8.0)
                 ## END for ci in range(1, 4)...
 
                 ax_raw.set_ylim(0.0, y_top)
@@ -3280,10 +3280,10 @@ class SpatialSubsequenceExtraction:
                     try:
                         from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import PlottingHelpers
                         PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=ctx_labels, enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
-                                                                                      additional_label_kwargs=dict(color='white', fontsize=7.5, fontweight='bold', alpha=1.0))
+                                                                                      additional_label_kwargs=dict(color='black', fontsize=7.5, fontweight='bold', alpha=1.0))
                     except Exception:
                         for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ctx_labels):
-                            ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
+                            ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='black', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
                         ## END for _yi, _lab in zip(...)...
 
                 ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
@@ -3291,11 +3291,8 @@ class SpatialSubsequenceExtraction:
             ax_marg.set_facecolor('white')
             if (marg_chunk is not None) and (np.ndim(marg_chunk) == 2) and (int(marg_chunk.shape[1]) > 0):
                 extent_ctx = (0.0, x1, 0.0, 4.0)
-                if str(pseudo2d_mode) == 'dual':
-                    mask = np.zeros((int(marg_chunk.shape[1]),), dtype=bool) if (member_mask is None) else np.asarray(member_mask, dtype=bool).reshape(-1)
-                    cls._imshow_dual_cmap(ax_marg, marg_chunk, mask, cmap_member='Oranges', cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=1.0, extent=extent_ctx)
-                else:
-                    ax_marg.imshow(marg_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='Oranges', vmin=0.0, vmax=1.0, extent=extent_ctx)
+                ## Gray (not Oranges) so the 4-way row stays distinct from Blues/Reds dual-cmap:
+                ax_marg.imshow(marg_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='gray', vmin=0.0, vmax=1.0, extent=extent_ctx)
                 for yi in (1.0, 2.0, 3.0):
                     ax_marg.axhline(yi, color='black', linewidth=0.7, alpha=0.55, zorder=8.0)
                 ## END for yi in (1.0, 2.0, 3.0)...
@@ -3602,7 +3599,9 @@ class SpatialSubsequenceExtraction:
             is_last_chunk: bool = (int(chunk_i) == (n_chunks - 1))
             data_w_in: float = (n_show * float(px_per_bin)) / float(max(dpi, 1))
             fig, axes_arr = cls._make_vertical_export_figure(len(names), has_pseudo2d, has_context, data_w_in, int(dpi), figsize_height=float(figsize_height), is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk)
-            for ax_i, name in enumerate(names):
+            ## Top→bottom matches main concat / pseudo2D origin='lower' (long_LR at bottom):
+            display_names_top_to_bottom: List[str] = list(reversed(names))
+            for ax_i, name in enumerate(display_names_top_to_bottom):
                 ax = axes_arr[ax_i]
                 ax.set_facecolor('black')
                 mat = stitched[name][:, col0:col1]
@@ -3612,7 +3611,7 @@ class SpatialSubsequenceExtraction:
                 ax.set_xlim(0.0, float(n_show))
                 cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel=str(name))
                 ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
-            ## END for ax_i, name in enumerate(names)...
+            ## END for ax_i, name in enumerate(display_names_top_to_bottom)...
 
             row_i = int(len(names))
             ax_raw = axes_arr[row_i] if has_pseudo2d else None
@@ -3922,7 +3921,9 @@ class SpatialSubsequenceExtraction:
             is_last_chunk: bool = (int(chunk_i) == (n_chunks - 1))
             data_w_in: float = (n_show * float(px_per_bin)) / float(max(dpi, 1))
             fig, axes_arr = cls._make_vertical_export_figure(len(names), has_pseudo2d, has_context, data_w_in, int(dpi), figsize_height=float(figsize_height), is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk)
-            for ax_i, name in enumerate(names):
+            ## Top→bottom matches main concat / pseudo2D origin='lower' (long_LR at bottom):
+            display_names_top_to_bottom: List[str] = list(reversed(names))
+            for ax_i, name in enumerate(display_names_top_to_bottom):
                 ax = axes_arr[ax_i]
                 ax.set_facecolor('white')
                 mat = stitched_mats[name][:, col0:col1]
@@ -3933,7 +3934,7 @@ class SpatialSubsequenceExtraction:
                 ax.set_xlim(0.0, float(n_show))
                 cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel=str(name))
                 ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
-            ## END for ax_i, name in enumerate(names)...
+            ## END for ax_i, name in enumerate(display_names_top_to_bottom)...
 
             row_i = int(len(names))
             chunk_union = union_member_mask[col0:col1] if (union_member_mask is not None) else np.zeros((n_show,), dtype=bool)
