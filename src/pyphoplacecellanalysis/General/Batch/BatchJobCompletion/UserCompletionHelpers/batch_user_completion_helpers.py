@@ -5868,7 +5868,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_format_subseq_heuristic_label', '_subfn_draw_subsequence_heuristic_labels', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df', 'SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.save_outcome_concat_png', 'SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_format_subseq_heuristic_label', '_subfn_draw_subsequence_heuristic_labels', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df', 'SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.save_outcome_concat_png', 'SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png', 'SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5890,7 +5890,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `subseq_heuristic_enable_debug_labels=True`, tiny OverlayLabels-style heuristic scores are drawn centered above each per-decoder subsequence interval in the white gutter above each 1D posterior.
 
-    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`) and one step-by-step explainer (`_spatial_subsequence_steps.png`). `spatial_subseq_example_epoch_idx` picks the explainer epoch; the default is the first event with at least two joint subsequences and one concurrent decoder pair.
+    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`), a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder), and one step-by-step explainer (`_spatial_subsequence_steps.png`). `spatial_subseq_example_epoch_idx` picks the explainer epoch; the default is the first event with at least two joint subsequences and one concurrent decoder pair.
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5973,7 +5973,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_cmap': str(masked_pbe_cmap), 'n_masked_parent_pbe_events': None,
         'subseq_heuristic_enable_debug_labels': bool(subseq_heuristic_enable_debug_labels), 'n_subseq_heuristic_debug_label_entries': None,
         'export_spatial_subsequences': bool(export_spatial_subsequences), 'spatial_subsequences_csv_path': None, 'n_spatial_subsequence_rows': None,
-        'spatial_subsequences_outcome_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subseq_example_epoch_idx': None,
+        'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subseq_example_epoch_idx': None,
         'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
@@ -7499,6 +7499,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 callback_outputs['spatial_subsequences_outcome_path'] = saved_outcome
                 if saved_outcome is not None:
                     print(f'\tsaved spatial subsequence cut-out figure -> {Path(saved_outcome).resolve().as_uri()}', flush=True)
+                dual_cmap_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequences_dual_cmap.png')
+                saved_dual = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=spatial_subsequences_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=dual_cmap_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds')
+                callback_outputs['spatial_subsequences_dual_cmap_path'] = saved_dual
+                if saved_dual is not None:
+                    print(f'\tsaved spatial subsequence dual-cmap full-timeline figure -> {Path(saved_dual).resolve().as_uri()}', flush=True)
                 example_epoch_idx = SpatialSubsequenceExtraction.choose_example_epoch_idx(spatial_subsequences_df, override_epoch_idx=spatial_subseq_example_epoch_idx)
                 callback_outputs['spatial_subseq_example_epoch_idx'] = example_epoch_idx
                 if (example_epoch_idx is not None) and (spatial_parent_epochs_ref is not None) and (0 <= int(example_epoch_idx) < int(len(spatial_parent_epochs_ref))):

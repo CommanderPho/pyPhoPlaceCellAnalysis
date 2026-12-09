@@ -153,5 +153,55 @@ class TestExtractSpatialSubsequences(unittest.TestCase):
             self.assertTrue(os.path.getsize(steps) > 1000)
 
 
+    def test_member_bin_mask_span(self):
+        epoch_df = pd.DataFrame([
+            dict(epoch_idx=0, joint_subsequence_idx=0, decoder_name='long_LR', start_bin=2, end_bin=5),
+            dict(epoch_idx=0, joint_subsequence_idx=0, decoder_name='short_LR', start_bin=3, end_bin=4),
+            dict(epoch_idx=0, joint_subsequence_idx=1, decoder_name='long_LR', start_bin=8, end_bin=9),
+        ])
+        mask = SpatialSubsequenceExtraction._member_bin_mask(epoch_df, n_t=12)
+        self.assertEqual(len(mask), 12)
+        expected = np.zeros(12, dtype=bool)
+        expected[2:6] = True
+        expected[8:10] = True
+        np.testing.assert_array_equal(mask, expected)
+        empty_mask = SpatialSubsequenceExtraction._member_bin_mask(SpatialSubsequenceExtraction._empty_spatial_df(), n_t=5)
+        self.assertFalse(bool(np.any(empty_mask)))
+
+
+    def test_full_timeline_dual_cmap_wider_than_cutout(self):
+        ## Epoch 0: junk prefix + ramp + junk suffix; epoch 1: diffuse (no spatial rows).
+        n_t0, n_t1 = 14, 10
+        ramp = self._ramp(8, 30.0, 15.0)
+        mu0 = np.concatenate([np.full(3, np.nan), ramp, np.full(3, np.nan)])
+        self.assertEqual(len(mu0), n_t0)
+        stack0 = _gaussian_stack(self.x_centers, mu0, self.sigma_cm)
+        stack1 = np.ones((self.n_pos, n_t1), dtype=float) / float(self.n_pos)
+        posts0 = {'long_LR': stack0, 'short_LR': stack0.copy()}
+        df0, _debug = self._extract(posts0, n_t0, t0=5.0)
+        self.assertGreater(len(df0), 0)
+        spatial_df = df0.copy()
+        spatial_df['epoch_idx'] = 0
+        decoded = {
+            'long_LR': _EpochResult([stack0, stack1]),
+            'short_LR': _EpochResult([stack0.copy(), stack1.copy()]),
+        }
+        gap_bins = 2
+        with tempfile.TemporaryDirectory() as tmp:
+            cut_path = SpatialSubsequenceExtraction.save_outcome_concat_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'cut.png', px_per_bin=8, gap_bins=gap_bins, dpi=80)
+            dual_path = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df, decoded, ['long_LR', 'short_LR'], Path(tmp) / 'dual.png', px_per_bin=8, gap_bins=gap_bins, dpi=80, cmap_member='Blues', cmap_remainder='Reds')
+            self.assertIsNotNone(cut_path)
+            self.assertIsNotNone(dual_path)
+            self.assertTrue(os.path.getsize(dual_path) > 1000)
+            from PIL import Image
+            cut_w = Image.open(cut_path).size[0]
+            dual_w = Image.open(dual_path).size[0]
+            ## Full timeline includes epoch0 (14) + gap (2) + epoch1 (10) = 26 bins; cut-out is only member bins of epoch0.
+            self.assertGreater(dual_w, cut_w)
+            member = SpatialSubsequenceExtraction._member_bin_mask(spatial_df[spatial_df['epoch_idx'] == 0], n_t=n_t0)
+            self.assertGreater(int(np.sum(member)), 0)
+            self.assertLess(int(np.sum(member)), n_t0)
+
+
 if __name__ == '__main__':
     unittest.main()

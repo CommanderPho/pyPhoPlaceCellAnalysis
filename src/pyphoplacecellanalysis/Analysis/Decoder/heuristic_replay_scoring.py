@@ -2981,6 +2981,61 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
+    def _member_bin_mask(cls, epoch_df: pd.DataFrame, n_t: int) -> NDArray:
+        """Boolean mask of length ``n_t`` that is True on any joint-window ``[start_bin, end_bin]`` (inclusive)."""
+        n_t_i = int(max(0, n_t))
+        mask = np.zeros((n_t_i,), dtype=bool)
+        if n_t_i < 1:
+            return mask
+        for _joint_idx, start_bin, end_bin in cls._joint_windows(epoch_df):
+            start_i = int(max(0, start_bin))
+            end_i = int(min(n_t_i - 1, end_bin))
+            if end_i >= start_i:
+                mask[start_i:end_i + 1] = True
+        ## END for _joint_idx, start_bin, end_bin in cls._joint_windows(epoch_df)...
+
+        return mask
+
+
+    @classmethod
+    def _imshow_dual_cmap(cls, ax, mat: NDArray, member_mask: NDArray, cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', vmin: float = 0.0, vmax: Optional[float] = None, zorder: float = 2.0) -> None:
+        """Normalize ``mat`` once; composite column RGBA from member vs remainder colormaps, then ``imshow``."""
+        import matplotlib.pyplot as plt
+
+        arr = np.asarray(mat, dtype=float)
+        if (arr.ndim != 2) or (int(arr.shape[1]) <= 0):
+            return
+        n_t = int(arr.shape[1])
+        is_member = np.asarray(member_mask, dtype=bool).reshape(-1)
+        if len(is_member) != n_t:
+            if len(is_member) < 1:
+                is_member = np.zeros((n_t,), dtype=bool)
+            elif len(is_member) < n_t:
+                is_member = np.concatenate([is_member, np.zeros((n_t - len(is_member),), dtype=bool)])
+            else:
+                is_member = is_member[:n_t]
+        finite_vals = arr[np.isfinite(arr)]
+        v0 = float(vmin)
+        if vmax is None:
+            v1 = float(np.nanmax(finite_vals)) if (len(finite_vals) > 0) else (v0 + 1.0)
+        else:
+            v1 = float(vmax)
+        if (not np.isfinite(v1)) or (v1 <= v0):
+            v1 = v0 + 1e-9
+        normed = np.clip((np.where(np.isfinite(arr), arr, v0) - v0) / (v1 - v0), 0.0, 1.0)
+        cmap_m = plt.get_cmap(str(cmap_member))
+        cmap_r = plt.get_cmap(str(cmap_remainder))
+        rgba_member = np.asarray(cmap_m(normed), dtype=float)
+        rgba_remainder = np.asarray(cmap_r(normed), dtype=float)
+        rgba = np.where(is_member.reshape(1, -1, 1), rgba_member, rgba_remainder)
+        ## Gap / all-NaN columns → transparent so event separators stay visible:
+        all_nan_cols = ~np.any(np.isfinite(arr), axis=0)
+        if np.any(all_nan_cols):
+            rgba[:, all_nan_cols, :] = 0.0
+        ax.imshow(rgba, origin='lower', aspect='auto', interpolation='nearest', zorder=float(zorder))
+
+
+    @classmethod
     def _concat_posterior_blocks(cls, posterior_by_decoder: Dict[str, NDArray], decoder_names: List[str], windows: List[Tuple[int, int, int]], gap_bins: int = 2) -> Dict[str, NDArray]:
         """Slice each joint window and separate blocks with ``gap_bins`` NaN columns."""
         out: Dict[str, NDArray] = {}
@@ -3102,6 +3157,126 @@ class SpatialSubsequenceExtraction:
 
             axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)')
             fig.suptitle('Spatial subsequences (non-member bins cut out)', fontsize=10)
+            images.append(cls._fig_to_pil(fig))
+            col0 = col1
+        ## END while col0 < n_cols...
+
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cls._save_rgba_chunks(images, out_path)
+        return str(out_path)
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline'], input_requires=[], output_provides=[], uses=['cls._member_bin_mask', 'cls._imshow_dual_cmap', 'cls._posterior_matrix'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 19:55', related_items=[])
+    def save_full_timeline_dual_cmap_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path,
+    px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
+    cmap_member: str = 'Blues', cmap_remainder: str = 'Reds') -> Optional[str]:
+        """4-row concat keeping every parent-PBE time bin; Blues=spatial-member columns, Reds=remainder."""
+        import os
+        os.environ.setdefault('MPLBACKEND', 'Agg')
+        import matplotlib
+        matplotlib.use('Agg', force=False)
+        import matplotlib.pyplot as plt
+        from pathlib import Path
+
+        names = [str(name) for name in decoder_names if name in decoder_results]
+        if len(names) < 1:
+            return None
+        n_epochs = 0
+        for a_name in names:
+            dec_res = decoder_results[a_name]
+            mats = getattr(dec_res, 'p_x_given_n_list', None)
+            if mats is not None:
+                n_epochs = max(n_epochs, int(len(mats)))
+            n_filt = getattr(dec_res, 'num_filter_epochs', None)
+            if n_filt is not None:
+                n_epochs = max(n_epochs, int(n_filt))
+        ## END for a_name in names...
+
+        if n_epochs < 1:
+            return None
+        spatial_by_epoch: Dict[int, pd.DataFrame] = {}
+        if (spatial_df is not None) and (len(spatial_df) > 0) and ('epoch_idx' in spatial_df.columns):
+            for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
+                spatial_by_epoch[int(epoch_idx)] = epoch_df
+            ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
+
+        between = int(max(0, gap_bins))
+        stitched_parts: Dict[str, List[NDArray]] = {name: [] for name in names}
+        stitched_masks: List[NDArray] = []
+        for epoch_idx in range(n_epochs):
+            posterior_by_decoder: Dict[str, NDArray] = {}
+            n_t = None
+            for name in names:
+                mat = cls._posterior_matrix(decoder_results[name], int(epoch_idx))
+                if (mat.ndim != 2) or (mat.shape[1] < 1):
+                    continue
+                if n_t is None:
+                    n_t = int(mat.shape[1])
+                if int(mat.shape[1]) != int(n_t):
+                    continue
+                posterior_by_decoder[name] = mat
+            ## END for name in names...
+
+            if (n_t is None) or (len(posterior_by_decoder) < 1):
+                continue
+            epoch_df = spatial_by_epoch.get(int(epoch_idx), cls._empty_spatial_df())
+            member_mask = cls._member_bin_mask(epoch_df, int(n_t))
+            if (len(stitched_masks) > 0) and (between > 0):
+                stitched_masks.append(np.zeros((between,), dtype=bool))
+            stitched_masks.append(member_mask)
+            for name in names:
+                mat = posterior_by_decoder.get(name, None)
+                if mat is None:
+                    mat = np.full((1, int(n_t)), np.nan, dtype=float)
+                parts = stitched_parts[name]
+                if (len(parts) > 0) and (between > 0):
+                    parts.append(np.full((mat.shape[0], between), np.nan, dtype=float))
+                parts.append(mat)
+            ## END for name in names...
+        ## END for epoch_idx in range(n_epochs)...
+
+        if len(stitched_masks) < 1:
+            return None
+        combined_mask = np.concatenate(stitched_masks, axis=0)
+        stitched_mats: Dict[str, NDArray] = {}
+        for name in names:
+            parts = stitched_parts[name]
+            if len(parts) < 1:
+                continue
+            stitched_mats[name] = np.concatenate(parts, axis=1)
+        ## END for name in names...
+
+        if len(stitched_mats) < 1:
+            return None
+        names = list(stitched_mats.keys())
+        n_cols = int(max(mat.shape[1] for mat in stitched_mats.values()))
+        if len(combined_mask) != n_cols:
+            if len(combined_mask) < n_cols:
+                combined_mask = np.concatenate([combined_mask, np.zeros((n_cols - len(combined_mask),), dtype=bool)])
+            else:
+                combined_mask = combined_mask[:n_cols]
+        chunk_cols = int(max(20, int(max_chunk_width_px) // int(max(px_per_bin, 1))))
+        images = []
+        col0 = 0
+        while col0 < n_cols:
+            col1 = int(min(n_cols, col0 + chunk_cols))
+            n_show = int(col1 - col0)
+            fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
+            fig_h = max(2.4, 1.15 * float(len(names)))
+            fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
+            axes_arr = np.atleast_1d(axes)
+            chunk_mask = combined_mask[col0:col1]
+            for ax, name in zip(axes_arr, names):
+                mat = stitched_mats[name][:, col0:col1]
+                cls._imshow_dual_cmap(ax, mat, chunk_mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
+                ax.set_ylabel(str(name), fontsize=7)
+                ax.tick_params(labelsize=6)
+            ## END for ax, name in zip(axes_arr, names)...
+
+            axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)')
+            fig.suptitle(f'Spatial subsequences dual-cmap ({cmap_member}=member, {cmap_remainder}=remainder)', fontsize=10)
             images.append(cls._fig_to_pil(fig))
             col0 = col1
         ## END while col0 < n_cols...
