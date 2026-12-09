@@ -3140,11 +3140,12 @@ class SpatialSubsequenceExtraction:
         cut_bins = sorted({int(start_bin) for (_j, start_bin, _end) in windows if int(start_bin) > 0})
 
         ## Flat GridSpec (no nested subgridspec): MAP line rows get more height than posterior heatmap rows; one shared time label at section 4.
-        raw_h, map_h, cut_h = 0.85, 1.35, 0.85
-        height_ratios = ([raw_h] * n_dec) + [1.0] + ([map_h] * n_dec) + ([cut_h] * n_dec) + [1.6]
-        fig_h = max(10.0, 1.15 * float(sum(height_ratios)) + 1.5)
+        from matplotlib.ticker import NullFormatter, ScalarFormatter
+        raw_h, map_h, cut_h = 0.9, 1.85, 0.9
+        height_ratios = ([raw_h] * n_dec) + [1.05] + ([map_h] * n_dec) + ([cut_h] * n_dec) + [1.7]
+        fig_h = max(12.0, 1.25 * float(sum(height_ratios)) + 1.8)
         fig = plt.figure(figsize=(11.5, fig_h), dpi=int(dpi))
-        gs = GridSpec(len(height_ratios), 1, figure=fig, height_ratios=height_ratios, hspace=0.12, top=0.94, bottom=0.05, left=0.08, right=0.98)
+        gs = GridSpec(len(height_ratios), 1, figure=fig, height_ratios=height_ratios, hspace=0.18, top=0.95, bottom=0.045, left=0.09, right=0.98)
         row_i = 0
         raw_axes = [fig.add_subplot(gs[row_i + i, 0]) for i in range(n_dec)]
         row_i += n_dec
@@ -3159,10 +3160,8 @@ class SpatialSubsequenceExtraction:
 
         def _hide_x_ticklabels(axes_list):
             for ax in axes_list:
-                ax.tick_params(axis='x', which='both', labelbottom=False)
-                for lbl in ax.get_xticklabels():
-                    lbl.set_visible(False)
-                ## END for lbl in ax.get_xticklabels()...
+                ax.tick_params(axis='x', which='both', labelbottom=False, length=3)
+                ax.xaxis.set_major_formatter(NullFormatter())
             ## END for ax in axes_list...
 
 
@@ -3223,7 +3222,11 @@ class SpatialSubsequenceExtraction:
         ## END for ax, name in zip(map_axes, names)...
 
         map_axes[0].set_title('3. MAP after the position-like gate (gray = long stationary, red x = intrusion)')
-        map_axes[0].legend(fontsize=6, loc='upper right', ncol=3)
+        ## Legend outside the first MAP axes so it does not steal row height / compress the trace.
+        handles, labels = map_axes[0].get_legend_handles_labels()
+        if len(handles) > 0:
+            fig.legend(handles, labels, loc='upper right', fontsize=6, ncol=3, bbox_to_anchor=(0.98, 0.72), frameon=True)
+
 
         for ax, name in zip(cut_axes, names):
             ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
@@ -3265,16 +3268,13 @@ class SpatialSubsequenceExtraction:
         ## END for ax in shared_time_axes...
 
         _hide_x_ticklabels(raw_axes + [ax_pli] + map_axes + cut_axes[:-1])
-        cut_axes[-1].tick_params(axis='x', which='both', labelbottom=True, labelsize=6)
-        for lbl in cut_axes[-1].get_xticklabels():
-            lbl.set_visible(True)
-        ## END for lbl in cut_axes[-1].get_xticklabels()...
-
+        cut_axes[-1].tick_params(axis='x', which='both', labelbottom=True, labelsize=6, length=4)
+        cut_axes[-1].xaxis.set_major_formatter(ScalarFormatter())
         cut_axes[-1].set_xlabel('time bin index', fontsize=8)
         fig.suptitle(f'Spatial subsequence extraction — epoch {int(epoch_idx)}', fontsize=12)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        fig.savefig(out_path, format='png', dpi=int(dpi), facecolor='white')
+        fig.savefig(out_path, format='png', dpi=int(dpi), facecolor='white', bbox_inches='tight')
         plt.close(fig)
         return str(out_path)
 
