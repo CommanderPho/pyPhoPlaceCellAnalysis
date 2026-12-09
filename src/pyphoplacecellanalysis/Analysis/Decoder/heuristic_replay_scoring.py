@@ -3139,16 +3139,27 @@ class SpatialSubsequenceExtraction:
         windows = cls._joint_windows(spatial_df)
         cut_bins = sorted({int(start_bin) for (_j, start_bin, _end) in windows if int(start_bin) > 0})
 
-        fig = plt.figure(figsize=(11.5, 2.1 * n_dec + 6.5), dpi=int(dpi), constrained_layout=True)
-        outer = GridSpec(5, 1, figure=fig, height_ratios=[1.4, 0.7, 0.9, 1.4, 1.3])
-        raw_gs = outer[0].subgridspec(n_dec, 1, hspace=0.08)
-        map_gs = outer[2].subgridspec(n_dec, 1, hspace=0.08)
-        cut_gs = outer[3].subgridspec(n_dec, 1, hspace=0.08)
-        raw_axes = [fig.add_subplot(raw_gs[i, 0]) for i in range(n_dec)]
-        map_axes = [fig.add_subplot(map_gs[i, 0]) for i in range(n_dec)]
-        cut_axes = [fig.add_subplot(cut_gs[i, 0]) for i in range(n_dec)]
-        ax_pli = fig.add_subplot(outer[1])
+        ## Give MAP traces (~1 row each) more vertical space than the posterior heatmaps; shared time axis for sections 1–4.
+        fig = plt.figure(figsize=(11.5, 2.6 * n_dec + 7.0), dpi=int(dpi), constrained_layout=True)
+        outer = GridSpec(5, 1, figure=fig, height_ratios=[1.4, 0.75, 2.2, 1.4, 1.3])
+        raw_gs = outer[0].subgridspec(n_dec, 1, hspace=0.06)
+        map_gs = outer[2].subgridspec(n_dec, 1, hspace=0.06)
+        cut_gs = outer[3].subgridspec(n_dec, 1, hspace=0.06)
+        raw_axes = [fig.add_subplot(raw_gs[0, 0])]
+        raw_axes.extend([fig.add_subplot(raw_gs[i, 0], sharex=raw_axes[0]) for i in range(1, n_dec)])
+        map_axes = [fig.add_subplot(map_gs[0, 0], sharex=raw_axes[0])]
+        map_axes.extend([fig.add_subplot(map_gs[i, 0], sharex=raw_axes[0]) for i in range(1, n_dec)])
+        cut_axes = [fig.add_subplot(cut_gs[0, 0], sharex=raw_axes[0])]
+        cut_axes.extend([fig.add_subplot(cut_gs[i, 0], sharex=raw_axes[0]) for i in range(1, n_dec)])
+        ax_pli = fig.add_subplot(outer[1], sharex=raw_axes[0])
         ax_out = fig.add_subplot(outer[4])
+        x_max = float(max(n_t - 1, 1))
+
+        def _hide_x_ticklabels(axes_list):
+            for ax in axes_list:
+                ax.tick_params(axis='x', which='both', labelbottom=False)
+            ## END for ax in axes_list...
+
 
         for ax, name in zip(raw_axes, names):
             ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
@@ -3162,11 +3173,31 @@ class SpatialSubsequenceExtraction:
         ## END for name in names...
 
         ax_pli.axhline(cutoff, color='black', linestyle='--', linewidth=0.8, label=f'cutoff {cutoff:.2f}')
-        ax_pli.set_xlim(0, max(n_t - 1, 1))
+        ax_pli.set_xlim(0, x_max)
         ax_pli.set_ylim(-0.02, 1.02)
         ax_pli.set_title('2. Position-like score (bins below the cutoff cannot start a trajectory)')
         ax_pli.legend(fontsize=6, ncol=min(5, n_dec + 1), loc='upper right')
         ax_pli.tick_params(labelsize=6)
+
+        map_ylim_vals: List[float] = []
+        for name in names:
+            for key in ('raw_map_by_decoder', 'gated_map_by_decoder'):
+                vals = np.asarray(debug[key][name], dtype=float)
+                finite = vals[np.isfinite(vals)]
+                if len(finite) > 0:
+                    map_ylim_vals.extend(finite.tolist())
+            ## END for key in (...)...
+        ## END for name in names...
+
+        if len(map_ylim_vals) > 0:
+            y0 = float(np.nanmin(map_ylim_vals))
+            y1 = float(np.nanmax(map_ylim_vals))
+            if not np.isfinite(y0) or not np.isfinite(y1) or (y1 <= y0):
+                y0, y1 = 0.0, 1.0
+            y_pad = 0.05 * max(y1 - y0, 1.0)
+            map_ylim = (y0 - y_pad, y1 + y_pad)
+        else:
+            map_ylim = (0.0, 1.0)
 
         for ax, name in zip(map_axes, names):
             t_idx = np.arange(n_t)
@@ -3175,12 +3206,14 @@ class SpatialSubsequenceExtraction:
             intrusion = debug['intrusion_by_decoder'][name]
             kept = np.isfinite(debug['gated_map_by_decoder'][name])
             if np.any(stationary):
-                ax.scatter(t_idx[stationary], raw_map[stationary], s=8, c='0.6', marker='o', linewidths=0, zorder=2, label='stationary')
+                ax.scatter(t_idx[stationary], raw_map[stationary], s=12, c='0.6', marker='o', linewidths=0, zorder=2, label='stationary')
             if np.any(intrusion):
-                ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=14, c='crimson', marker='x', linewidths=0.6, zorder=3, label='intrusion')
+                ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=18, c='crimson', marker='x', linewidths=0.7, zorder=3, label='intrusion')
             if np.any(kept):
-                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color='C0', linewidth=1.2, zorder=4, label='kept MAP')
+                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color='C0', linewidth=1.4, zorder=4, label='kept MAP')
             ax.set_ylabel(name, fontsize=7)
+            ax.set_ylim(*map_ylim)
+            ax.set_xlim(0, x_max)
             ax.tick_params(labelsize=6)
         ## END for ax, name in zip(map_axes, names)...
 
@@ -3198,6 +3231,9 @@ class SpatialSubsequenceExtraction:
         ## END for ax, name in zip(cut_axes, names)...
 
         cut_axes[0].set_title(f'4. Minimal joint cuts ({len(windows)} subsequence(s); white lines)')
+        ## Shared time axis: keep ticks, drop repeated numeric labels except the bottom of each stacked block.
+        _hide_x_ticklabels(raw_axes[:-1] + [ax_pli] + map_axes[:-1] + cut_axes[:-1])
+        cut_axes[-1].set_xlabel('time bin index', fontsize=8)
         cut_blocks = cls._concat_posterior_blocks(debug['posterior_by_decoder'], names, windows, gap_bins=2)
         if len(windows) < 1:
             ax_out.set_axis_off()
@@ -3218,6 +3254,7 @@ class SpatialSubsequenceExtraction:
             ax_out.imshow(stacked, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
             ax_out.set_title('5. Cut-out subsequences (prefix, suffix, and long middle gaps removed from the x-axis)')
             ax_out.set_ylabel('decoders stacked', fontsize=7)
+            ax_out.set_xlabel('kept time bins', fontsize=8)
             ax_out.tick_params(labelsize=6)
         fig.suptitle(f'Spatial subsequence extraction — epoch {int(epoch_idx)}', fontsize=12)
         out_path = Path(out_path)

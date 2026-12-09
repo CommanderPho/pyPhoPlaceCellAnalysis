@@ -8671,6 +8671,223 @@ class PositionLikePosteriorScoring:
         return filtered_result, included_original_epoch_idxs, filter_summary_dict
 
 
+@metadata_attributes(short_name=None, tags=['spatial', 'subsequence', 'posthoc', 'collected_outputs', 'interactive'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction'], used_by=[], creation_date='2026-12-08 19:15', related_items=['SpatialSubsequenceExtraction'])
+class SpatialSubsequencePosthocExplorer:
+    """Post-hoc summaries and epoch browser for GL `(spatial_subsequences_df)` CSVs plus optional H5 posteriors.
+
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SpatialSubsequencePosthocExplorer
+    SpatialSubsequencePosthocExplorer.plot_session_summaries(all_sessions_spatial_subsequences_df)
+    SpatialSubsequencePosthocExplorer.plot_parent_pbe_with_overlays(session_name, epoch_idx, spatial_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+    """
+    DEFAULT_DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+
+
+    @classmethod
+    def enrich_spatial_df(cls, spatial_df: pd.DataFrame) -> pd.DataFrame:
+        """Add derived columns used by notebook filters (`is_concurrent`, duration, animal/exper when session_name is present)."""
+        out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
+        if len(out_df) < 1:
+            return out_df
+        if 'n_decoders_in_joint' in out_df.columns:
+            out_df['is_concurrent'] = pd.to_numeric(out_df['n_decoders_in_joint'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+        if ('start_t' in out_df.columns) and ('end_t' in out_df.columns):
+            out_df['duration'] = pd.to_numeric(out_df['end_t'], errors='coerce') - pd.to_numeric(out_df['start_t'], errors='coerce')
+        if 'session_name' in out_df.columns:
+            session_parts = out_df['session_name'].astype(str).str.split('_', n=4, expand=True)
+            if session_parts.shape[1] >= 4:
+                out_df['animal'] = session_parts[1]
+                out_df['exper_name'] = session_parts[2]
+        return out_df
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'summary'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def plot_session_summaries(cls, spatial_df: pd.DataFrame, title_prefix: str = 'Spatial subsequences'):
+        """Histograms of concurrency, distance, coverage, and joint count per parent PBE. Returns ``(fig, axes)``."""
+        import matplotlib.pyplot as plt
+
+        df = cls.enrich_spatial_df(spatial_df)
+        fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.0), constrained_layout=True)
+        ax_conc, ax_dist, ax_cov, ax_joint = axes.ravel()
+        if len(df) < 1:
+            fig.suptitle(f'{title_prefix}: empty dataframe')
+            return fig, axes
+
+        if 'n_decoders_in_joint' in df.columns:
+            ax_conc.hist(pd.to_numeric(df['n_decoders_in_joint'], errors='coerce').dropna().to_numpy(dtype=float), bins=np.arange(0.5, 5.5, 1.0), color='C0', edgecolor='white')
+        ax_conc.set_title('n_decoders_in_joint')
+        ax_conc.set_xlabel('decoders in joint window')
+
+        if 'total_distance_traveled' in df.columns:
+            ax_dist.hist(pd.to_numeric(df['total_distance_traveled'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C1', edgecolor='white')
+        ax_dist.set_title('total_distance_traveled')
+        ax_dist.set_xlabel('cm')
+
+        if 'track_coverage_score' in df.columns:
+            ax_cov.hist(pd.to_numeric(df['track_coverage_score'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C2', edgecolor='white')
+        ax_cov.set_title('track_coverage_score')
+
+        group_cols = [c for c in ['session_name', 'epoch_idx'] if c in df.columns]
+        if (len(group_cols) > 0) and ('joint_subsequence_idx' in df.columns):
+            joint_counts = df.groupby(group_cols, sort=False)['joint_subsequence_idx'].nunique()
+            ax_joint.hist(joint_counts.to_numpy(dtype=float), bins=np.arange(0.5, float(joint_counts.max()) + 1.5, 1.0), color='C3', edgecolor='white')
+        ax_joint.set_title('joint subsequences per parent PBE')
+        ax_joint.set_xlabel('n unique joint_subsequence_idx')
+        fig.suptitle(f'{title_prefix} ({len(df)} decoder-rows)')
+        return fig, axes
+
+
+    @classmethod
+    def epoch_rows(cls, spatial_df: pd.DataFrame, session_name: Optional[str] = None, epoch_idx: Optional[int] = None, joint_subsequence_idx: Optional[int] = None) -> pd.DataFrame:
+        """Filter spatial CSV rows to one session/epoch/joint window."""
+        df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
+        if len(df) < 1:
+            return df
+        if (session_name is not None) and ('session_name' in df.columns):
+            df = df[df['session_name'].astype(str) == str(session_name)]
+        if (epoch_idx is not None) and ('epoch_idx' in df.columns):
+            df = df[pd.to_numeric(df['epoch_idx'], errors='coerce').astype('Int64') == int(epoch_idx)]
+        if (joint_subsequence_idx is not None) and ('joint_subsequence_idx' in df.columns):
+            df = df[pd.to_numeric(df['joint_subsequence_idx'], errors='coerce').astype('Int64') == int(joint_subsequence_idx)]
+        return df.reset_index(drop=True)
+
+
+    @classmethod
+    def extract_epoch_posteriors_from_h5_dict(cls, out_dict: Dict[str, Any], epoch_idx: int, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None) -> Tuple[Dict[str, NDArray], NDArray, Dict[str, NDArray]]:
+        """Pull ``(n_pos, n_t)`` posteriors, shared time edges, and per-decoder x-edges for one ripple/laps epoch from an H5 load dict.
+
+        Returns:
+            (posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+        """
+        names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
+        posterior_by_decoder: Dict[str, NDArray] = {}
+        time_bin_edges: Optional[NDArray] = None
+        x_edges_by_decoder: Dict[str, NDArray] = {}
+        for decoder_name in names:
+            dec_blob = out_dict.get(decoder_name, {}).get(epochs_name, None)
+            if dec_blob is None:
+                continue
+            p_list = dec_blob.get('p_x_given_n', None)
+            if (p_list is None) or (int(epoch_idx) >= len(p_list)):
+                continue
+            mat = np.asarray(p_list[int(epoch_idx)], dtype=float)
+            if mat.ndim == 3:
+                mat = np.squeeze(mat)
+            if mat.ndim != 2:
+                continue
+            posterior_by_decoder[decoder_name] = mat
+            if time_bin_edges is None:
+                edges_list = dec_blob.get('time_bin_edges', None)
+                if (edges_list is not None) and (int(epoch_idx) < len(edges_list)) and (edges_list[int(epoch_idx)] is not None):
+                    time_bin_edges = np.asarray(edges_list[int(epoch_idx)], dtype=float).reshape(-1)
+            n_pos = int(mat.shape[0])
+            x_edges_by_decoder[decoder_name] = np.linspace(0.0, float(max(n_pos, 1)), n_pos + 1)
+        ## END for decoder_name in names...
+
+        if time_bin_edges is None:
+            n_t = int(next(iter(posterior_by_decoder.values())).shape[1]) if (len(posterior_by_decoder) > 0) else 0
+            time_bin_edges = np.arange(n_t + 1, dtype=float)
+        return posterior_by_decoder, np.asarray(time_bin_edges, dtype=float), x_edges_by_decoder
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'overlay'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def plot_parent_pbe_with_overlays(cls, session_name: str, epoch_idx: int, spatial_df: pd.DataFrame, posterior_by_decoder: Dict[str, NDArray],
+    time_bin_edges: NDArray, x_edges_by_decoder: Optional[Dict[str, NDArray]] = None, decoder_names: Optional[List[str]] = None, ax=None, title: Optional[str] = None):
+        """4-row posterior imshow for one parent PBE with joint-subsequence window overlays from the CSV."""
+        import matplotlib.pyplot as plt
+
+        epoch_df = cls.epoch_rows(spatial_df, session_name=session_name, epoch_idx=epoch_idx)
+        names = list(decoder_names) if (decoder_names is not None) else [n for n in cls.DEFAULT_DECODER_NAMES if n in posterior_by_decoder]
+        if len(names) < 1:
+            names = list(posterior_by_decoder.keys())
+        if len(names) < 1:
+            print(f'plot_parent_pbe_with_overlays: no posteriors for session={session_name} epoch_idx={epoch_idx}')
+            return None, None
+
+        fig, axes = plt.subplots(len(names), 1, figsize=(11.0, 1.35 * len(names) + 1.2), sharex=True, constrained_layout=True)
+        axes_arr = np.atleast_1d(axes)
+        cmap_tab = plt.get_cmap('tab10')
+        joint_ids = sorted(pd.to_numeric(epoch_df['joint_subsequence_idx'], errors='coerce').dropna().unique().astype(int).tolist()) if ('joint_subsequence_idx' in epoch_df.columns) else []
+        joint_color = {jid: cmap_tab(i % 10) for i, jid in enumerate(joint_ids)}
+
+        for ax_i, decoder_name in zip(axes_arr, names):
+            mat = np.asarray(posterior_by_decoder.get(decoder_name, np.zeros((1, 0))), dtype=float)
+            if mat.ndim != 2:
+                mat = np.zeros((1, 0), dtype=float)
+            ax_i.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+            ax_i.set_ylabel(str(decoder_name), fontsize=8)
+            ax_i.tick_params(labelsize=7)
+            dec_rows = epoch_df[epoch_df['decoder_name'].astype(str) == str(decoder_name)] if ('decoder_name' in epoch_df.columns) else epoch_df.iloc[0:0]
+            for _, row in dec_rows.iterrows():
+                start_bin = int(row['start_bin']) if np.isfinite(row.get('start_bin', np.nan)) else None
+                end_bin = int(row['end_bin']) if np.isfinite(row.get('end_bin', np.nan)) else None
+                if (start_bin is None) or (end_bin is None) or (end_bin < start_bin):
+                    continue
+                jid = int(row['joint_subsequence_idx']) if np.isfinite(row.get('joint_subsequence_idx', np.nan)) else -1
+                color = joint_color.get(jid, 'white')
+                ax_i.axvspan(start_bin - 0.5, end_bin + 0.5, color=color, alpha=0.22, linewidth=0)
+                direction = int(row['direction']) if np.isfinite(row.get('direction', np.nan)) else 0
+                n_joint = int(row['n_decoders_in_joint']) if np.isfinite(row.get('n_decoders_in_joint', np.nan)) else 1
+                ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='white', fontsize=6, ha='center', va='top')
+            ## END for _, row in dec_rows.iterrows()...
+
+        ## END for ax_i, decoder_name in zip(axes_arr, names)...
+
+        axes_arr[-1].set_xlabel('time bin index')
+        fig.suptitle(title or f'{session_name} epoch_idx={int(epoch_idx)} ({len(epoch_df)} CSV rows, {len(joint_ids)} joint)')
+        return fig, axes_arr
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'steps'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def show_steps_for_epoch(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], time_bin_edges: NDArray,
+    parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int, out_path: Optional[Union[str, Path]] = None, display: bool = True, **extract_kwargs) -> Optional[str]:
+        """Write (and optionally display) the SpatialSubsequenceExtraction step explainer for one parent PBE."""
+        from IPython.display import display as ipy_display, Image as IpyImage
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        if out_path is None:
+            out_path = Path('.').resolve().joinpath(f'_spatial_subsequence_steps_epoch{int(epoch_idx)}.png')
+        out_path = Path(out_path)
+        saved = SpatialSubsequenceExtraction.save_steps_png(posterior_by_decoder=posterior_by_decoder, x_edges_by_decoder=x_edges_by_decoder, time_bin_edges=time_bin_edges, parent_epoch_start=float(parent_epoch_start), parent_epoch_stop=float(parent_epoch_stop), epoch_idx=int(epoch_idx), out_path=out_path, **extract_kwargs)
+        if (saved is not None) and bool(display):
+            try:
+                ipy_display(IpyImage(filename=str(saved)))
+            except Exception as e:
+                print(f'show_steps_for_epoch: saved {saved} but display failed: {e}')
+        return saved
+
+
+    @classmethod
+    def find_decoded_posteriors_h5_for_session(cls, collected_outputs_directory: Path, session_name: str, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None) -> Optional[Path]:
+        """Most-recent `(decoded_posteriors)_tbin-*` H5 matching ``session_name`` under collected_outputs."""
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        if not collected_outputs_directory.exists():
+            return None
+        session_token = str(session_name).replace('-', '_')
+        candidates: List[Tuple[Path, float, datetime]] = []
+        for a_path in sorted(collected_outputs_directory.glob('*(decoded_posteriors)*.h5')):
+            stem = a_path.stem
+            if (session_name not in stem) and (session_token not in stem.replace('-', '_')):
+                continue
+            tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
+            tbin_val = float(tbin_match.group(1)) if (tbin_match is not None) else np.nan
+            date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
+            export_dt = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
+            if (cuttoff_date is not None) and (export_dt is not None) and (export_dt < cuttoff_date):
+                continue
+            candidates.append((a_path, tbin_val, export_dt or datetime.min))
+        ## END for a_path in sorted(...)...
+
+        if len(candidates) < 1:
+            return None
+        preferred = [c for c in candidates if np.isfinite(c[1]) and np.isclose(float(c[1]), float(preferred_tbin), atol=1e-9)]
+        pool = preferred if (len(preferred) > 0) else candidates
+        pool = sorted(pool, key=lambda row: row[2], reverse=True)
+        return Path(pool[0][0])
+
+
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-01-01 - Prev                                                                                                                                                                                                                                                                    #
 # ==================================================================================================================================================================================================================================================================================== #
