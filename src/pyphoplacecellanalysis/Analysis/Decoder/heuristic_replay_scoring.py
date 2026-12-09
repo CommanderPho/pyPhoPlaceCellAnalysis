@@ -2090,6 +2090,33 @@ class SubsequencesPartitioningResult(ComputedResult):
             return out  # Return the MatplotlibRenderPlots object
 
 
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'legend', 'debug'], input_requires=[], output_provides=[], uses=[], used_by=['._plot_step_by_step_subsequence_partition_process'], creation_date='2026-04-08 00:00', related_items=[])
+    def _draw_partition_plot_legend(cls, ax) -> object:
+        """Draw a proxy-artist legend explaining partition-plot decorations onto a label axis.
+
+        Matches styles used by `_debug_plot_time_bins_multiple` (hlines, bin indices, vlines, intrusion shading, main-sequence markers, Δ arrows).
+        """
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+
+        ax.axis('off')
+        handles = [
+            Line2D([0], [0], color='C0', linewidth=4, solid_capstyle='butt', label='Decoded position (per time bin)'),
+            Line2D([0], [0], marker='$0$', color='none', markeredgecolor='C0', markerfacecolor='black', markersize=10, label='Subsequence-relative bin index'),
+            Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'),
+            Line2D([0], [0], color='black', linestyle='-', linewidth=1, label='Subsequence split boundary'),
+            Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='Direction change'),
+            Patch(facecolor='red', alpha=0.15, edgecolor='none', label='Intrusion time bin'),
+            Line2D([0], [0], marker='^', color='C0', markeredgecolor='red', markerfacecolor='C0', markersize=10, linestyle='None', label='Main sequence positions'),
+            Line2D([0], [0], color=(0.25, 0.25, 0.25, 0.55), linewidth=1.2, marker='>', markersize=7, label='Position Δ between bins'),
+        ]
+        legend = ax.legend(handles=handles, loc='upper left', frameon=False, fontsize=8, handlelength=2.5, borderaxespad=0.0, title='Plot legend')
+        if legend.get_title() is not None:
+            legend.get_title().set_fontsize(9)
+        return legend
+
+
     @function_attributes(short_name=None, tags=['plot', 'debug'], input_requires=[], output_provides=[], uses=['._debug_plot_time_bins_multiple'], used_by=['._plot_step_by_step_subsequence_partition_process', 'cls.plot_test_subsequences_as_ax_stack'], creation_date='2025-01-22 13:03', related_items=[])
     def plot_time_bins_multiple(self, num='debug_plot_time_binned_positions', ax=None, enable_position_difference_indicators=True, enable_axes_formatting=False, override_positions_list=None, flat_time_window_edges=None,
                                 arrow_alpha: float = 0.4, subsequence_line_color_alpha: float = 0.55, **kwargs):
@@ -2113,7 +2140,9 @@ class SubsequencesPartitioningResult(ComputedResult):
         
         # sorted_subsequences_df: pd.DataFrame = deepcopy(self.subsequences_df).sort_values(['main_rank'], ascending=False)
         # if np.all(override_positions_list == self.merged_split_positions_arrays):
-        if np.all([np.all(a == b) for a, b in zip(override_positions_list, self.merged_split_positions_arrays)]):
+        # Use np.array_equal (not `a == b`) so unequal shapes return False instead of raising ValueError.
+        _is_same_as_merged = (len(override_positions_list) == len(self.merged_split_positions_arrays)) and all(np.array_equal(a, b) for a, b in zip(override_positions_list, self.merged_split_positions_arrays))
+        if _is_same_as_merged:
             sorted_subsequence_idxs = deepcopy(self.subsequences_df).sort_values(['main_rank'], ascending=True).index.to_numpy()
         else:
             sorted_subsequence_idxs = None # use the default sorts
@@ -2140,7 +2169,7 @@ class SubsequencesPartitioningResult(ComputedResult):
 
 
     @function_attributes(short_name=None, tags=['plot', 'debug'], input_requires=[], output_provides=[], uses=['.plot_time_bins_multiple'], used_by=[], creation_date='2025-01-22 13:03', related_items=[])
-    def _plot_step_by_step_subsequence_partition_process(self, extant_fig=None, extant_ax_dict=None, force_integer_x_axis_index: bool = True, use_debug_step_intermediates:bool=True, **kwargs):
+    def _plot_step_by_step_subsequence_partition_process(self, extant_fig=None, extant_ax_dict=None, force_integer_x_axis_index: bool = True, use_debug_step_intermediates:bool=True, fig_name: Optional[str]=None, **kwargs):
         """ diagnostic for debugging the step-by-step sequence partitioning heuristics 
         
         out: MatplotlibRenderPlots = partition_result._plot_step_by_step_subsequence_partition_process()
@@ -2152,7 +2181,8 @@ class SubsequencesPartitioningResult(ComputedResult):
         
         enable_axes_position_debug_colors: bool = False
 
-        common_plot_time_bins_multiple_kwargs = dict(subsequence_line_color_alpha=0.95, arrow_alpha=0.4, enable_axes_formatting=True) | kwargs
+        # defer_show=True: each subplot call would otherwise plt.show() and block the Qt mainloop mid-loop (only first panel draws).
+        common_plot_time_bins_multiple_kwargs = dict(subsequence_line_color_alpha=0.95, arrow_alpha=0.4, enable_axes_formatting=True, defer_show=True) | kwargs
         linestyle = '-'
 
 
@@ -2171,8 +2201,13 @@ class SubsequencesPartitioningResult(ComputedResult):
         # width_ratios=[6,2]
         width_ratios=[1]
         is_debug_step_intermediates_version: bool = False
+        # Prebuilt mosaics (e.g. plot_all_tabbled_figure) use ax_ungrouped_seq/… — only use debug-step keys when we can create axes or they already exist.
+        can_use_debug_step_intermediates: bool = bool(use_debug_step_intermediates and (len(self._debug_steps_split_positions_arrays) > 1))
+        if can_use_debug_step_intermediates and (extant_ax_dict is not None):
+            _debug_step_keys = list(self._debug_steps_split_positions_arrays.keys())
+            can_use_debug_step_intermediates = all((k in extant_ax_dict) for k in _debug_step_keys)
         # label_ax_names: List[str] = [v[-1] for v in subplot_spec_list]
-        if use_debug_step_intermediates and (len(self._debug_steps_split_positions_arrays) > 1):
+        if can_use_debug_step_intermediates:
             ## has debug intermediates:
             subplot_spec_list = [[v] for v in list(self._debug_steps_split_positions_arrays.keys())]
             subplot_spec_list.append(["ax_label_merged_grouped_seq"])
@@ -2188,8 +2223,11 @@ class SubsequencesPartitioningResult(ComputedResult):
                             ["ax_merged_grouped_seq"],
                             ["ax_label_merged_grouped_seq"],
                         ]
-            
-            label_ax_names: List[str] = ["ax_label_merged_grouped_seq"]
+            # Tabbed 3x2 mosaics include unused right-column label axes; turn them all off so empty frames do not remain.
+            if (extant_ax_dict is not None) and all((k in extant_ax_dict) for k in ("ax_label_ungrouped_seq", "ax_label_grouped_seq", "ax_label_merged_grouped_seq")):
+                label_ax_names: List[str] = ["ax_label_ungrouped_seq", "ax_label_grouped_seq", "ax_label_merged_grouped_seq"]
+            else:
+                label_ax_names: List[str] = ["ax_label_merged_grouped_seq"]
 
         fig_num = kwargs.pop('num', None)
         merged_plots_out_dict = {}
@@ -2287,6 +2325,10 @@ class SubsequencesPartitioningResult(ComputedResult):
 
             # ax_dict["ax_label_ungrouped_seq"].text(0.5, 1.0, "Line1\nLine2", ha="left", va="top", transform=ax_dict["ax_label_ungrouped_seq"].transAxes)
             # ax_dict["ax_label_grouped_seq"].text(0.5, 1.0, "Line1\nLine2", ha="left", va="top", transform=ax_dict["ax_label_grouped_seq"].transAxes)
+            if 'ax_label_ungrouped_seq' in ax_dict:
+                merged_plots_out_dict['partition_plot_legend'] = self._draw_partition_plot_legend(ax_dict['ax_label_ungrouped_seq'])
+            if 'ax_label_grouped_seq' in ax_dict:
+                ax_dict['ax_label_grouped_seq'].axis('off')
             ax_dict["ax_label_merged_grouped_seq"].text(0.5, 1.0, longest_seq_length_multiline_label_str, ha="left", va="top", transform=ax_dict["ax_label_merged_grouped_seq"].transAxes)
             split_most_likely_positions_arrays = deepcopy(self.flat_positions) ## unsplit positions
             pre_partitioned_debug_sequences_kwargs = dict(sequence_position_hlines_kwargs=dict(linewidth=2, linestyle=linestyle, zorder=10, alpha=1.0), # high-zorder to place it on-top, linestyle is "densely-dashed"
@@ -2340,6 +2382,11 @@ class SubsequencesPartitioningResult(ComputedResult):
                 # ax_dict["ax_label_grouped_seq"].set_facecolor("wheat")  # Wheat for the corresponding label axis
                 # ax_dict["ax_merged_grouped_seq"].set_facecolor("lavender")  # Lavender for the merged grouped sequence axis
                 # ax_dict["ax_label_merged_grouped_seq"].set_facecolor("peachpuff")  # Peach puff for the corresponding label axis
+
+        if fig_name is not None:
+            fig.suptitle(fig_name)
+            if fig.canvas.manager is not None:
+                fig.canvas.manager.set_window_title(fig_name)
 
         merged_out = MatplotlibRenderPlots(name='merged', figures=[fig, ], ax_dict=ax_dict, plots=merged_plots_out_dict)
 
@@ -4436,7 +4483,7 @@ class SubsequenceDetectionSamples:
 
     @function_attributes(short_name=None, tags=['plotting', 'tabbed', 'matplotlib'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-12-20 17:30', related_items=[])
     @classmethod
-    def plot_all_tabbled_figure(cls, decoder_track_length_dict: Dict, pos_bin_edges: NDArray, debug_print=False):
+    def plot_all_tabbled_figure(cls, decoder_track_length_dict: Dict, pos_bin_edges: NDArray, debug_print=False, **kwargs):
         """ plots all test series as a tabbed figure
         """
         from mpl_multitab import MplMultiTab, MplMultiTab2D, MplTabbedFigure
@@ -4487,7 +4534,8 @@ class SubsequenceDetectionSamples:
                 print(a_partition_result.get_longest_sequence_length(return_ratio=False, should_ignore_intrusion_bins=True, should_use_no_repeat_values=False))
             a_fig = figures_dict[a_name] # list(figures_dict.values())[i]
             an_ax_dict = axs_dict[a_name] # list(axs_dict.values())[i]    
-            _out = a_partition_result._plot_step_by_step_subsequence_partition_process(extant_ax_dict=an_ax_dict)
+            # Tab mosaic uses ax_ungrouped_seq/ax_grouped_seq/ax_merged_grouped_seq — not debug-step keys like 'initial'
+            _out = a_partition_result._plot_step_by_step_subsequence_partition_process(extant_ax_dict=an_ax_dict, **kwargs)
 
 
         ui.show()
@@ -4526,7 +4574,7 @@ class SubsequenceDetectionSamples:
         ## plot on the subaxes
         for a_name, ax in ax_dict.items():
             subsequence_partitioning_result: SubsequencesPartitioningResult = partitioned_results[a_name]
-            _out = subsequence_partitioning_result.plot_time_bins_multiple(ax=ax)
+            _out = subsequence_partitioning_result.plot_time_bins_multiple(ax=ax, defer_show=True)
             # ax.set_ylabel(f'{k}')
             ax.set_title(f'{a_name}')
             desired_partition_indicies = desired_selected_indicies_dict[a_name]

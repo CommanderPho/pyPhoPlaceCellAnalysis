@@ -151,9 +151,10 @@ class TestSubsequenceMerging(unittest.TestCase):
         positions_list[3] = 125  # Intrusion at index 3
         partition_result = SubsequencesPartitioningResult.init_from_positions_list(
             a_most_likely_positions_list=positions_list,
-            n_pos_bins=self.n_pos_bins,
+            pos_bin_edges=self.pos_bin_edges,
             max_ignore_bins=self.max_ignore_bins,
-            same_thresh=self.same_thresh
+            same_thresh=self.a_same_thresh_cm,
+            max_jump_distance_cm=self.max_jump_distance_cm
         )
         # Expected merged sequences
         expected_sequences = [np.array([100, 110, 120, 125, 140, 150])]

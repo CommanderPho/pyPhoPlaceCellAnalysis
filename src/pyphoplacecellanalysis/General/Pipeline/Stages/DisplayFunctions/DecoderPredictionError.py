@@ -3304,7 +3304,7 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
             label_txt: str = cls._format_subseq_heuristic_debug_label({'len_excluding_intrusions': len_ign, 'track_coverage_score': tcov})
             if len(label_txt) < 1:
                 continue
-            txt = curr_ax.annotate(label_txt, xy=(mid_t, 0.98), xycoords=('data', 'axes fraction'), ha='center', va='top', fontsize=5.25, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
+            txt = curr_ax.annotate(label_txt, xy=(mid_t, 0.98), xycoords=('data', 'axes fraction'), ha='center', va='top', fontsize=8.5, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
             txt.set_path_effects([patheffects.withStroke(linewidth=0.7, foreground='white', alpha=0.75)])
             debug_label_artists.append(txt)
         ## END for _, row in sub_df.iterrows()...
