@@ -8678,6 +8678,11 @@ class SpatialSubsequencePosthocExplorer:
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SpatialSubsequencePosthocExplorer
     SpatialSubsequencePosthocExplorer.plot_session_summaries(all_sessions_spatial_subsequences_df)
     SpatialSubsequencePosthocExplorer.plot_parent_pbe_with_overlays(session_name, epoch_idx, spatial_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+
+    Interactive notebooks:
+        ui, state = SpatialSubsequencePosthocExplorer.build_interactive_spatial_filter_widget(all_sessions_spatial_subsequences_df)
+        ui, _ = SpatialSubsequencePosthocExplorer.build_epoch_browser_widget(state['filtered_df'], collected_outputs_directory=..., preferred_tbin=0.025)
+        ui, _ = SpatialSubsequencePosthocExplorer.build_interactive_flow_scatter_widget(all_sessions_posterior_flow_trajectories_df)
     """
     DEFAULT_DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
 
@@ -8967,6 +8972,237 @@ class SpatialSubsequencePosthocExplorer:
         pool = preferred if (len(preferred) > 0) else candidates
         pool = sorted(pool, key=lambda row: row[2], reverse=True)
         return Path(pool[0][0])
+
+
+    @classmethod
+    def _resolve_sess_t_delta(cls, epoch_df: pd.DataFrame, session_name: str, t_delta_dict: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """Prefer ``epoch_df['t_delta']``; else ``t_delta_dict[session]['t_delta']`` (or scalar entry)."""
+        if (epoch_df is not None) and (len(epoch_df) > 0) and ('t_delta' in epoch_df.columns):
+            raw = pd.to_numeric(epoch_df['t_delta'], errors='coerce').iloc[0]
+            if np.isfinite(raw):
+                return float(raw)
+        if t_delta_dict is None:
+            return None
+        entry = t_delta_dict.get(str(session_name), None)
+        if isinstance(entry, dict):
+            raw = entry.get('t_delta', None)
+            if (raw is not None) and np.isfinite(float(raw)):
+                return float(raw)
+            return None
+        if (entry is not None) and np.isfinite(float(entry)):
+            return float(entry)
+        return None
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['widget', 'spatial', 'plotly', 'interactive'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
+    def build_interactive_spatial_filter_widget(cls, spatial_df: pd.DataFrame, display: bool = True, empty_message: str = 'Skip interactive spatial filter: empty all_sessions_spatial_subsequences_df'):
+        """ipywidgets + Plotly scatter filter for spatial-subsequence CSVs. Returns ``(ui, state)`` with ``state['filtered_df']`` updated on change."""
+        import ipywidgets as widgets
+        from IPython.display import display as ipy_display, clear_output
+        import plotly.express as px
+
+        state: Dict[str, Any] = {'filtered_df': (spatial_df.copy() if spatial_df is not None else pd.DataFrame())}
+        if (spatial_df is None) or (len(spatial_df) < 1):
+            print(empty_message)
+            return None, state
+
+        _spatial_plot_df = spatial_df.copy()
+        _session_options = sorted(_spatial_plot_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _spatial_plot_df.columns) else []
+        session_select = widgets.SelectMultiple(options=_session_options, value=tuple(_session_options), description='sessions', layout=widgets.Layout(width='70%', height='120px'))
+        concurrent_only = widgets.Checkbox(value=False, description='is_concurrent only (n_decoders_in_joint>1)')
+        direction_select = widgets.Dropdown(options=[('any', None), ('+1', 1), ('-1', -1)], value=None, description='direction')
+        x_col_options = [c for c in ['delta_aligned_parent_start', 'parent_epoch_start', 'start_t'] if c in _spatial_plot_df.columns]
+        y_col_options = [c for c in ['track_coverage_score', 'total_distance_traveled', 'n_member_bins', 'n_decoders_in_joint'] if c in _spatial_plot_df.columns]
+        x_col_dd = widgets.Dropdown(options=x_col_options or ['start_t'], value=(x_col_options[0] if len(x_col_options) else 'start_t'), description='x')
+        y_col_dd = widgets.Dropdown(options=y_col_options or ['track_coverage_score'], value=(y_col_options[0] if len(y_col_options) else 'track_coverage_score'), description='y')
+        color_col_dd = widgets.Dropdown(options=[c for c in ['decoder_name', 'animal', 'session_name', 'direction', 'is_concurrent'] if c in _spatial_plot_df.columns] or ['decoder_name'], description='color')
+        plot_out = widgets.Output()
+
+        def _apply_spatial_filters(_change=None):
+            df = _spatial_plot_df.copy()
+            if ('session_name' in df.columns) and (len(session_select.value) > 0):
+                df = df[df['session_name'].astype(str).isin(list(session_select.value))]
+            if bool(concurrent_only.value) and ('is_concurrent' in df.columns):
+                df = df[df['is_concurrent'].astype(bool)]
+            if (direction_select.value is not None) and ('direction' in df.columns):
+                df = df[pd.to_numeric(df['direction'], errors='coerce') == int(direction_select.value)]
+            state['filtered_df'] = df
+            with plot_out:
+                clear_output(wait=True)
+                print(f'filtered rows: {len(df)} / {len(_spatial_plot_df)}')
+                if len(df) < 1:
+                    print('No rows after filters')
+                    return
+                fig = px.scatter(df, x=x_col_dd.value, y=y_col_dd.value, color=color_col_dd.value, hover_data=[c for c in ['session_name', 'epoch_idx', 'joint_subsequence_idx', 'decoder_name', 'n_decoders_in_joint', 'start_t', 'end_t'] if c in df.columns], title='Spatial subsequences (post-hoc GL CSV)')
+                fig.update_layout(height=520)
+                ipy_display(fig)
+                ipy_display(df.head(40))
+        ## END def _apply_spatial_filters...
+
+        for w in (session_select, concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd):
+            w.observe(_apply_spatial_filters, names='value')
+        ## END for w in (session_select, concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd)...
+
+        ui = widgets.VBox([widgets.HBox([concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd]), session_select, plot_out])
+        if bool(display):
+            ipy_display(ui)
+        _apply_spatial_filters()
+        return ui, state
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['widget', 'spatial', 'epoch_browser', 'interactive'], input_requires=[], output_provides=[], uses=['PosteriorExporting.load_decoded_posteriors_from_HDF5'], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
+    def build_epoch_browser_widget(cls, spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None,
+    t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df'):
+        """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``."""
+        import ipywidgets as widgets
+        from IPython.display import display as ipy_display, clear_output
+        from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+
+        state: Dict[str, Any] = {'browser_df': (spatial_df.copy() if spatial_df is not None else pd.DataFrame())}
+        if (spatial_df is None) or (len(spatial_df) < 1):
+            print(empty_message)
+            return None, state
+
+        _browser_df = spatial_df.copy()
+        state['browser_df'] = _browser_df
+        _sessions = sorted(_browser_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _browser_df.columns) else []
+        session_dd = widgets.Dropdown(options=_sessions, description='session')
+        epoch_dd = widgets.Dropdown(options=[], description='epoch_idx')
+        joint_dd = widgets.Dropdown(options=[('all joints', None)], description='joint')
+        show_steps_cb = widgets.Checkbox(value=True, description='show steps explainer PNG')
+        browser_out = widgets.Output()
+
+        def _refresh_epoch_options(_change=None):
+            sess = str(session_dd.value)
+            sess_df = _browser_df[_browser_df['session_name'].astype(str) == sess]
+            epoch_opts = sorted(pd.to_numeric(sess_df['epoch_idx'], errors='coerce').dropna().astype(int).unique().tolist())
+            epoch_dd.options = epoch_opts
+            if len(epoch_opts) > 0:
+                epoch_dd.value = epoch_opts[0]
+        ## END def _refresh_epoch_options...
+
+        def _refresh_joint_options(_change=None):
+            sess = str(session_dd.value)
+            if epoch_dd.value is None:
+                joint_dd.options = [('all joints', None)]
+                joint_dd.value = None
+                return
+            epoch_df = cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=int(epoch_dd.value))
+            joints = sorted(pd.to_numeric(epoch_df['joint_subsequence_idx'], errors='coerce').dropna().astype(int).unique().tolist()) if ('joint_subsequence_idx' in epoch_df.columns) else []
+            joint_dd.options = [('all joints', None)] + [(f'j{j}', int(j)) for j in joints]
+            joint_dd.value = None
+        ## END def _refresh_joint_options...
+
+        def _render_epoch(_change=None):
+            with browser_out:
+                clear_output(wait=True)
+                sess = str(session_dd.value)
+                if epoch_dd.value is None:
+                    print('No epoch_idx available for this session')
+                    return
+                epoch_idx = int(epoch_dd.value)
+                epoch_df = cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx, joint_subsequence_idx=joint_dd.value)
+                ipy_display(epoch_df)
+                h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=sess, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
+                if h5_path is None:
+                    print(f'No matching (decoded_posteriors) H5 for session={sess}; table-only view.')
+                    return
+                print(f'loading H5: {h5_path}')
+                try:
+                    out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
+                    ## Match H5 ripple by wall-clock start (tol=0.01s), not ordinal CSV epoch_idx:
+                    _sess_t_delta = cls._resolve_sess_t_delta(epoch_df, session_name=sess, t_delta_dict=t_delta_dict)
+                    target_start_t = cls.resolve_target_start_t_from_epoch_df(epoch_df, t_delta=_sess_t_delta)
+                    posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=epoch_idx, epochs_name='ripple', target_start_t=target_start_t, start_tol_sec=0.01)
+                    if len(posterior_by_decoder) < 1:
+                        print(f'H5 loaded but no ripple posteriors for epoch_idx={epoch_idx} (target_start_t={target_start_t})')
+                        return
+                    if (time_bin_edges is not None) and (len(time_bin_edges) > 0) and (target_start_t is not None):
+                        print(f'H5 edges [{float(time_bin_edges[0]):.6f}, {float(time_bin_edges[-1]):.6f}] vs CSV start={float(target_start_t):.6f} (dt={float(time_bin_edges[0]) - float(target_start_t):+.6f}s)')
+                    ## Prefer real track edges from first posterior width when xbin is provided
+                    if xbin is not None:
+                        x_edges_by_decoder = {k: np.asarray(xbin, dtype=float) for k in posterior_by_decoder.keys()}
+                    overlay_df = epoch_df if (joint_dd.value is not None) else cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx)
+                    fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+                    if fig is not None:
+                        ipy_display(fig)
+                    if bool(show_steps_cb.value):
+                        parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[0])
+                        parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[-1])
+                        cls.show_steps_for_epoch(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, out_path=Path('.').resolve().joinpath(f'_tmp_spatial_steps_{sess}_epoch{epoch_idx}.png'), display=True)
+                except Exception as e:
+                    print(f'WARN: epoch browser H5/plot failed: {e}')
+        ## END def _render_epoch...
+
+        session_dd.observe(_refresh_epoch_options, names='value')
+        epoch_dd.observe(_refresh_joint_options, names='value')
+        for w in (session_dd, epoch_dd, joint_dd, show_steps_cb):
+            w.observe(_render_epoch, names='value')
+        ## END for w in (session_dd, epoch_dd, joint_dd, show_steps_cb)...
+
+        ui = widgets.VBox([widgets.HBox([session_dd, epoch_dd, joint_dd, show_steps_cb]), browser_out])
+        if bool(display):
+            ipy_display(ui)
+        _refresh_epoch_options()
+        _refresh_joint_options()
+        _render_epoch()
+        return ui, state
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['widget', 'flow', 'plotly', 'interactive'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
+    def build_interactive_flow_scatter_widget(cls, flow_df: pd.DataFrame, display: bool = True, empty_message: str = 'No posterior_flow_trajectories_df CSVs found under collected_outputs (or all filtered by cuttoff_date). Soft-fail: skip flow summaries / scatter until GL batch exports land.'):
+        """ipywidgets + Plotly scatter for posterior-flow trajectory CSVs (no joint dropdown). Returns ``(ui, state)`` with ``state['filtered_df']``."""
+        import ipywidgets as widgets
+        from IPython.display import display as ipy_display, clear_output
+        import plotly.express as px
+
+        state: Dict[str, Any] = {'filtered_df': (flow_df.copy() if flow_df is not None else pd.DataFrame())}
+        if (flow_df is None) or (len(flow_df) < 1):
+            print(empty_message)
+            return None, state
+
+        _flow_plot_df = flow_df.copy()
+        session_opts = sorted(_flow_plot_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _flow_plot_df.columns) else []
+        session_w = widgets.SelectMultiple(options=session_opts, value=tuple(session_opts), description='sessions', layout=widgets.Layout(width='420px', height='120px'))
+        dir_opts = ['all'] + (sorted(_flow_plot_df['direction'].dropna().unique().tolist()) if ('direction' in _flow_plot_df.columns) else [])
+        direction_w = widgets.Dropdown(options=dir_opts, value='all', description='direction')
+        x_opts = [c for c in ['travel_cm', 'n_bins', 'smoothness', 'detail', 'mean_coherence', 'score', 'delta_aligned_parent_start', 'start_t'] if c in _flow_plot_df.columns]
+        y_opts = [c for c in ['score', 'travel_cm', 'smoothness', 'detail', 'mean_coherence', 'n_bins'] if c in _flow_plot_df.columns]
+        color_opts = [c for c in ['decoder_name', 'session_name', 'direction', 'animal'] if c in _flow_plot_df.columns]
+        x_w = widgets.Dropdown(options=x_opts, value=(x_opts[0] if len(x_opts) else None), description='x')
+        y_w = widgets.Dropdown(options=y_opts, value=(y_opts[0] if len(y_opts) else None), description='y')
+        color_w = widgets.Dropdown(options=color_opts, value=(color_opts[0] if len(color_opts) else None), description='color')
+        out = widgets.Output()
+
+        def _refresh_flow(_change=None):
+            with out:
+                clear_output(wait=True)
+                df = _flow_plot_df.copy()
+                if ('session_name' in df.columns) and (len(session_w.value) > 0):
+                    df = df[df['session_name'].astype(str).isin(list(session_w.value))]
+                if (direction_w.value != 'all') and ('direction' in df.columns):
+                    df = df[df['direction'] == direction_w.value]
+                state['filtered_df'] = df
+                print(f'filtered flow rows: {len(df)}')
+                if (len(df) < 1) or (x_w.value is None) or (y_w.value is None):
+                    print('Nothing to plot.')
+                    return
+                fig = px.scatter(df, x=x_w.value, y=y_w.value, color=color_w.value, hover_data=[c for c in ['session_name', 'epoch_idx', 'decoder_name', 'n_bins', 'score'] if c in df.columns], title='Posterior flow trajectories')
+                fig.show()
+        ## END def _refresh_flow...
+
+        for w in (session_w, direction_w, x_w, y_w, color_w):
+            w.observe(_refresh_flow, names='value')
+        ## END for w in (session_w, direction_w, x_w, y_w, color_w)...
+
+        ui = widgets.VBox([widgets.HBox([session_w, widgets.VBox([direction_w, x_w, y_w, color_w])]), out])
+        if bool(display):
+            ipy_display(ui)
+        _refresh_flow()
+        return ui, state
 
 
 # ==================================================================================================================================================================================================================================================================================== #
