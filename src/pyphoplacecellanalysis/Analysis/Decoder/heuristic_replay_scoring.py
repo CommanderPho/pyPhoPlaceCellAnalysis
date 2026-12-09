@@ -3139,25 +3139,30 @@ class SpatialSubsequenceExtraction:
         windows = cls._joint_windows(spatial_df)
         cut_bins = sorted({int(start_bin) for (_j, start_bin, _end) in windows if int(start_bin) > 0})
 
-        ## Give MAP traces (~1 row each) more vertical space than the posterior heatmaps; shared time axis for sections 1–4.
-        fig = plt.figure(figsize=(11.5, 2.6 * n_dec + 7.0), dpi=int(dpi), constrained_layout=True)
-        outer = GridSpec(5, 1, figure=fig, height_ratios=[1.4, 0.75, 2.2, 1.4, 1.3])
-        raw_gs = outer[0].subgridspec(n_dec, 1, hspace=0.06)
-        map_gs = outer[2].subgridspec(n_dec, 1, hspace=0.06)
-        cut_gs = outer[3].subgridspec(n_dec, 1, hspace=0.06)
-        raw_axes = [fig.add_subplot(raw_gs[0, 0])]
-        raw_axes.extend([fig.add_subplot(raw_gs[i, 0], sharex=raw_axes[0]) for i in range(1, n_dec)])
-        map_axes = [fig.add_subplot(map_gs[0, 0], sharex=raw_axes[0])]
-        map_axes.extend([fig.add_subplot(map_gs[i, 0], sharex=raw_axes[0]) for i in range(1, n_dec)])
-        cut_axes = [fig.add_subplot(cut_gs[0, 0], sharex=raw_axes[0])]
-        cut_axes.extend([fig.add_subplot(cut_gs[i, 0], sharex=raw_axes[0]) for i in range(1, n_dec)])
-        ax_pli = fig.add_subplot(outer[1], sharex=raw_axes[0])
-        ax_out = fig.add_subplot(outer[4])
+        ## Flat GridSpec (no nested subgridspec): MAP line rows get more height than posterior heatmap rows; one shared time label at section 4.
+        raw_h, map_h, cut_h = 0.85, 1.35, 0.85
+        height_ratios = ([raw_h] * n_dec) + [1.0] + ([map_h] * n_dec) + ([cut_h] * n_dec) + [1.6]
+        fig_h = max(10.0, 1.15 * float(sum(height_ratios)) + 1.5)
+        fig = plt.figure(figsize=(11.5, fig_h), dpi=int(dpi))
+        gs = GridSpec(len(height_ratios), 1, figure=fig, height_ratios=height_ratios, hspace=0.12, top=0.94, bottom=0.05, left=0.08, right=0.98)
+        row_i = 0
+        raw_axes = [fig.add_subplot(gs[row_i + i, 0]) for i in range(n_dec)]
+        row_i += n_dec
+        ax_pli = fig.add_subplot(gs[row_i, 0])
+        row_i += 1
+        map_axes = [fig.add_subplot(gs[row_i + i, 0]) for i in range(n_dec)]
+        row_i += n_dec
+        cut_axes = [fig.add_subplot(gs[row_i + i, 0]) for i in range(n_dec)]
+        row_i += n_dec
+        ax_out = fig.add_subplot(gs[row_i, 0])
         x_max = float(max(n_t - 1, 1))
 
         def _hide_x_ticklabels(axes_list):
             for ax in axes_list:
                 ax.tick_params(axis='x', which='both', labelbottom=False)
+                for lbl in ax.get_xticklabels():
+                    lbl.set_visible(False)
+                ## END for lbl in ax.get_xticklabels()...
             ## END for ax in axes_list...
 
 
@@ -3231,9 +3236,6 @@ class SpatialSubsequenceExtraction:
         ## END for ax, name in zip(cut_axes, names)...
 
         cut_axes[0].set_title(f'4. Minimal joint cuts ({len(windows)} subsequence(s); white lines)')
-        ## Shared time axis: keep ticks, drop repeated numeric labels except the bottom of each stacked block.
-        _hide_x_ticklabels(raw_axes[:-1] + [ax_pli] + map_axes[:-1] + cut_axes[:-1])
-        cut_axes[-1].set_xlabel('time bin index', fontsize=8)
         cut_blocks = cls._concat_posterior_blocks(debug['posterior_by_decoder'], names, windows, gap_bins=2)
         if len(windows) < 1:
             ax_out.set_axis_off()
@@ -3256,6 +3258,19 @@ class SpatialSubsequenceExtraction:
             ax_out.set_ylabel('decoders stacked', fontsize=7)
             ax_out.set_xlabel('kept time bins', fontsize=8)
             ax_out.tick_params(labelsize=6)
+        ## Shared time axis for sections 1–4: identical xlim, numeric labels only under section 4.
+        shared_time_axes = raw_axes + [ax_pli] + map_axes + cut_axes
+        for ax in shared_time_axes:
+            ax.set_xlim(0, x_max)
+        ## END for ax in shared_time_axes...
+
+        _hide_x_ticklabels(raw_axes + [ax_pli] + map_axes + cut_axes[:-1])
+        cut_axes[-1].tick_params(axis='x', which='both', labelbottom=True, labelsize=6)
+        for lbl in cut_axes[-1].get_xticklabels():
+            lbl.set_visible(True)
+        ## END for lbl in cut_axes[-1].get_xticklabels()...
+
+        cut_axes[-1].set_xlabel('time bin index', fontsize=8)
         fig.suptitle(f'Spatial subsequence extraction — epoch {int(epoch_idx)}', fontsize=12)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
