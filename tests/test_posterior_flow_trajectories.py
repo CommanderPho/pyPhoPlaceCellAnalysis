@@ -2,8 +2,9 @@
 import unittest
 
 import numpy as np
+import pandas as pd
 
-from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import detect_posterior_flow_trajectories
+from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction, detect_posterior_flow_trajectories
 
 
 def _gaussian_stack(x_centers: np.ndarray, mu_cm: np.ndarray, sigma_cm: float) -> np.ndarray:
@@ -97,6 +98,42 @@ class TestPosteriorFlowTrajectories(unittest.TestCase):
         self.assertEqual(int(down['direction'].iloc[0]), -1)
         self.assertGreater(float(up['score'].iloc[0]), 0.0)
         self.assertGreater(float(down['score'].iloc[0]), 0.0)
+
+    def test_extract_flow_stamps_epoch_and_per_decoder_mask(self):
+        """One epoch: long_LR ramp vs short_LR uniform. Rows and the blue mask stay on long_LR."""
+        class _EpochResult:
+            def __init__(self, mats):
+                self.p_x_given_n_list = list(mats)
+                self.marginal_x_list = None
+                self.time_bin_edges = None
+
+        n_t = 12
+        mu = 20.0 + 10.0 * np.arange(n_t, dtype=float)
+        ramp = _gaussian_stack(self.x_centers, mu, self.sigma_cm)
+        uniform = np.ones((self.n_pos, n_t), dtype=float) / float(self.n_pos)
+        decoded = {
+            'long_LR': _EpochResult([ramp]),
+            'short_LR': _EpochResult([uniform]),
+        }
+        x_edges = {'long_LR': self.x_edges, 'short_LR': self.x_edges}
+        parents = pd.DataFrame({'start': [10.0], 'stop': [10.3]})
+        df = SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results(decoded, ['long_LR', 'short_LR'], x_edges, parents)
+        self.assertGreater(len(df), 0)
+        self.assertTrue((df['decoder_name'].astype(str) == 'long_LR').all())
+        self.assertTrue((df['epoch_idx'].astype(int) == 0).all())
+        self.assertTrue(np.allclose(df['parent_epoch_start'].to_numpy(dtype=float), 10.0))
+        self.assertTrue(np.allclose(df['parent_epoch_stop'].to_numpy(dtype=float), 10.3))
+        long_mask = SpatialSubsequenceExtraction._member_bin_mask(df, n_t, decoder_name='long_LR')
+        short_mask = SpatialSubsequenceExtraction._member_bin_mask(df, n_t, decoder_name='short_LR')
+        self.assertEqual(int(len(long_mask)), n_t)
+        self.assertFalse(bool(np.any(short_mask)))
+        self.assertTrue(bool(np.any(long_mask)))
+        for _, row in df.iterrows():
+            start_bin = int(row['start_bin'])
+            end_bin = int(row['end_bin'])
+            self.assertTrue(bool(np.all(long_mask[start_bin:end_bin + 1])))
+            self.assertGreaterEqual(int(end_bin - start_bin), 8)
+        ## END for _, row in df.iterrows()...
 
 
 if __name__ == '__main__':

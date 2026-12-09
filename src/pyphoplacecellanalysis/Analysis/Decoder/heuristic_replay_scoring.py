@@ -2966,6 +2966,46 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
+    @function_attributes(short_name=None, tags=['flow', 'trajectory', 'batch', '1D'], input_requires=[], output_provides=[], uses=['detect_posterior_flow_trajectories'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 21:32', related_items=['detect_posterior_flow_trajectories'])
+    def extract_flow_trajectories_from_decoded_results(cls, decoder_results: Dict[str, Any], decoder_names: List[str], x_edges_by_decoder: Dict[str, NDArray], parent_epochs_df: pd.DataFrame,
+    coherence_min: float = 0.35, max_abs_delta_v_cm: float = 25.0, min_bins: int = 3, max_lag_cm: float = 80.0) -> pd.DataFrame:
+        """Run ``detect_posterior_flow_trajectories`` per decoder and parent epoch. Does not joint-merge across decoders."""
+        flow_epoch_columns = ['epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'decoder_name', 'start_bin', 'end_bin', 'start_t', 'end_t', 'direction', 'n_bins', 'travel_cm', 'smoothness', 'detail', 'mean_coherence', 'score']
+        names = [str(name) for name in decoder_names if name in decoder_results]
+        if (len(names) < 1) or (parent_epochs_df is None):
+            return pd.DataFrame(columns=flow_epoch_columns)
+        n_epochs = int(len(parent_epochs_df))
+        pieces: List[pd.DataFrame] = []
+        for epoch_idx in range(n_epochs):
+            t0 = float(parent_epochs_df['start'].iloc[epoch_idx]) if ('start' in parent_epochs_df.columns) else np.nan
+            t1 = float(parent_epochs_df['stop'].iloc[epoch_idx]) if ('stop' in parent_epochs_df.columns) else np.nan
+            for decoder_name in names:
+                if decoder_name not in x_edges_by_decoder:
+                    continue
+                mat = cls._posterior_matrix(decoder_results[decoder_name], epoch_idx)
+                if (mat.ndim != 2) or (mat.shape[1] < 1):
+                    continue
+                edges = cls._time_edges_for_epoch(decoder_results[decoder_name], epoch_idx, int(mat.shape[1]), t0, t1)
+                flow_df = detect_posterior_flow_trajectories(mat, x_edges_by_decoder[decoder_name], time_bin_edges=edges, coherence_min=float(coherence_min), max_abs_delta_v_cm=float(max_abs_delta_v_cm), min_bins=int(min_bins), max_lag_cm=float(max_lag_cm))
+                if len(flow_df) < 1:
+                    continue
+                flow_df = flow_df.copy()
+                flow_df['decoder_name'] = str(decoder_name)
+                flow_df['epoch_idx'] = int(epoch_idx)
+                flow_df['parent_epoch_start'] = float(t0)
+                flow_df['parent_epoch_stop'] = float(t1)
+                pieces.append(flow_df)
+            ## END for decoder_name in names...
+        ## END for epoch_idx in range(n_epochs)...
+
+        if len(pieces) < 1:
+            return pd.DataFrame(columns=flow_epoch_columns)
+        out_df = pd.concat(pieces, axis='index', ignore_index=True)
+        ordered = [col for col in flow_epoch_columns if col in out_df.columns]
+        return out_df[ordered]
+
+
+    @classmethod
     def _joint_windows(cls, epoch_df: pd.DataFrame) -> List[Tuple[int, int, int]]:
         """``(joint_subsequence_idx, start_bin, end_bin_inclusive)`` union windows, in joint order."""
         if (epoch_df is None) or (len(epoch_df) < 1):
@@ -2981,18 +3021,38 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    def _member_bin_mask(cls, epoch_df: pd.DataFrame, n_t: int) -> NDArray:
-        """Boolean mask of length ``n_t`` that is True on any joint-window ``[start_bin, end_bin]`` (inclusive)."""
+    def _member_bin_mask(cls, epoch_df: pd.DataFrame, n_t: int, decoder_name: Optional[str] = None) -> NDArray:
+        """Boolean mask of length ``n_t`` that is True on any ``[start_bin, end_bin]`` (inclusive).
+
+        ``decoder_name=None`` unions every row (joint spatial windows). A decoder name keeps only that decoder's runs.
+        """
         n_t_i = int(max(0, n_t))
         mask = np.zeros((n_t_i,), dtype=bool)
         if n_t_i < 1:
             return mask
-        for _joint_idx, start_bin, end_bin in cls._joint_windows(epoch_df):
+        df = epoch_df
+        if (decoder_name is not None) and (df is not None) and (len(df) > 0) and ('decoder_name' in df.columns):
+            df = df[df['decoder_name'].astype(str) == str(decoder_name)]
+        if (df is None) or (len(df) < 1):
+            return mask
+        if 'joint_subsequence_idx' in df.columns:
+            windows = cls._joint_windows(df)
+        else:
+            windows = []
+            for _, row in df.iterrows():
+                start_bin = row.get('start_bin', np.nan)
+                end_bin = row.get('end_bin', np.nan)
+                if (not np.isfinite(start_bin)) or (not np.isfinite(end_bin)):
+                    continue
+                windows.append((0, int(start_bin), int(end_bin)))
+            ## END for _, row in df.iterrows()...
+
+        for _joint_idx, start_bin, end_bin in windows:
             start_i = int(max(0, start_bin))
             end_i = int(min(n_t_i - 1, end_bin))
             if end_i >= start_i:
                 mask[start_i:end_i + 1] = True
-        ## END for _joint_idx, start_bin, end_bin in cls._joint_windows(epoch_df)...
+        ## END for _joint_idx, start_bin, end_bin in windows...
 
         return mask
 
@@ -3171,8 +3231,11 @@ class SpatialSubsequenceExtraction:
     @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline'], input_requires=[], output_provides=[], uses=['cls._member_bin_mask', 'cls._imshow_dual_cmap', 'cls._posterior_matrix'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 19:55', related_items=[])
     def save_full_timeline_dual_cmap_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path,
     px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
-    cmap_member: str = 'Blues', cmap_remainder: str = 'Reds') -> Optional[str]:
-        """4-row concat keeping every parent-PBE time bin; Blues=spatial-member columns, Reds=remainder."""
+    cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', per_decoder_member_mask: bool = False, title: Optional[str] = None) -> Optional[str]:
+        """4-row concat keeping every parent-PBE time bin. Blues mark member columns; Reds mark the remainder.
+
+        ``per_decoder_member_mask=False`` (default) uses the joint-window union on every row. ``True`` colors each decoder only from its own ``start_bin``/``end_bin`` runs. ``title=None`` keeps the spatial-subsequence title.
+        """
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
         import matplotlib
@@ -3203,8 +3266,9 @@ class SpatialSubsequenceExtraction:
             ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
 
         between = int(max(0, gap_bins))
+        use_per_decoder_mask = bool(per_decoder_member_mask)
         stitched_parts: Dict[str, List[NDArray]] = {name: [] for name in names}
-        stitched_masks: List[NDArray] = []
+        stitched_masks: Dict[str, List[NDArray]] = {name: [] for name in names}
         for epoch_idx in range(n_epochs):
             posterior_by_decoder: Dict[str, NDArray] = {}
             n_t = None
@@ -3222,41 +3286,51 @@ class SpatialSubsequenceExtraction:
             if (n_t is None) or (len(posterior_by_decoder) < 1):
                 continue
             epoch_df = spatial_by_epoch.get(int(epoch_idx), cls._empty_spatial_df())
-            member_mask = cls._member_bin_mask(epoch_df, int(n_t))
-            if (len(stitched_masks) > 0) and (between > 0):
-                stitched_masks.append(np.zeros((between,), dtype=bool))
-            stitched_masks.append(member_mask)
+            if use_per_decoder_mask:
+                masks_by_name = {name: cls._member_bin_mask(epoch_df, int(n_t), decoder_name=name) for name in names}
+            else:
+                shared_mask = cls._member_bin_mask(epoch_df, int(n_t))
+                masks_by_name = {name: shared_mask for name in names}
             for name in names:
                 mat = posterior_by_decoder.get(name, None)
                 if mat is None:
                     mat = np.full((1, int(n_t)), np.nan, dtype=float)
                 parts = stitched_parts[name]
+                mask_parts = stitched_masks[name]
                 if (len(parts) > 0) and (between > 0):
                     parts.append(np.full((mat.shape[0], between), np.nan, dtype=float))
+                    mask_parts.append(np.zeros((between,), dtype=bool))
                 parts.append(mat)
+                mask_parts.append(np.asarray(masks_by_name[name], dtype=bool).reshape(-1))
             ## END for name in names...
         ## END for epoch_idx in range(n_epochs)...
 
-        if len(stitched_masks) < 1:
-            return None
-        combined_mask = np.concatenate(stitched_masks, axis=0)
         stitched_mats: Dict[str, NDArray] = {}
+        combined_masks: Dict[str, NDArray] = {}
         for name in names:
             parts = stitched_parts[name]
-            if len(parts) < 1:
+            mask_parts = stitched_masks[name]
+            if (len(parts) < 1) or (len(mask_parts) < 1):
                 continue
             stitched_mats[name] = np.concatenate(parts, axis=1)
+            combined_masks[name] = np.concatenate(mask_parts, axis=0)
         ## END for name in names...
 
         if len(stitched_mats) < 1:
             return None
         names = list(stitched_mats.keys())
         n_cols = int(max(mat.shape[1] for mat in stitched_mats.values()))
-        if len(combined_mask) != n_cols:
+        for name in names:
+            combined_mask = combined_masks[name]
+            if len(combined_mask) == n_cols:
+                continue
             if len(combined_mask) < n_cols:
-                combined_mask = np.concatenate([combined_mask, np.zeros((n_cols - len(combined_mask),), dtype=bool)])
+                combined_masks[name] = np.concatenate([combined_mask, np.zeros((n_cols - len(combined_mask),), dtype=bool)])
             else:
-                combined_mask = combined_mask[:n_cols]
+                combined_masks[name] = combined_mask[:n_cols]
+        ## END for name in names...
+
+        fig_title = str(title) if (title is not None) else f'Spatial subsequences dual-cmap ({cmap_member}=member, {cmap_remainder}=remainder)'
         chunk_cols = int(max(20, int(max_chunk_width_px) // int(max(px_per_bin, 1))))
         images = []
         col0 = 0
@@ -3267,16 +3341,16 @@ class SpatialSubsequenceExtraction:
             fig_h = max(2.4, 1.15 * float(len(names)))
             fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
             axes_arr = np.atleast_1d(axes)
-            chunk_mask = combined_mask[col0:col1]
             for ax, name in zip(axes_arr, names):
                 mat = stitched_mats[name][:, col0:col1]
+                chunk_mask = combined_masks[name][col0:col1]
                 cls._imshow_dual_cmap(ax, mat, chunk_mask, cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder), vmin=0.0, vmax=None)
                 ax.set_ylabel(str(name), fontsize=7)
                 ax.tick_params(labelsize=6)
             ## END for ax, name in zip(axes_arr, names)...
 
             axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)')
-            fig.suptitle(f'Spatial subsequences dual-cmap ({cmap_member}=member, {cmap_remainder}=remainder)', fontsize=10)
+            fig.suptitle(fig_title, fontsize=10)
             images.append(cls._fig_to_pil(fig))
             col0 = col1
         ## END while col0 < n_cols...
