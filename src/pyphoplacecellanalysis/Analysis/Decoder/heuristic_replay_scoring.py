@@ -2580,6 +2580,652 @@ class HeuristicsResult(ComputedResult):
 
 
 
+
+class SpatialSubsequenceExtraction:
+    """Split each decoded epoch into unidirectional, position-like joint subsequences across 1D decoders.
+
+    Per decoder: 1D position-like scores drop non-falsifiable bins, long stationary runs are removed, and the
+    existing ``SubsequencesPartitioningResult`` splits direction changes, jumps, and short intrusions.
+    Across decoders: overlapping or briefly gapped runs stay one joint subsequence when no decoder would
+    then contain two directions. Prefix, suffix, and long middle gaps are not members; ``start_t``/``end_t``
+    stay on the original clock.
+
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+    spatial_df, debug = SpatialSubsequenceExtraction.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start, parent_epoch_stop)
+    """
+    SPATIAL_SUBSEQUENCE_COLUMNS: ClassVar[List[str]] = ['epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'joint_subsequence_idx', 'decoder_name', 'direction', 'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint']
+
+
+    @classmethod
+    def _empty_spatial_df(cls) -> pd.DataFrame:
+        return pd.DataFrame(columns=cls.SPATIAL_SUBSEQUENCE_COLUMNS)
+
+
+    @classmethod
+    def _posterior_matrix(cls, dec_res, epoch_idx: int) -> NDArray:
+        """``(n_pos, n_t)`` posterior for one epoch of a 1D ``DecodedFilterEpochsResult``."""
+        if hasattr(dec_res, 'marginal_x_list') and (dec_res.marginal_x_list is not None) and (epoch_idx < len(dec_res.marginal_x_list)):
+            marg_x = dec_res.marginal_x_list[epoch_idx]
+            arr = np.asarray(marg_x.p_x_given_n if hasattr(marg_x, 'p_x_given_n') else marg_x['p_x_given_n'], dtype=float)
+        else:
+            p_list = getattr(dec_res, 'p_x_given_n_list', None)
+            if (p_list is None) or (epoch_idx >= len(p_list)):
+                return np.zeros((1, 0), dtype=float)
+            arr = np.asarray(p_list[epoch_idx], dtype=float)
+        if arr.ndim == 3:
+            arr = np.squeeze(arr)
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        if arr.ndim != 2:
+            return np.zeros((1, 0), dtype=float)
+        return arr
+
+
+    @classmethod
+    def _time_edges_for_epoch(cls, dec_res, epoch_idx: int, n_t: int, t0: float, t1: float) -> NDArray:
+        """Bin edges of length ``n_t + 1``. Falls back to a uniform span of the parent epoch."""
+        edges = None
+        raw_edges = getattr(dec_res, 'time_bin_edges', None)
+        if (raw_edges is not None) and (epoch_idx < len(raw_edges)) and (raw_edges[epoch_idx] is not None):
+            edges = np.asarray(raw_edges[epoch_idx], dtype=float).reshape(-1)
+        if (edges is None) or (len(edges) != (int(n_t) + 1)) or (not np.all(np.isfinite(edges))):
+            t_start = float(t0) if np.isfinite(t0) else 0.0
+            t_stop = float(t1) if (np.isfinite(t1) and (t1 > t_start)) else (t_start + float(max(n_t, 1)))
+            edges = np.linspace(t_start, t_stop, int(n_t) + 1)
+        return edges
+
+
+    @classmethod
+    def _mask_long_stationary_runs(cls, map_cm: NDArray, same_thresh_cm: float, max_stationary_bins: int) -> Tuple[NDArray, NDArray]:
+        """NaN out runs that stay within ``same_thresh_cm`` of their anchor for more than ``max_stationary_bins`` bins."""
+        gated = np.asarray(map_cm, dtype=float).copy()
+        is_stationary = np.zeros((len(gated),), dtype=bool)
+        max_keep = int(max_stationary_bins)
+        i = 0
+        n = int(len(gated))
+        while i < n:
+            if not np.isfinite(gated[i]):
+                i += 1
+                continue
+            anchor = float(gated[i])
+            j = i + 1
+            while (j < n) and np.isfinite(gated[j]) and (abs(float(gated[j]) - anchor) <= float(same_thresh_cm)):
+                j += 1
+            run_len = int(j - i)
+            if run_len > max_keep:
+                gated[i:j] = np.nan
+                is_stationary[i:j] = True
+            i = j
+        ## END while i < n...
+
+        return gated, is_stationary
+
+
+    @classmethod
+    def _finite_segments(cls, gated_map: NDArray, max_bridge_bins: int) -> List[Tuple[int, int]]:
+        """Inclusive-exclusive ``[start, end)`` spans. Holes of length ``<= max_bridge_bins`` stay inside the span."""
+        finite = np.isfinite(np.asarray(gated_map, dtype=float))
+        n = int(len(finite))
+        bridge = int(max_bridge_bins)
+        segments: List[Tuple[int, int]] = []
+        i = 0
+        while i < n:
+            if not bool(finite[i]):
+                i += 1
+                continue
+            start = int(i)
+            j = int(i)
+            while j < n:
+                if bool(finite[j]):
+                    j += 1
+                    continue
+                k = int(j)
+                while (k < n) and (not bool(finite[k])):
+                    k += 1
+                nan_len = int(k - j)
+                if (nan_len <= bridge) and (k < n) and bool(finite[k]):
+                    j = int(k)
+                    continue
+                break
+            if j > start:
+                segments.append((start, int(j)))
+            i = int(j) if (j > i) else (i + 1)
+        ## END while i < n...
+
+        return segments
+
+
+    @classmethod
+    def _direction_of_positions(cls, positions: NDArray) -> int:
+        finite_pos = np.asarray(positions, dtype=float)
+        finite_pos = finite_pos[np.isfinite(finite_pos)]
+        if len(finite_pos) < 2:
+            return 1
+        signed = float(np.nansum(np.diff(finite_pos)))
+        if signed < 0.0:
+            return -1
+        return 1
+
+
+    @classmethod
+    def _runs_for_decoder(cls, decoder_name: str, gated_map: NDArray, x_edges: NDArray, time_centers: NDArray, time_edges: NDArray, same_thresh_cm: float, max_ignore_bins: int, max_jump_distance_cm: float, min_moving_bins: int, max_bridge_bins: int, decoder_track_length: Optional[float]) -> Tuple[List[Dict[str, Any]], NDArray]:
+        """Partition one gated MAP into moving runs. Second return is a per-bin intrusion mask (True on holes and bridged intrusions inside kept runs)."""
+        n_t = int(len(gated_map))
+        intrusion = np.zeros((n_t,), dtype=bool)
+        runs: List[Dict[str, Any]] = []
+        x_edges_arr = np.asarray(x_edges, dtype=float).reshape(-1)
+        for seg_start, seg_end in cls._finite_segments(gated_map, max_bridge_bins=max_bridge_bins):
+            seg_pos = np.asarray(gated_map[seg_start:seg_end], dtype=float).copy()
+            if int(np.sum(np.isfinite(seg_pos))) < int(min_moving_bins):
+                continue
+            try:
+                partition = SubsequencesPartitioningResult.init_from_positions_list(seg_pos, pos_bin_edges=x_edges_arr, max_ignore_bins=int(max_ignore_bins), same_thresh=float(same_thresh_cm), max_jump_distance_cm=float(max_jump_distance_cm), flat_time_window_centers=np.asarray(time_centers[seg_start:seg_end], dtype=float).copy(), flat_time_window_edges=np.asarray(time_edges[seg_start:seg_end + 1], dtype=float).copy(), decoder_track_length=decoder_track_length, debug_print=False, enable_debug_step_logging=False)
+            except Exception:
+                continue
+            sub_df = partition.subsequences_df
+            if (sub_df is None) or (len(sub_df) < 1):
+                continue
+            is_intr_seg = np.zeros((seg_end - seg_start,), dtype=bool)
+            if (partition.position_bins_info_df is not None) and ('is_intrusion' in partition.position_bins_info_df.columns):
+                is_intr_vals = partition.position_bins_info_df['is_intrusion'].to_numpy(dtype=bool)
+                n_copy = int(min(len(is_intr_vals), len(is_intr_seg)))
+                if n_copy > 0:
+                    is_intr_seg[:n_copy] = is_intr_vals[:n_copy]
+            for _, sub_row in sub_df.iterrows():
+                if ('len_excluding_both' not in sub_row.index) or (not np.isfinite(sub_row['len_excluding_both'])):
+                    continue
+                if int(sub_row['len_excluding_both']) < int(min_moving_bins):
+                    continue
+                travel = float(sub_row['total_distance_traveled']) if ('total_distance_traveled' in sub_row.index and pd.notna(sub_row['total_distance_traveled'])) else 0.0
+                if travel <= float(same_thresh_cm):
+                    continue
+                local_first = int(sub_row['flat_idx_first']) if ('flat_idx_first' in sub_row.index and pd.notna(sub_row['flat_idx_first'])) else 0
+                local_last = int(sub_row['flat_idx_last']) if ('flat_idx_last' in sub_row.index and pd.notna(sub_row['flat_idx_last'])) else (len(seg_pos) - 1)
+                local_first = int(np.clip(local_first, 0, len(seg_pos) - 1))
+                local_last = int(np.clip(local_last, local_first, len(seg_pos) - 1))
+                local_finite = np.flatnonzero(np.isfinite(seg_pos[local_first:local_last + 1]))
+                if len(local_finite) < int(min_moving_bins):
+                    continue
+                trim_first = int(local_first + int(local_finite[0]))
+                trim_last = int(local_first + int(local_finite[-1]))
+                abs_first = int(seg_start + trim_first)
+                abs_last = int(seg_start + trim_last)
+                hole = ~np.isfinite(seg_pos[trim_first:trim_last + 1])
+                part_intr = is_intr_seg[trim_first:trim_last + 1]
+                if len(part_intr) != len(hole):
+                    part_intr = np.zeros((len(hole),), dtype=bool)
+                intr_mask = hole | part_intr
+                intrusion[abs_first:abs_last + 1] = intr_mask
+                coverage = float(sub_row['track_coverage_score']) if ('track_coverage_score' in sub_row.index and pd.notna(sub_row['track_coverage_score'])) else 0.0
+                runs.append({
+                    'decoder_name': str(decoder_name),
+                    'start_bin': abs_first,
+                    'end_bin': abs_last,
+                    'direction': int(cls._direction_of_positions(seg_pos[trim_first:trim_last + 1])),
+                    'n_member_bins': int(np.sum(~hole)),
+                    'n_intrusion_bins': int(np.sum(intr_mask)),
+                    'total_distance_traveled': float(travel),
+                    'track_coverage_score': float(coverage),
+                })
+            ## END for _, sub_row in sub_df.iterrows()...
+
+        ## END for seg_start, seg_end in cls._finite_segments(gated_map, max_bridge_bins=max_bridge_bins)...
+
+        return runs, intrusion
+
+
+    @classmethod
+    def _joint_merge_runs(cls, runs: List[Dict[str, Any]], max_bridge_bins: int) -> List[List[Dict[str, Any]]]:
+        """Greedy chronological merge. A second run on a decoder already in the open group starts a new group."""
+        if len(runs) < 1:
+            return []
+        ordered = sorted(runs, key=lambda r: (int(r['start_bin']), str(r['decoder_name'])))
+        groups: List[List[Dict[str, Any]]] = [[ordered[0]]]
+        group_end = int(ordered[0]['end_bin'])
+        for run in ordered[1:]:
+            open_group = groups[-1]
+            same_decoder = any(str(member['decoder_name']) == str(run['decoder_name']) for member in open_group)
+            gap = int(run['start_bin']) - int(group_end + 1)
+            if same_decoder or (gap > int(max_bridge_bins)):
+                groups.append([run])
+                group_end = int(run['end_bin'])
+            else:
+                open_group.append(run)
+                group_end = int(max(group_end, int(run['end_bin'])))
+        ## END for run in ordered[1:]...
+
+        return groups
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', '1D', 'position-like', 'joint'], input_requires=[], output_provides=[], uses=['PositionLikePosteriorScoring.calculate_pli_1d_scores_stack', 'SubsequencesPartitioningResult.init_from_positions_list'], used_by=['cls.extract_from_decoded_results'], creation_date='2026-12-08 00:00', related_items=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'])
+    def extract_spatial_subsequences(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], time_bin_edges: NDArray,
+    parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int = 0,
+    position_like_score_cutoff: Optional[float] = None, same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
+    max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2, decoder_track_length_by_decoder: Optional[Dict[str, float]] = None,
+    pli_score_stack_fn: Optional[Callable] = None, return_debug: bool = False) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
+        """Extract joint spatial subsequences for one epoch.
+
+        ``posterior_by_decoder`` values are ``(n_pos, n_t)``. ``time_bin_edges`` has length ``n_t + 1``.
+        One output row per decoder that contributes to a joint subsequence.
+        """
+        if pli_score_stack_fn is None:
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import PositionLikePosteriorScoring
+            pli_score_stack_fn = PositionLikePosteriorScoring.calculate_pli_1d_scores_stack
+            if position_like_score_cutoff is None:
+                position_like_score_cutoff = float(PositionLikePosteriorScoring.position_like_score_cutoff_1d)
+        if position_like_score_cutoff is None:
+            position_like_score_cutoff = 0.55
+
+        decoder_names = [str(name) for name in posterior_by_decoder.keys()]
+        if len(decoder_names) < 1:
+            return cls._empty_spatial_df(), ({} if return_debug else None)
+
+        n_t = int(np.asarray(posterior_by_decoder[decoder_names[0]]).shape[-1])
+        edges = np.asarray(time_bin_edges, dtype=float).reshape(-1)
+        if len(edges) != (n_t + 1):
+            t0 = float(parent_epoch_start) if np.isfinite(parent_epoch_start) else 0.0
+            t1 = float(parent_epoch_stop) if (np.isfinite(parent_epoch_stop) and (parent_epoch_stop > t0)) else (t0 + float(max(n_t, 1)))
+            edges = np.linspace(t0, t1, n_t + 1)
+        centers = 0.5 * (edges[:-1] + edges[1:]) if n_t > 0 else np.zeros((0,), dtype=float)
+
+        score_by_decoder: Dict[str, NDArray] = {}
+        raw_map_by_decoder: Dict[str, NDArray] = {}
+        gated_by_decoder: Dict[str, NDArray] = {}
+        stationary_by_decoder: Dict[str, NDArray] = {}
+        intrusion_by_decoder: Dict[str, NDArray] = {}
+        runs: List[Dict[str, Any]] = []
+        for decoder_name in decoder_names:
+            posterior = np.asarray(posterior_by_decoder[decoder_name], dtype=float)
+            x_edges = x_edges_by_decoder[decoder_name]
+            scored = pli_score_stack_fn(posterior, x_edges)
+            score = np.asarray(scored['score'], dtype=float).reshape(-1)
+            raw_map = np.asarray(scored['map_cm'], dtype=float).reshape(-1)
+            is_pl = np.isfinite(score) & np.isfinite(raw_map) & (score >= float(position_like_score_cutoff))
+            gated = raw_map.copy()
+            gated[~is_pl] = np.nan
+            gated, is_stationary = cls._mask_long_stationary_runs(gated, same_thresh_cm=float(same_thresh_cm), max_stationary_bins=int(max_stationary_bins))
+            track_len = None
+            if (decoder_track_length_by_decoder is not None) and (decoder_name in decoder_track_length_by_decoder):
+                track_len = decoder_track_length_by_decoder[decoder_name]
+            dec_runs, intrusion = cls._runs_for_decoder(decoder_name, gated, x_edges, centers, edges, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), max_jump_distance_cm=float(max_jump_distance_cm), min_moving_bins=int(min_moving_bins), max_bridge_bins=int(max_bridge_bins), decoder_track_length=track_len)
+            score_by_decoder[decoder_name] = score
+            raw_map_by_decoder[decoder_name] = raw_map
+            gated_by_decoder[decoder_name] = gated
+            stationary_by_decoder[decoder_name] = is_stationary
+            intrusion_by_decoder[decoder_name] = intrusion
+            runs.extend(dec_runs)
+        ## END for decoder_name in decoder_names...
+
+        groups = cls._joint_merge_runs(runs, max_bridge_bins=int(max_bridge_bins))
+        rows: List[Dict[str, Any]] = []
+        for joint_idx, group in enumerate(groups):
+            n_decoders = int(len({str(member['decoder_name']) for member in group}))
+            for member in group:
+                start_bin = int(member['start_bin'])
+                end_bin = int(member['end_bin'])
+                rows.append({
+                    'epoch_idx': int(epoch_idx),
+                    'parent_epoch_start': float(parent_epoch_start),
+                    'parent_epoch_stop': float(parent_epoch_stop),
+                    'joint_subsequence_idx': int(joint_idx),
+                    'decoder_name': str(member['decoder_name']),
+                    'direction': int(member['direction']),
+                    'start_t': float(edges[start_bin]),
+                    'end_t': float(edges[end_bin + 1]),
+                    'start_bin': start_bin,
+                    'end_bin': end_bin,
+                    'n_member_bins': int(member['n_member_bins']),
+                    'n_intrusion_bins': int(member['n_intrusion_bins']),
+                    'total_distance_traveled': float(member['total_distance_traveled']),
+                    'track_coverage_score': float(member['track_coverage_score']),
+                    'n_decoders_in_joint': n_decoders,
+                })
+            ## END for member in group...
+
+        ## END for joint_idx, group in enumerate(groups)...
+
+        out_df = pd.DataFrame(rows, columns=cls.SPATIAL_SUBSEQUENCE_COLUMNS) if len(rows) > 0 else cls._empty_spatial_df()
+        debug = None
+        if return_debug:
+            debug = {
+                'posterior_by_decoder': {k: np.asarray(posterior_by_decoder[k], dtype=float) for k in decoder_names},
+                'x_edges_by_decoder': {k: np.asarray(x_edges_by_decoder[k], dtype=float) for k in decoder_names},
+                'score_by_decoder': score_by_decoder,
+                'raw_map_by_decoder': raw_map_by_decoder,
+                'gated_map_by_decoder': gated_by_decoder,
+                'stationary_by_decoder': stationary_by_decoder,
+                'intrusion_by_decoder': intrusion_by_decoder,
+                'time_bin_edges': edges,
+                'position_like_score_cutoff': float(position_like_score_cutoff),
+                'decoder_names': decoder_names,
+                'epoch_idx': int(epoch_idx),
+            }
+        return out_df, debug
+
+
+    @classmethod
+    def choose_example_epoch_idx(cls, spatial_df: pd.DataFrame, override_epoch_idx: Optional[int] = None) -> Optional[int]:
+        """First epoch with at least two joint subsequences and one concurrent decoder pair, else the first epoch that has any row."""
+        if override_epoch_idx is not None:
+            return int(override_epoch_idx)
+        if (spatial_df is None) or (len(spatial_df) < 1) or ('epoch_idx' not in spatial_df.columns):
+            return None
+        for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
+            n_joint = int(epoch_df['joint_subsequence_idx'].nunique()) if ('joint_subsequence_idx' in epoch_df.columns) else 0
+            n_concurrent = 0
+            if 'n_decoders_in_joint' in epoch_df.columns:
+                n_concurrent = int(np.sum(pd.to_numeric(epoch_df['n_decoders_in_joint'], errors='coerce').to_numpy(dtype=float) > 1.0))
+            if (n_joint >= 2) and (n_concurrent > 0):
+                return int(epoch_idx)
+        ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
+
+        return int(spatial_df['epoch_idx'].iloc[0])
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'batch', '1D'], input_requires=[], output_provides=[], uses=['cls.extract_spatial_subsequences'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
+    def extract_from_decoded_results(cls, decoder_results: Dict[str, Any], decoder_names: List[str], x_edges_by_decoder: Dict[str, NDArray], parent_epochs_df: pd.DataFrame,
+    same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
+    max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2,
+    decoder_track_length_by_decoder: Optional[Dict[str, float]] = None, position_like_score_cutoff: Optional[float] = None) -> pd.DataFrame:
+        """Run ``extract_spatial_subsequences`` on every parent epoch shared by ``decoder_results``."""
+        names = [str(name) for name in decoder_names if name in decoder_results]
+        if (len(names) < 1) or (parent_epochs_df is None):
+            return cls._empty_spatial_df()
+        n_epochs = int(len(parent_epochs_df))
+        pieces: List[pd.DataFrame] = []
+        for epoch_idx in range(n_epochs):
+            t0 = float(parent_epochs_df['start'].iloc[epoch_idx]) if ('start' in parent_epochs_df.columns) else np.nan
+            t1 = float(parent_epochs_df['stop'].iloc[epoch_idx]) if ('stop' in parent_epochs_df.columns) else np.nan
+            posterior_by_decoder: Dict[str, NDArray] = {}
+            edges = None
+            n_t = None
+            for decoder_name in names:
+                mat = cls._posterior_matrix(decoder_results[decoder_name], epoch_idx)
+                if (mat.ndim != 2) or (mat.shape[1] < 1) or (decoder_name not in x_edges_by_decoder):
+                    continue
+                if n_t is None:
+                    n_t = int(mat.shape[1])
+                    edges = cls._time_edges_for_epoch(decoder_results[decoder_name], epoch_idx, n_t, t0, t1)
+                if int(mat.shape[1]) != int(n_t):
+                    continue
+                posterior_by_decoder[decoder_name] = mat
+            ## END for decoder_name in names...
+
+            if (len(posterior_by_decoder) < 1) or (edges is None):
+                continue
+            epoch_df, _debug = cls.extract_spatial_subsequences(posterior_by_decoder, {k: x_edges_by_decoder[k] for k in posterior_by_decoder.keys()}, edges, parent_epoch_start=t0, parent_epoch_stop=t1, epoch_idx=int(epoch_idx), position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder, return_debug=False)
+            if len(epoch_df) > 0:
+                pieces.append(epoch_df)
+        ## END for epoch_idx in range(n_epochs)...
+
+        if len(pieces) < 1:
+            return cls._empty_spatial_df()
+        return pd.concat(pieces, axis='index', ignore_index=True)
+
+
+    @classmethod
+    def _joint_windows(cls, epoch_df: pd.DataFrame) -> List[Tuple[int, int, int]]:
+        """``(joint_subsequence_idx, start_bin, end_bin_inclusive)`` union windows, in joint order."""
+        if (epoch_df is None) or (len(epoch_df) < 1):
+            return []
+        windows: List[Tuple[int, int, int]] = []
+        for joint_idx, joint_df in epoch_df.groupby('joint_subsequence_idx', sort=True):
+            start_bin = int(np.nanmin(pd.to_numeric(joint_df['start_bin'], errors='coerce').to_numpy(dtype=float)))
+            end_bin = int(np.nanmax(pd.to_numeric(joint_df['end_bin'], errors='coerce').to_numpy(dtype=float)))
+            windows.append((int(joint_idx), start_bin, end_bin))
+        ## END for joint_idx, joint_df in epoch_df.groupby('joint_subsequence_idx', sort=True)...
+
+        return windows
+
+
+    @classmethod
+    def _concat_posterior_blocks(cls, posterior_by_decoder: Dict[str, NDArray], decoder_names: List[str], windows: List[Tuple[int, int, int]], gap_bins: int = 2) -> Dict[str, NDArray]:
+        """Slice each joint window and separate blocks with ``gap_bins`` NaN columns."""
+        out: Dict[str, NDArray] = {}
+        gap = int(max(0, gap_bins))
+        for decoder_name in decoder_names:
+            mat = np.asarray(posterior_by_decoder.get(decoder_name, np.zeros((1, 0))), dtype=float)
+            if mat.ndim != 2:
+                mat = np.zeros((1, 0), dtype=float)
+            blocks: List[NDArray] = []
+            for block_i, (_joint_idx, start_bin, end_bin) in enumerate(windows):
+                start_i = int(max(0, start_bin))
+                end_i = int(min(mat.shape[1] - 1, end_bin)) if (mat.shape[1] > 0) else -1
+                if end_i >= start_i:
+                    block = mat[:, start_i:end_i + 1]
+                else:
+                    block = np.zeros((mat.shape[0], 1), dtype=float)
+                if (block_i > 0) and (gap > 0):
+                    blocks.append(np.full((block.shape[0], gap), np.nan, dtype=float))
+                blocks.append(block)
+            ## END for block_i, (_joint_idx, start_bin, end_bin) in enumerate(windows)...
+
+            if len(blocks) < 1:
+                out[decoder_name] = np.zeros((max(mat.shape[0], 1), 1), dtype=float)
+            else:
+                out[decoder_name] = np.concatenate(blocks, axis=1)
+        ## END for decoder_name in decoder_names...
+
+        return out
+
+
+    @classmethod
+    def _save_rgba_chunks(cls, images: List[Any], out_path) -> None:
+        from PIL import Image as PILImage
+        if len(images) < 1:
+            return
+        combined = images[0] if (len(images) == 1) else None
+        if combined is None:
+            from pyphocorehelpers.plotting.media_output_helpers import horizontal_image_stack
+            combined = horizontal_image_stack(images, padding=0)
+        combined.convert('RGB').save(out_path, format='PNG', compress_level=4)
+
+
+    @classmethod
+    def _fig_to_pil(cls, fig) -> Any:
+        import io
+        import matplotlib.pyplot as plt
+        from PIL import Image as PILImage
+        buf = io.BytesIO()
+        fig.savefig(buf, format='png', dpi=int(fig.dpi), facecolor=fig.get_facecolor(), edgecolor='none')
+        plt.close(fig)
+        buf.seek(0)
+        return PILImage.open(buf).convert('RGBA')
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'outcome'], input_requires=[], output_provides=[], uses=['cls._concat_posterior_blocks', 'cls._joint_windows'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
+    def save_outcome_concat_png(cls, spatial_df: pd.DataFrame, decoder_results: Dict[str, Any], decoder_names: List[str], out_path, px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120) -> Optional[str]:
+        """4-row posterior concat that drops bins which are not inside a joint spatial subsequence."""
+        import os
+        os.environ.setdefault('MPLBACKEND', 'Agg')
+        import matplotlib
+        matplotlib.use('Agg', force=False)
+        import matplotlib.pyplot as plt
+        from pathlib import Path
+
+        if (spatial_df is None) or (len(spatial_df) < 1):
+            return None
+        names = [str(name) for name in decoder_names]
+        epoch_blocks: List[Dict[str, NDArray]] = []
+        for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
+            windows = cls._joint_windows(epoch_df)
+            if len(windows) < 1:
+                continue
+            posterior_by_decoder = {name: cls._posterior_matrix(decoder_results[name], int(epoch_idx)) for name in names if name in decoder_results}
+            if len(posterior_by_decoder) < 1:
+                continue
+            epoch_blocks.append(cls._concat_posterior_blocks(posterior_by_decoder, list(posterior_by_decoder.keys()), windows, gap_bins=gap_bins))
+            names = list(posterior_by_decoder.keys())
+        ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...
+
+        if len(epoch_blocks) < 1:
+            return None
+        stitched: Dict[str, NDArray] = {}
+        between = int(max(gap_bins, 1))
+        for name in names:
+            parts: List[NDArray] = []
+            for block_i, block in enumerate(epoch_blocks):
+                mat = block.get(name, None)
+                if (mat is None) or (mat.ndim != 2):
+                    continue
+                if (block_i > 0) and (len(parts) > 0):
+                    parts.append(np.full((mat.shape[0], between), np.nan, dtype=float))
+                parts.append(mat)
+            ## END for block_i, block in enumerate(epoch_blocks)...
+
+            if len(parts) > 0:
+                stitched[name] = np.concatenate(parts, axis=1)
+        ## END for name in names...
+
+        if len(stitched) < 1:
+            return None
+        n_cols = int(max(mat.shape[1] for mat in stitched.values()))
+        chunk_cols = int(max(20, int(max_chunk_width_px) // int(max(px_per_bin, 1))))
+        images = []
+        col0 = 0
+        while col0 < n_cols:
+            col1 = int(min(n_cols, col0 + chunk_cols))
+            n_show = int(col1 - col0)
+            fig_w = max(3.0, (n_show * float(px_per_bin)) / float(dpi))
+            fig_h = max(2.4, 1.15 * float(len(names)))
+            fig, axes = plt.subplots(len(names), 1, figsize=(fig_w, fig_h), dpi=int(dpi), sharex=True, constrained_layout=True)
+            axes_arr = np.atleast_1d(axes)
+            for ax, name in zip(axes_arr, names):
+                mat = stitched[name][:, col0:col1]
+                ax.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+                ax.set_ylabel(str(name), fontsize=7)
+                ax.tick_params(labelsize=6)
+            ## END for ax, name in zip(axes_arr, names)...
+
+            axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)')
+            fig.suptitle('Spatial subsequences (non-member bins cut out)', fontsize=10)
+            images.append(cls._fig_to_pil(fig))
+            col0 = col1
+        ## END while col0 < n_cols...
+
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        cls._save_rgba_chunks(images, out_path)
+        return str(out_path)
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'explainer'], input_requires=[], output_provides=[], uses=['cls.extract_spatial_subsequences', 'cls._joint_windows', 'cls._concat_posterior_blocks'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
+    def save_steps_png(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], time_bin_edges: NDArray,
+    parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int, out_path,
+    same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
+    max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2,
+    decoder_track_length_by_decoder: Optional[Dict[str, float]] = None, position_like_score_cutoff: Optional[float] = None,
+    pli_score_stack_fn: Optional[Callable] = None, dpi: int = 120) -> Optional[str]:
+        """Step-by-step figure for one epoch: raw posteriors, PLI, MAP, joint cuts, then the cut-out result."""
+        import os
+        os.environ.setdefault('MPLBACKEND', 'Agg')
+        import matplotlib
+        matplotlib.use('Agg', force=False)
+        import matplotlib.pyplot as plt
+        from pathlib import Path
+        from matplotlib.gridspec import GridSpec
+
+        spatial_df, debug = cls.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_epoch_start, parent_epoch_stop=parent_epoch_stop, epoch_idx=epoch_idx, position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder, pli_score_stack_fn=pli_score_stack_fn, return_debug=True)
+        if (debug is None) or (len(debug.get('decoder_names', [])) < 1):
+            return None
+        names: List[str] = list(debug['decoder_names'])
+        n_dec = int(len(names))
+        n_t = int(len(debug['time_bin_edges']) - 1)
+        cutoff = float(debug['position_like_score_cutoff'])
+        windows = cls._joint_windows(spatial_df)
+        cut_bins = sorted({int(start_bin) for (_j, start_bin, _end) in windows if int(start_bin) > 0})
+
+        fig = plt.figure(figsize=(11.5, 2.1 * n_dec + 6.5), dpi=int(dpi), constrained_layout=True)
+        outer = GridSpec(5, 1, figure=fig, height_ratios=[1.4, 0.7, 0.9, 1.4, 1.3])
+        raw_gs = outer[0].subgridspec(n_dec, 1, hspace=0.08)
+        map_gs = outer[2].subgridspec(n_dec, 1, hspace=0.08)
+        cut_gs = outer[3].subgridspec(n_dec, 1, hspace=0.08)
+        raw_axes = [fig.add_subplot(raw_gs[i, 0]) for i in range(n_dec)]
+        map_axes = [fig.add_subplot(map_gs[i, 0]) for i in range(n_dec)]
+        cut_axes = [fig.add_subplot(cut_gs[i, 0]) for i in range(n_dec)]
+        ax_pli = fig.add_subplot(outer[1])
+        ax_out = fig.add_subplot(outer[4])
+
+        for ax, name in zip(raw_axes, names):
+            ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+            ax.set_ylabel(name, fontsize=7)
+            ax.tick_params(labelsize=6)
+        ## END for ax, name in zip(raw_axes, names)...
+
+        raw_axes[0].set_title(f'1. Raw 1D posteriors  (epoch {int(epoch_idx)})')
+        for name in names:
+            ax_pli.plot(np.arange(n_t), debug['score_by_decoder'][name], linewidth=1.0, label=name)
+        ## END for name in names...
+
+        ax_pli.axhline(cutoff, color='black', linestyle='--', linewidth=0.8, label=f'cutoff {cutoff:.2f}')
+        ax_pli.set_xlim(0, max(n_t - 1, 1))
+        ax_pli.set_ylim(-0.02, 1.02)
+        ax_pli.set_title('2. Position-like score (bins below the cutoff cannot start a trajectory)')
+        ax_pli.legend(fontsize=6, ncol=min(5, n_dec + 1), loc='upper right')
+        ax_pli.tick_params(labelsize=6)
+
+        for ax, name in zip(map_axes, names):
+            t_idx = np.arange(n_t)
+            raw_map = debug['raw_map_by_decoder'][name]
+            stationary = debug['stationary_by_decoder'][name]
+            intrusion = debug['intrusion_by_decoder'][name]
+            kept = np.isfinite(debug['gated_map_by_decoder'][name])
+            if np.any(stationary):
+                ax.scatter(t_idx[stationary], raw_map[stationary], s=8, c='0.6', marker='o', linewidths=0, zorder=2, label='stationary')
+            if np.any(intrusion):
+                ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=14, c='crimson', marker='x', linewidths=0.6, zorder=3, label='intrusion')
+            if np.any(kept):
+                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color='C0', linewidth=1.2, zorder=4, label='kept MAP')
+            ax.set_ylabel(name, fontsize=7)
+            ax.tick_params(labelsize=6)
+        ## END for ax, name in zip(map_axes, names)...
+
+        map_axes[0].set_title('3. MAP after the position-like gate (gray = long stationary, red x = intrusion)')
+        map_axes[0].legend(fontsize=6, loc='upper right', ncol=3)
+
+        for ax, name in zip(cut_axes, names):
+            ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+            for cut_bin in cut_bins:
+                ax.axvline(float(cut_bin) - 0.5, color='white', linewidth=1.0)
+            ## END for cut_bin in cut_bins...
+
+            ax.set_ylabel(name, fontsize=7)
+            ax.tick_params(labelsize=6)
+        ## END for ax, name in zip(cut_axes, names)...
+
+        cut_axes[0].set_title(f'4. Minimal joint cuts ({len(windows)} subsequence(s); white lines)')
+        cut_blocks = cls._concat_posterior_blocks(debug['posterior_by_decoder'], names, windows, gap_bins=2)
+        if len(windows) < 1:
+            ax_out.set_axis_off()
+            ax_out.set_title('5. Cut-out result (no spatial subsequence)')
+        else:
+            n_pos = int(max(cut_blocks[name].shape[0] for name in names))
+            stacked_rows = []
+            for name in names:
+                mat = cut_blocks[name]
+                if mat.shape[0] < n_pos:
+                    pad = np.full((n_pos - mat.shape[0], mat.shape[1]), np.nan, dtype=float)
+                    mat = np.concatenate([mat, pad], axis=0)
+                stacked_rows.append(mat)
+                stacked_rows.append(np.full((1, mat.shape[1]), np.nan, dtype=float))
+            ## END for name in names...
+
+            stacked = np.concatenate(stacked_rows[:-1], axis=0) if len(stacked_rows) > 1 else stacked_rows[0]
+            ax_out.imshow(stacked, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+            ax_out.set_title('5. Cut-out subsequences (prefix, suffix, and long middle gaps removed from the x-axis)')
+            ax_out.set_ylabel('decoders stacked', fontsize=7)
+            ax_out.tick_params(labelsize=6)
+        fig.suptitle(f'Spatial subsequence extraction — epoch {int(epoch_idx)}', fontsize=12)
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(out_path, format='png', dpi=int(dpi), facecolor='white')
+        plt.close(fig)
+        return str(out_path)
+
 class SequenceScoringComputations:
     """Class encapsulating all scoring computation methods."""
 

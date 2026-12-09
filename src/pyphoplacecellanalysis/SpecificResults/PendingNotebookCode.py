@@ -7827,6 +7827,76 @@ class PositionLikePosteriorScoring:
         return float(score), {'sharpness': s_sharpness, 'locality': s_locality, 'rms_cm': rms_dist}
 
 
+    @function_attributes(short_name=None, tags=['1D', 'position-like', 'score', 'posterior', 'vectorized'], input_requires=[], output_provides=[], uses=['cls._normalize_posterior_1d_stack', 'cls._coerce_x_edges_1d'], used_by=['SpatialSubsequenceExtraction.extract_spatial_subsequences'], creation_date='2026-12-08 00:00', related_items=['cls.calculate_pli_1d_score'])
+    @classmethod
+    def calculate_pli_1d_scores_stack(cls, posterior_stack, x_edges, w_sharpness=0.4, w_locality=0.6, noise_threshold_percent=0.02, sigma_tolerated_track_length_percent: Optional[float] = None) -> Dict[str, NDArray]:
+        """Vectorized **1D** PLI for a ``(n_pos, n_t)`` stack. Same math as ``calculate_pli_1d_score`` on each column.
+
+        Returns arrays of length ``n_t``: ``score``, ``sharpness``, ``locality``, ``rms_cm``, ``map_cm``, ``map_idx``.
+        ``map_cm`` is NaN when the column has no probability mass.
+        """
+        if sigma_tolerated_track_length_percent is None:
+            sigma_tolerated_track_length_percent = cls.sigma_tolerated_track_length_percent_1d
+
+        P = cls._normalize_posterior_1d_stack(posterior_stack).astype(float, copy=True)
+        n_pos, n_t = int(P.shape[0]), int(P.shape[1])
+        x_edges_arr = cls._coerce_x_edges_1d(x_edges, n_pos)
+        score = np.zeros((n_t,), dtype=float)
+        sharpness = np.zeros((n_t,), dtype=float)
+        locality = np.zeros((n_t,), dtype=float)
+        rms_cm = np.zeros((n_t,), dtype=float)
+        map_cm = np.full((n_t,), np.nan, dtype=float)
+        map_idx = np.zeros((n_t,), dtype=int)
+        if (n_pos == 0) or (n_t == 0):
+            return {'score': score, 'sharpness': sharpness, 'locality': locality, 'rms_cm': rms_cm, 'map_cm': map_cm, 'map_idx': map_idx}
+
+        with np.errstate(all='ignore'):
+            peak = np.nanmax(P, axis=0)
+        peak = np.where(np.isfinite(peak), peak, 0.0)
+        positive_peak = peak > 0.0
+        if np.any(positive_peak):
+            thresh = peak * float(noise_threshold_percent)
+            below = P < thresh[np.newaxis, :]
+            P[below & positive_peak[np.newaxis, :]] = 0.0
+
+        total = np.nansum(P, axis=0)
+        bad = (~np.isfinite(total)) | (total == 0.0)
+        total_safe = np.where(bad, 1.0, total)
+        P = P / total_safe[np.newaxis, :]
+        if np.any(bad):
+            P[:, bad] = 0.0
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            log_P = np.where(P > 0.0, np.log(P), 0.0)
+        entropy = -np.sum(np.where(P > 0.0, P * log_P, 0.0), axis=0)
+        max_entropy = float(np.log(n_pos)) if n_pos > 1 else 0.0
+        if max_entropy == 0.0:
+            sharpness = np.ones((n_t,), dtype=float)
+        else:
+            sharpness = np.clip(1.0 - (entropy / max_entropy), 0.0, 1.0)
+        sharpness = np.where(bad, 0.0, sharpness)
+
+        map_idx = np.argmax(P, axis=0).astype(int)
+        bin_w_cm = float(np.abs(np.mean(np.diff(x_edges_arr))))
+        track_length_cm = float(np.max(x_edges_arr) - np.min(x_edges_arr))
+        indices = np.arange(n_pos, dtype=float)[:, np.newaxis]
+        dx = (indices - map_idx[np.newaxis, :].astype(float)) * bin_w_cm
+        rms_cm = np.sqrt(np.sum(P * (dx ** 2), axis=0))
+        rms_cm = np.where(bad, 0.0, rms_cm)
+        sigma_tolerated = track_length_cm * float(sigma_tolerated_track_length_percent)
+        if sigma_tolerated <= 0.0:
+            locality = np.zeros((n_t,), dtype=float)
+        else:
+            locality = np.exp(-(rms_cm / sigma_tolerated))
+        locality = np.where(bad, 0.0, locality)
+        score = (float(w_sharpness) * sharpness) + (float(w_locality) * locality)
+        score = np.where(bad, 0.0, score)
+        x_centers = 0.5 * (x_edges_arr[:-1] + x_edges_arr[1:])
+        map_cm = x_centers[map_idx]
+        map_cm = np.where(bad, np.nan, map_cm)
+        return {'score': score.astype(float), 'sharpness': sharpness.astype(float), 'locality': locality.astype(float), 'rms_cm': rms_cm.astype(float), 'map_cm': map_cm.astype(float), 'map_idx': map_idx}
+
+
     @classmethod
     def get_pli_1d_quality_label(cls, score):
         """Quality label using **1D** cutoffs (not 2D ``position_like_score_cutoff`` / ``high_quality_score_cutoff``)."""
