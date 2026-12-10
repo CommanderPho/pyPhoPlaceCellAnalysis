@@ -122,6 +122,15 @@ def runs_from_spatial_subsequences_df(spatial_df: Optional[pd.DataFrame], method
     ## Carried for the multi-template (sRE/dRE) analysis; not used by the phenotype classifier:
     out['direction'] = pd.to_numeric(df['direction'], errors='coerce') if ('direction' in df.columns) else np.nan
     out['travel_cm'] = pd.to_numeric(df['total_distance_traveled'], errors='coerce') if ('total_distance_traveled' in df.columns) else np.nan
+    ## `SpatialSubsequenceExtraction` algorithm='v2' diagnostics (carried only; not used for gating):
+    for v2_col in ('displacement_cm', 'n_decoders_in_joint_nonredundant'):
+        if v2_col in df.columns:
+            out[v2_col] = pd.to_numeric(df[v2_col], errors='coerce')
+    ## END for v2_col in ('displacement_cm', 'n_decoders_in_joint_nonredundant')...
+
+    ## Carried for ContextSwitchGrammar bin-level traj gating:
+    out['start_bin'] = pd.to_numeric(df['start_bin'], errors='coerce') if ('start_bin' in df.columns) else np.nan
+    out['end_bin'] = pd.to_numeric(df['end_bin'], errors='coerce') if ('end_bin' in df.columns) else np.nan
 
     valid = out['start_t'].notna() & out['end_t'].notna() & (out['end_t'] > out['start_t']) & out['decoder_name'].astype(str).str.len().gt(0)
     out = out.loc[valid].reset_index(drop=True)
@@ -150,6 +159,9 @@ def runs_from_flow_trajectories_df(flow_df: Optional[pd.DataFrame], method: str 
     ## Carried for the multi-template (sRE/dRE) analysis; not used by the phenotype classifier:
     out['direction'] = pd.to_numeric(df['direction'], errors='coerce') if ('direction' in df.columns) else np.nan
     out['travel_cm'] = pd.to_numeric(df['travel_cm'], errors='coerce') if ('travel_cm' in df.columns) else np.nan
+    ## Carried for ContextSwitchGrammar bin-level traj gating:
+    out['start_bin'] = pd.to_numeric(df['start_bin'], errors='coerce') if ('start_bin' in df.columns) else np.nan
+    out['end_bin'] = pd.to_numeric(df['end_bin'], errors='coerce') if ('end_bin' in df.columns) else np.nan
 
     valid = out['start_t'].notna() & out['end_t'].notna() & (out['end_t'] > out['start_t']) & out['decoder_name'].astype(str).str.len().gt(0)
     out = out.loc[valid].reset_index(drop=True)
@@ -1759,3 +1771,758 @@ def plot_re_class_properties(result: MultiTemplateReplayResult, columns: Sequenc
     fig.suptitle(f'Figure S2 analogue: PBE properties by RE class - {result.method}', fontsize=10)
     fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
     return fig
+
+
+# ==================================================================================================================== #
+# Context-switch grammar over the 4-context marginal (solo / multiplex / edge-dwell)                                    #
+# ==================================================================================================================== #
+
+class ContextSwitchPhenotype(str, Enum):
+    """Run-length grammar phenotype of a two-way share signal (track level or within-track direction level)."""
+    solo = 'solo'
+    multiplex_switch = 'multiplex_switch'
+    multiplex_crossfade = 'multiplex_crossfade'
+    multi_switch = 'multi_switch'
+    flicker = 'flicker'
+    edge_dwell = 'edge_dwell'
+    non_replay = 'non_replay'
+
+
+@metadata_attributes(short_name='ContextSwitchGrammar', tags=['context', 'marginal', 'grammar', 'multiplex', 'concurrent', 'PBE'], input_requires=[], output_provides=[], uses=['qualify_traj_runs', 'runs_from_spatial_subsequences_df', 'runs_from_flow_trajectories_df'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-10 14:20', related_items=['PBEFlickeringAnalyzer', 'classify_both_methods'])
+class ContextSwitchGrammar:
+    """Run-length grammar over the per-bin 4-context marginal of each parent PBE.
+
+    Two levels: track share ``r = P(Short)`` (A=Long, B=Short), then within each committed track run the direction share
+    ``d = P(RL | track)`` (A=LR, B=RL). Each bin is labeled A / B / X (mixed) with hysteresis thresholds fitted per session,
+    runs shorter than ``k_min`` are absorbed into X, and the run sequence is matched against:
+
+    - ``solo``: one committed symbol only.
+    - ``multiplex_switch``: ConstA then ConstB without a qualifying monotone crossfade (gap 0, or a non-monotone / long gap).
+    - ``multiplex_crossfade``: ``A{>=k} X{1..w_max} B{>=k}`` where the X window is a monotone ramp from A to B.
+    - ``multi_switch``: two or more committed switches.
+    - ``flicker``: alternation only in runs shorter than ``k_min``.
+    - ``edge_dwell``: a flat plateau ``X{>=k_edge}`` with share inside ``edge_band`` and mass concentrated on one pair (candidate concurrent).
+    - ``non_replay``: nothing committed.
+
+    Usage:
+        result = ContextSwitchGrammar.compute_session(per_event_context_marginals, parent_epochs_df, decoder_names, spatial_df=spatial_subsequences_df, flow_df=posterior_flow_trajectories_df)
+        result['phenotypes_df'], result['runs_df'], result['thresholds'], result['agreement']
+    """
+    DEFAULT_TH_HI: float = 0.75
+    DEFAULT_TH_LO: float = 0.65
+    RUN_COLUMNS: List[str] = ['symbol', 'start_bin', 'end_bin', 'n_bins', 'mean_r', 'delta_r', 'kendall_tau', 'frac_nan']
+    TRACK_SYMBOL_LABELS: Dict[str, str] = {'A': 'Long', 'B': 'Short', 'X': 'mixed'}
+    DIR_SYMBOL_LABELS: Dict[str, str] = {'A': 'LR', 'B': 'RL', 'X': 'mixed'}
+    PHENOTYPE_CODES: Dict[str, str] = {'solo': 'SOLO', 'multiplex_switch': 'MUX', 'multiplex_crossfade': 'MUX', 'multi_switch': 'MULTI', 'flicker': 'FLK', 'edge_dwell': 'EDGE', 'non_replay': 'NR'}
+    PHENOTYPE_COLORS: Dict[str, str] = {'solo': '#ffd166', 'multiplex_switch': '#f78c6b', 'multiplex_crossfade': '#ef476f', 'multi_switch': '#b5179e', 'flicker': '#7209b7', 'edge_dwell': '#9b5de5', 'non_replay': '#e0e0e0'}
+    TRACK_SYMBOL_COLORS: Dict[str, str] = {'A': '#ff9f1c', 'B': '#2ec4b6', 'X': '#bdbdbd'}
+    DIR_SYMBOL_COLORS: Dict[str, str] = {'A': '#fee440', 'B': '#06d6a0', 'X': '#bdbdbd'}
+    EDGE_DWELL_COLOR: str = '#9b5de5'
+
+
+    @classmethod
+    def _context_indices(cls, decoder_names: Sequence[str]) -> Dict[str, Dict[str, int]]:
+        """``{'Long': {'LR': i, 'RL': j}, 'Short': {...}}``; marginal rows follow ``decoder_names`` order (``TrackTemplates.get_decoder_names()``)."""
+        out: Dict[str, Dict[str, int]] = {'Long': {}, 'Short': {}}
+        for row_i, a_name in enumerate(decoder_names):
+            track = track_context_from_decoder_name(a_name)
+            if track is None:
+                continue
+            upper = str(a_name).upper()
+            direction = 'LR' if upper.endswith('LR') else ('RL' if upper.endswith('RL') else None)
+            if direction is None:
+                continue
+            out[track][direction] = int(row_i)
+        ## END for row_i, a_name in enumerate(decoder_names)...
+
+        missing = [f'{t}_{d}' for t in ('Long', 'Short') for d in ('LR', 'RL') if d not in out[t]]
+        if len(missing) > 0:
+            raise ValueError(f'ContextSwitchGrammar: decoder_names {list(decoder_names)} missing contexts {missing}')
+        return out
+
+
+    @classmethod
+    def _share_series(cls, ctx: Any, decoder_names: Sequence[str]) -> Dict[str, np.ndarray]:
+        """Per-bin normalized contexts ``c`` (4, T), track share ``r_track = P(Short)``, direction shares ``d_long``/``d_short = P(RL | track)``, track masses, and ``track_pair_mass`` (best Long row + best Short row)."""
+        idx = cls._context_indices(decoder_names)
+        c = np.asarray(ctx, dtype=float)
+        if c.ndim == 1:
+            c = c.reshape(-1, 1)
+        if (c.ndim == 2) and (c.shape[0] != 4) and (c.shape[1] == 4):
+            c = c.T
+        n_t = int(c.shape[1]) if (c.ndim == 2) else 0
+        if n_t < 1:
+            empty = np.zeros((0,), dtype=float)
+            return dict(c=np.zeros((4, 0), dtype=float), r_track=empty, d_long=empty, d_short=empty, mass_long=empty, mass_short=empty, track_pair_mass=empty)
+        total = np.nansum(c, axis=0)
+        valid = np.isfinite(total) & (total > 0.0)
+        c_norm = np.where(valid[None, :], c / np.where(valid, total, 1.0)[None, :], np.nan)
+        l_lr, l_rl = c_norm[idx['Long']['LR']], c_norm[idx['Long']['RL']]
+        s_lr, s_rl = c_norm[idx['Short']['LR']], c_norm[idx['Short']['RL']]
+        mass_long = l_lr + l_rl
+        mass_short = s_lr + s_rl
+        with np.errstate(invalid='ignore', divide='ignore'):
+            both = mass_long + mass_short
+            r_track = np.where(both > 0.0, mass_short / both, np.nan)
+            d_long = np.where(mass_long > 0.0, l_rl / mass_long, np.nan)
+            d_short = np.where(mass_short > 0.0, s_rl / mass_short, np.nan)
+        track_pair_mass = np.fmax(l_lr, l_rl) + np.fmax(s_lr, s_rl)
+        return dict(c=c_norm, r_track=r_track, d_long=d_long, d_short=d_short, mass_long=mass_long, mass_short=mass_short, track_pair_mass=track_pair_mass)
+
+
+    @classmethod
+    def _otsu(cls, u: np.ndarray, n_hist_bins: int = 50) -> Tuple[float, float, float, float]:
+        """Otsu split of ``u`` on [0, 1]: ``(u_star, eta, mean_low_class, mean_high_class)``; ``eta`` is between/total variance."""
+        u = np.asarray(u, dtype=float)
+        u = u[np.isfinite(u)]
+        if len(u) < 2:
+            return np.nan, np.nan, np.nan, np.nan
+        hist, edges = np.histogram(u, bins=int(n_hist_bins), range=(0.0, 1.0))
+        p = hist.astype(float) / float(max(hist.sum(), 1))
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        w0 = np.cumsum(p)
+        w1 = 1.0 - w0
+        mu = np.cumsum(p * centers)
+        mu_t = float(mu[-1])
+        with np.errstate(invalid='ignore', divide='ignore'):
+            sigma_b = ((mu_t * w0) - mu) ** 2 / (w0 * w1)
+        sigma_b = np.where(np.isfinite(sigma_b) & (w0 > 0.0) & (w1 > 1e-12), sigma_b, 0.0)
+        k = int(np.argmax(sigma_b))
+        sigma_t = float(np.sum(p * (centers - mu_t) ** 2))
+        eta = float(sigma_b[k] / sigma_t) if (sigma_t > 0.0) else np.nan
+        mean_lo = float(mu[k] / w0[k]) if (w0[k] > 0.0) else np.nan
+        mean_hi = float((mu_t - mu[k]) / w1[k]) if (w1[k] > 1e-12) else np.nan
+        return float(edges[k + 1]), eta, mean_lo, mean_hi
+
+
+    @classmethod
+    def _kendall_tau(cls, y: np.ndarray) -> float:
+        y = np.asarray(y, dtype=float).reshape(-1)
+        m = np.isfinite(y)
+        if int(m.sum()) < 3:
+            return np.nan
+        if np.nanstd(y[m]) <= 0.0:
+            return 0.0
+        from scipy.stats import kendalltau
+        tau = kendalltau(np.arange(len(y))[m], y[m])[0]
+        return float(tau) if np.isfinite(tau) else np.nan
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'threshold', 'fit', 'otsu'], input_requires=[], output_provides=[], uses=['cls._otsu', 'cls._share_series'], used_by=['cls.compute_session'], creation_date='2026-12-10 14:20', related_items=[])
+    def fit_session_thresholds(cls, per_event_context_marginals: Sequence[Optional[np.ndarray]], decoder_names: Sequence[str], min_fit_bins: int = 200, n_hist_bins: int = 50, th_hi_clip: Tuple[float, float] = (0.6, 0.9), lo_gap: float = 0.1, th_lo_min: float = 0.55, min_mode_separation: float = 0.1) -> Dict[str, Dict[str, Any]]:
+        """Per-session hysteresis thresholds from the pooled bin distribution, separately for the track and direction levels.
+
+        Confidence ``u = |2r - 1|``; Otsu split ``u*`` gives ``th_hi = (1 + u*) / 2`` (clipped to ``th_hi_clip``) and ``th_lo = max(th_lo_min, th_hi - lo_gap)``.
+        Direction level pools ``d`` only on bins committed to a track at the fitted track ``th_hi``. Falls back to 0.75 / 0.65 when
+        there are fewer than ``min_fit_bins`` bins, no spread, or the two Otsu class means are closer than ``min_mode_separation``.
+        """
+        def _subfn_fit_level(u_all: np.ndarray) -> Dict[str, Any]:
+            u_fin = u_all[np.isfinite(u_all)]
+            out = dict(th_hi=float(cls.DEFAULT_TH_HI), th_lo=float(cls.DEFAULT_TH_LO), n_bins=int(len(u_fin)), fit_fallback=True, otsu_u_star=np.nan, otsu_eta=np.nan)
+            if (len(u_fin) < int(min_fit_bins)) or (float(np.std(u_fin)) < 1e-6):
+                return out
+            u_star, eta, m_lo, m_hi = cls._otsu(u_fin, n_hist_bins=int(n_hist_bins))
+            out.update(otsu_u_star=u_star, otsu_eta=eta)
+            if (not np.isfinite(u_star)) or (not np.isfinite(m_lo)) or (not np.isfinite(m_hi)) or ((m_hi - m_lo) < float(min_mode_separation)):
+                return out
+            th_hi = float(np.clip(0.5 * (1.0 + u_star), th_hi_clip[0], th_hi_clip[1]))
+            th_lo = float(min(th_hi, max(float(th_lo_min), th_hi - float(lo_gap))))
+            out.update(th_hi=th_hi, th_lo=th_lo, fit_fallback=False)
+            return out
+
+        series_list: List[Dict[str, np.ndarray]] = []
+        for ctx in per_event_context_marginals:
+            if ctx is None:
+                continue
+            series_list.append(cls._share_series(ctx, decoder_names))
+        ## END for ctx in per_event_context_marginals...
+
+        track_u = np.concatenate([np.abs(2.0 * s['r_track'] - 1.0) for s in series_list]) if (len(series_list) > 0) else np.zeros((0,), dtype=float)
+        track_fit = _subfn_fit_level(track_u)
+        dir_u_parts: List[np.ndarray] = []
+        for s in series_list:
+            with np.errstate(invalid='ignore'):
+                committed_long = (1.0 - s['r_track']) >= float(track_fit['th_hi'])
+                committed_short = s['r_track'] >= float(track_fit['th_hi'])
+            dir_u_parts.append(np.abs(2.0 * s['d_long'][committed_long] - 1.0))
+            dir_u_parts.append(np.abs(2.0 * s['d_short'][committed_short] - 1.0))
+        ## END for s in series_list...
+
+        dir_u = np.concatenate(dir_u_parts) if (len(dir_u_parts) > 0) else np.zeros((0,), dtype=float)
+        dir_fit = _subfn_fit_level(dir_u)
+        return {'track': track_fit, 'dir': dir_fit}
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'hysteresis', 'rle'], input_requires=[], output_provides=[], uses=['cls._kendall_tau'], used_by=['cls.classify_epoch'], creation_date='2026-12-10 14:20', related_items=['PBEFlickeringAnalyzer.hysteresis_commit_states'])
+    def label_runs(cls, r: np.ndarray, th_hi: float, th_lo: float, k_min: int = 3) -> Tuple[pd.DataFrame, Dict[str, int]]:
+        """Hysteresis A (``r <= 1 - th``) / B (``r >= th``) / X labels, collapsed into runs; committed runs shorter than ``k_min`` become X.
+
+        Returns ``(runs_df, info)`` where ``runs_df`` has ``RUN_COLUMNS`` (bins inclusive) and ``info`` holds the pre-absorption
+        ``n_raw_switches`` / ``n_raw_short_runs`` (used for ``flicker``).
+        """
+        def _subfn_rle(sym_arr: np.ndarray) -> List[Tuple[str, int, int]]:
+            runs: List[Tuple[str, int, int]] = []
+            run_start = 0
+            for t in range(1, len(sym_arr) + 1):
+                if (t == len(sym_arr)) or (sym_arr[t] != sym_arr[run_start]):
+                    runs.append((str(sym_arr[run_start]), int(run_start), int(t - 1)))
+                    run_start = t
+            ## END for t in range(1, len(sym_arr) + 1)...
+            return runs
+
+        r = np.asarray(r, dtype=float).reshape(-1)
+        n = int(r.size)
+        if n < 1:
+            return pd.DataFrame(columns=cls.RUN_COLUMNS), {'n_raw_switches': 0, 'n_raw_short_runs': 0}
+        sym = np.full((n,), 'X', dtype='<U1')
+        state = 'X'
+        for t in range(n):
+            v = r[t]
+            if not np.isfinite(v):
+                state = 'X'
+            elif (v >= float(th_hi)) or ((state == 'B') and (v >= float(th_lo))):
+                state = 'B'
+            elif (v <= (1.0 - float(th_hi))) or ((state == 'A') and (v <= (1.0 - float(th_lo)))):
+                state = 'A'
+            else:
+                state = 'X'
+            sym[t] = state
+        ## END for t in range(n)...
+
+        raw_runs = _subfn_rle(sym)
+        raw_committed = [a_run for a_run in raw_runs if a_run[0] != 'X']
+        n_raw_switches = int(sum(1 for prev_run, next_run in zip(raw_committed[:-1], raw_committed[1:]) if prev_run[0] != next_run[0]))
+        n_raw_short = int(sum(1 for a_run in raw_committed if (a_run[2] - a_run[1] + 1) < int(k_min)))
+        for a_sym, a_start, a_end in raw_runs:
+            if (a_sym != 'X') and ((a_end - a_start + 1) < int(k_min)):
+                sym[a_start:a_end + 1] = 'X'
+        ## END for a_sym, a_start, a_end in raw_runs...
+
+        rows: List[Dict[str, Any]] = []
+        for a_sym, a_start, a_end in _subfn_rle(sym):
+            seg = r[a_start:a_end + 1]
+            fin = np.isfinite(seg)
+            fin_vals = seg[fin]
+            rows.append({'symbol': a_sym, 'start_bin': int(a_start), 'end_bin': int(a_end), 'n_bins': int(a_end - a_start + 1),
+                         'mean_r': float(np.mean(fin_vals)) if (len(fin_vals) > 0) else np.nan, 'delta_r': float(fin_vals[-1] - fin_vals[0]) if (len(fin_vals) > 1) else 0.0,
+                         'kendall_tau': cls._kendall_tau(seg), 'frac_nan': float(1.0 - np.mean(fin))})
+        ## END for a_sym, a_start, a_end in _subfn_rle(sym)...
+
+        return pd.DataFrame(rows, columns=cls.RUN_COLUMNS), {'n_raw_switches': n_raw_switches, 'n_raw_short_runs': n_raw_short}
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'multiplex', 'crossfade', 'edge-dwell'], input_requires=[], output_provides=[], uses=['cls._kendall_tau'], used_by=['cls.classify_epoch'], creation_date='2026-12-10 14:20', related_items=[])
+    def match_grammar(cls, runs_df: Optional[pd.DataFrame], r: np.ndarray, k_min: int = 3, w_max: int = 4, k_edge: int = 3, tau_mono: float = 0.6, delta_r_min: float = 0.5, edge_band: Tuple[float, float] = (0.25, 0.75), slope_flat: float = 0.05, pair_mass: Optional[np.ndarray] = None, pair_mass_min: float = 0.8, n_raw_switches: int = 0) -> Dict[str, Any]:
+        """Match the run sequence against the solo / multiplex / multi_switch / flicker / edge_dwell / non_replay grammar.
+
+        ConstA / ConstB are the two runs around the first committed switch (or the longest committed run for ``solo``). The crossfade
+        window spans the last ConstA bin through the first ConstB bin; it is monotone when ``sign * kendall_tau >= tau_mono`` and
+        ``sign * delta_r >= delta_r_min`` (sign = +1 for A->B). ``crossfade_width_bins`` counts window bins with share in (0.1, 0.9).
+        Edge dwell = an X run of ``>= k_edge`` bins with mean share inside ``edge_band``, ``|slope| <= slope_flat`` per bin, and mean ``pair_mass >= pair_mass_min``.
+        """
+        r = np.asarray(r, dtype=float).reshape(-1)
+        n_t = int(r.size)
+        out: Dict[str, Any] = dict(phenotype=ContextSwitchPhenotype.non_replay.value, n_t=n_t, n_switches=0, n_raw_switches=int(n_raw_switches), n_committed_runs=0, committed_bins=0, is_eligible_multiplex=bool(n_t >= 2 * int(k_min)),
+                                   constA_symbol=None, constA_start_bin=np.nan, constA_end_bin=np.nan, constB_symbol=None, constB_start_bin=np.nan, constB_end_bin=np.nan,
+                                   transition_gap_bins=np.nan, crossfade_width_bins=np.nan, crossfade_t0_bin=np.nan, crossfade_kendall_tau=np.nan, crossfade_delta_r=np.nan, crossfade_monotone=False,
+                                   has_edge_dwell=False, edge_dwell_bins=0, edge_dwell_start_bin=np.nan, edge_dwell_end_bin=np.nan, edge_dwell_mean_r=np.nan)
+        if (runs_df is None) or (len(runs_df) < 1) or (n_t < 1):
+            return out
+
+        ## Edge dwell (flat mixed plateau on one pair):
+        best_edge: Optional[Tuple[int, int, float]] = None
+        edge_bins_total: int = 0
+        for _, run in runs_df.loc[runs_df['symbol'] == 'X'].iterrows():
+            s_i, e_i = int(run['start_bin']), int(run['end_bin'])
+            n_run = int(e_i - s_i + 1)
+            if n_run < int(k_edge):
+                continue
+            seg = r[s_i:e_i + 1]
+            fin = np.isfinite(seg)
+            if int(fin.sum()) < int(k_edge):
+                continue
+            mean_r = float(np.mean(seg[fin]))
+            if not (float(edge_band[0]) <= mean_r <= float(edge_band[1])):
+                continue
+            slope = float(np.polyfit(np.arange(n_run)[fin].astype(float), seg[fin], 1)[0])
+            if abs(slope) > float(slope_flat):
+                continue
+            if pair_mass is not None:
+                pm = np.asarray(pair_mass, dtype=float).reshape(-1)[s_i:e_i + 1]
+                pm_mean = float(np.nanmean(pm)) if np.any(np.isfinite(pm)) else np.nan
+                if (not np.isfinite(pm_mean)) or (pm_mean < float(pair_mass_min)):
+                    continue
+            edge_bins_total += n_run
+            if (best_edge is None) or (n_run > (best_edge[1] - best_edge[0] + 1)):
+                best_edge = (s_i, e_i, mean_r)
+        ## END for _, run in runs_df.loc[runs_df['symbol'] == 'X'].iterrows()...
+
+        has_edge = best_edge is not None
+        if has_edge:
+            out.update(has_edge_dwell=True, edge_dwell_bins=int(edge_bins_total), edge_dwell_start_bin=int(best_edge[0]), edge_dwell_end_bin=int(best_edge[1]), edge_dwell_mean_r=float(best_edge[2]))
+
+        committed = runs_df.loc[runs_df['symbol'].isin(['A', 'B'])].sort_values('start_bin').reset_index(drop=True)
+        n_committed = int(len(committed))
+        committed_bins = int(pd.to_numeric(committed['n_bins'], errors='coerce').sum()) if (n_committed > 0) else 0
+        out.update(n_committed_runs=n_committed, committed_bins=committed_bins)
+        if n_committed == 0:
+            if has_edge:
+                out['phenotype'] = ContextSwitchPhenotype.edge_dwell.value
+            elif int(n_raw_switches) >= 2:
+                out['phenotype'] = ContextSwitchPhenotype.flicker.value
+            return out
+
+        syms = committed['symbol'].astype(str).to_numpy()
+        starts = committed['start_bin'].astype(int).to_numpy()
+        ends = committed['end_bin'].astype(int).to_numpy()
+        switch_idxs = [i for i in range(1, n_committed) if syms[i] != syms[i - 1]]
+        out['n_switches'] = int(len(switch_idxs))
+        if len(switch_idxs) == 0:
+            j = int(np.argmax(committed['n_bins'].astype(int).to_numpy()))
+            out.update(constA_symbol=str(syms[j]), constA_start_bin=int(starts[j]), constA_end_bin=int(ends[j]))
+            out['phenotype'] = ContextSwitchPhenotype.edge_dwell.value if (has_edge and (edge_bins_total >= committed_bins)) else ContextSwitchPhenotype.solo.value
+            return out
+
+        b = int(switch_idxs[0])
+        a = b - 1
+        gap = int(starts[b] - ends[a] - 1)
+        sign = 1.0 if (syms[b] == 'B') else -1.0
+        win = r[int(ends[a]):int(starts[b]) + 1]
+        win_fin = win[np.isfinite(win)]
+        delta = float(win_fin[-1] - win_fin[0]) if (len(win_fin) > 1) else np.nan
+        tau = cls._kendall_tau(win)
+        width = int(np.sum(np.isfinite(win) & (win > 0.1) & (win < 0.9)))
+        t0 = np.nan
+        for k_i, v in enumerate(win):
+            if np.isfinite(v) and ((sign * (v - 0.5)) >= 0.0):
+                t0 = int(ends[a]) + int(k_i)
+                break
+        ## END for k_i, v in enumerate(win)...
+
+        monotone = bool((gap > 0) and np.isfinite(tau) and ((sign * tau) >= float(tau_mono)) and np.isfinite(delta) and ((sign * delta) >= float(delta_r_min)))
+        out.update(constA_symbol=str(syms[a]), constA_start_bin=int(starts[a]), constA_end_bin=int(ends[a]), constB_symbol=str(syms[b]), constB_start_bin=int(starts[b]), constB_end_bin=int(ends[b]),
+                   transition_gap_bins=gap, crossfade_width_bins=width, crossfade_t0_bin=t0, crossfade_kendall_tau=tau, crossfade_delta_r=delta, crossfade_monotone=monotone)
+        edge_in_gap = has_edge and (best_edge[0] > int(ends[a])) and (best_edge[1] < int(starts[b]))
+        if len(switch_idxs) >= 2:
+            out['phenotype'] = ContextSwitchPhenotype.multi_switch.value
+        elif gap == 0:
+            out['phenotype'] = ContextSwitchPhenotype.multiplex_switch.value
+        elif (gap <= int(w_max)) and monotone:
+            out['phenotype'] = ContextSwitchPhenotype.multiplex_crossfade.value
+        elif edge_in_gap:
+            out['phenotype'] = ContextSwitchPhenotype.edge_dwell.value
+        else:
+            out['phenotype'] = ContextSwitchPhenotype.multiplex_switch.value
+        return out
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'two-level', 'epoch'], input_requires=[], output_provides=[], uses=['cls._share_series', 'cls.label_runs', 'cls.match_grammar'], used_by=['cls.compute_session'], creation_date='2026-12-10 14:20', related_items=[])
+    def classify_epoch(cls, ctx: Any, thresholds: Dict[str, Dict[str, Any]], decoder_names: Sequence[str], k_min: int = 3, w_max: int = 4, k_edge: int = 3, tau_mono: float = 0.6, delta_r_min: float = 0.5, edge_band: Tuple[float, float] = (0.25, 0.75), slope_flat: float = 0.05, pair_mass_min: float = 0.8) -> Tuple[Dict[str, Any], pd.DataFrame]:
+        """Two-level grammar for one PBE: track share first, then direction share inside each committed track run.
+
+        Returns ``(row, runs_df)``: ``row`` has ``track_*`` grammar keys, ``dir_*`` summaries, ``constA_decoder`` / ``constB_decoder``
+        and ``composite_label``; ``runs_df`` has one row per run with ``level`` in ``track`` / ``dir_long`` / ``dir_short`` (absolute bins).
+        """
+        grammar_kwargs = dict(k_min=int(k_min), w_max=int(w_max), k_edge=int(k_edge), tau_mono=float(tau_mono), delta_r_min=float(delta_r_min), edge_band=tuple(edge_band), slope_flat=float(slope_flat), pair_mass_min=float(pair_mass_min))
+        names = [str(n) for n in decoder_names]
+        idx = cls._context_indices(names)
+        s = cls._share_series(ctx, names)
+        th_t = thresholds['track']
+        th_d = thresholds['dir']
+        track_runs, track_info = cls.label_runs(s['r_track'], th_t['th_hi'], th_t['th_lo'], k_min=int(k_min))
+        track_res = cls.match_grammar(track_runs, s['r_track'], pair_mass=s['track_pair_mass'], n_raw_switches=int(track_info['n_raw_switches']), **grammar_kwargs)
+        row: Dict[str, Any] = {f'track_{k}': v for k, v in track_res.items()}
+        track_runs = track_runs.copy()
+        track_runs['level'] = 'track'
+        track_runs['symbol_label'] = track_runs['symbol'].map(cls.TRACK_SYMBOL_LABELS)
+        track_runs['track_run_idx'] = np.nan
+        all_runs: List[pd.DataFrame] = [track_runs]
+
+        dominant_by_span: Dict[Tuple[int, int], str] = {}
+        dir_res_by_span: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        dir_switch_descs: List[str] = []
+        dir_n_switches_total: int = 0
+        for run_i, run in track_runs.iterrows():
+            if run['symbol'] not in ('A', 'B'):
+                continue
+            track = 'Long' if (run['symbol'] == 'A') else 'Short'
+            st, en = int(run['start_bin']), int(run['end_bin'])
+            d_seg = (s['d_long'] if (track == 'Long') else s['d_short'])[st:en + 1]
+            mass_seg = (s['mass_long'] if (track == 'Long') else s['mass_short'])[st:en + 1]
+            dir_runs, dir_info = cls.label_runs(d_seg, th_d['th_hi'], th_d['th_lo'], k_min=int(k_min))
+            dir_res = cls.match_grammar(dir_runs, d_seg, pair_mass=mass_seg, n_raw_switches=int(dir_info['n_raw_switches']), **grammar_kwargs)
+            dir_res_by_span[(st, en)] = dir_res
+            i_lr, i_rl = idx[track]['LR'], idx[track]['RL']
+            c_seg = s['c'][:, st:en + 1]
+            lr_mean = float(np.nanmean(c_seg[i_lr])) if np.any(np.isfinite(c_seg[i_lr])) else 0.0
+            rl_mean = float(np.nanmean(c_seg[i_rl])) if np.any(np.isfinite(c_seg[i_rl])) else 0.0
+            dominant_by_span[(st, en)] = names[i_lr] if (lr_mean >= rl_mean) else names[i_rl]
+            if int(dir_res['n_switches']) > 0:
+                dir_n_switches_total += int(dir_res['n_switches'])
+                dir_switch_descs.append(f"{track}:{cls.DIR_SYMBOL_LABELS.get(str(dir_res['constA_symbol']), '?')}->{cls.DIR_SYMBOL_LABELS.get(str(dir_res['constB_symbol']), '?')}")
+            if len(dir_runs) > 0:
+                dir_runs = dir_runs.copy()
+                dir_runs['start_bin'] = dir_runs['start_bin'].astype(int) + st
+                dir_runs['end_bin'] = dir_runs['end_bin'].astype(int) + st
+                dir_runs['level'] = f'dir_{track.lower()}'
+                dir_runs['symbol_label'] = dir_runs['symbol'].map(cls.DIR_SYMBOL_LABELS)
+                dir_runs['track_run_idx'] = int(run_i)
+                all_runs.append(dir_runs)
+        ## END for run_i, run in track_runs.iterrows()...
+
+        def _subfn_span(prefix: str) -> Optional[Tuple[int, int]]:
+            s_v, e_v = track_res.get(f'{prefix}_start_bin', np.nan), track_res.get(f'{prefix}_end_bin', np.nan)
+            if (s_v is None) or (e_v is None) or (not np.isfinite(s_v)) or (not np.isfinite(e_v)):
+                return None
+            return (int(s_v), int(e_v))
+
+        span_a = _subfn_span('constA')
+        span_b = _subfn_span('constB')
+        dec_a = dominant_by_span.get(span_a) if (span_a is not None) else None
+        dec_b = dominant_by_span.get(span_b) if (span_b is not None) else None
+        dir_res_a = dir_res_by_span.get(span_a) if (span_a is not None) else None
+        pheno = str(track_res['phenotype'])
+        if pheno in (ContextSwitchPhenotype.multiplex_switch.value, ContextSwitchPhenotype.multiplex_crossfade.value, ContextSwitchPhenotype.multi_switch.value):
+            composite = f'{pheno}:{dec_a}->{dec_b}'
+        elif pheno == ContextSwitchPhenotype.solo.value:
+            composite = f'solo:{dec_a}' + (f" (dir switch {';'.join(dir_switch_descs)})" if (len(dir_switch_descs) > 0) else '')
+        elif (pheno == ContextSwitchPhenotype.edge_dwell.value) and track_res['has_edge_dwell']:
+            e_s, e_e = int(track_res['edge_dwell_start_bin']), int(track_res['edge_dwell_end_bin'])
+            c_dw = s['c'][:, e_s:e_e + 1]
+            row_means = np.array([float(np.nanmean(c_dw[i])) if np.any(np.isfinite(c_dw[i])) else -1.0 for i in range(c_dw.shape[0])])
+            long_best = max([idx['Long']['LR'], idx['Long']['RL']], key=lambda i: row_means[i])
+            short_best = max([idx['Short']['LR'], idx['Short']['RL']], key=lambda i: row_means[i])
+            composite = f'edge_dwell:{names[long_best]}+{names[short_best]}'
+        else:
+            composite = pheno
+
+        row.update(dir_phenotype=(dir_res_a['phenotype'] if (dir_res_a is not None) else None), dir_n_switches_total=int(dir_n_switches_total), dir_switch_desc=';'.join(dir_switch_descs),
+                   constA_decoder=dec_a, constB_decoder=dec_b, composite_label=composite)
+        runs_out = pd.concat(all_runs, axis='index', ignore_index=True) if (len(all_runs) > 0) else pd.DataFrame(columns=cls.RUN_COLUMNS + ['level', 'symbol_label', 'track_run_idx'])
+        return row, runs_out
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'traj', 'gating', 'concurrent'], input_requires=[], output_provides=[], uses=['_subfn_has_multi_decoder_overlap'], used_by=['cls.compute_session'], creation_date='2026-12-10 14:20', related_items=[])
+    def gate_with_traj_runs(cls, row: Dict[str, Any], epoch_runs: Optional[pd.DataFrame], method: str, min_frac: float = 0.5) -> Dict[str, Any]:
+        """Add ``{method}_*`` traj-gating columns from qualified common-schema runs (with ``start_bin``/``end_bin``) of one epoch.
+
+        ``trajA_frac`` / ``trajB_frac``: fraction of ConstA / ConstB bins covered by runs on the matching track. ``traj_gate_pass``:
+        solo needs A; multiplex / multi_switch need A and B; edge_dwell needs both tracks covering ``>= min_frac`` of the dwell.
+        ``traj_in_crossfade`` in none / A / B / both (``n/a`` without a gap). ``1d_concurrent``: any overlap of runs from different decoders.
+        """
+        out = dict(row)
+        p = str(method)
+        has_runs = (epoch_runs is not None) and (len(epoch_runs) > 0) and ('start_bin' in epoch_runs.columns) and ('end_bin' in epoch_runs.columns)
+
+        def _subfn_track_coverage(track: Optional[str], s_v: Any, e_v: Any) -> float:
+            if (track is None) or (s_v is None) or (e_v is None) or (not np.isfinite(s_v)) or (not np.isfinite(e_v)):
+                return np.nan
+            s_i, e_i = int(s_v), int(e_v)
+            n_span = int(e_i - s_i + 1)
+            if n_span < 1:
+                return np.nan
+            if not has_runs:
+                return 0.0
+            covered = np.zeros((n_span,), dtype=bool)
+            sub = epoch_runs.loc[epoch_runs['track_context'].astype(str) == str(track)] if ('track_context' in epoch_runs.columns) else epoch_runs.iloc[0:0]
+            for _, rr in sub.iterrows():
+                sb, eb = rr['start_bin'], rr['end_bin']
+                if (not np.isfinite(sb)) or (not np.isfinite(eb)):
+                    continue
+                lo, hi = max(s_i, int(sb)), min(e_i, int(eb))
+                if hi >= lo:
+                    covered[lo - s_i:hi - s_i + 1] = True
+            ## END for _, rr in sub.iterrows()...
+            return float(np.mean(covered))
+
+        sym_to_track = {'A': 'Long', 'B': 'Short'}
+        pheno = str(row.get('track_phenotype', ''))
+        track_a = sym_to_track.get(str(row.get('track_constA_symbol')), None)
+        track_b = sym_to_track.get(str(row.get('track_constB_symbol')), None)
+        frac_a = _subfn_track_coverage(track_a, row.get('track_constA_start_bin'), row.get('track_constA_end_bin'))
+        frac_b = _subfn_track_coverage(track_b, row.get('track_constB_start_bin'), row.get('track_constB_end_bin'))
+        edge_long = _subfn_track_coverage('Long', row.get('track_edge_dwell_start_bin'), row.get('track_edge_dwell_end_bin')) if row.get('track_has_edge_dwell', False) else np.nan
+        edge_short = _subfn_track_coverage('Short', row.get('track_edge_dwell_start_bin'), row.get('track_edge_dwell_end_bin')) if row.get('track_has_edge_dwell', False) else np.nan
+
+        def _subfn_ok(v: float) -> bool:
+            return bool(np.isfinite(v) and (v >= float(min_frac)))
+
+        if pheno == ContextSwitchPhenotype.solo.value:
+            gate = _subfn_ok(frac_a)
+        elif pheno in (ContextSwitchPhenotype.multiplex_switch.value, ContextSwitchPhenotype.multiplex_crossfade.value, ContextSwitchPhenotype.multi_switch.value):
+            gate = _subfn_ok(frac_a) and _subfn_ok(frac_b)
+        elif pheno == ContextSwitchPhenotype.edge_dwell.value:
+            gate = _subfn_ok(edge_long) and _subfn_ok(edge_short)
+        else:
+            gate = False
+
+        in_xf = 'n/a'
+        gap = row.get('track_transition_gap_bins', np.nan)
+        if (gap is not None) and np.isfinite(gap) and (int(gap) > 0):
+            xs, xe = int(row['track_constA_end_bin']) + 1, int(row['track_constB_start_bin']) - 1
+            cov_a = _subfn_track_coverage(track_a, xs, xe)
+            cov_b = _subfn_track_coverage(track_b, xs, xe)
+            a_in = bool(np.isfinite(cov_a) and (cov_a > 0.0))
+            b_in = bool(np.isfinite(cov_b) and (cov_b > 0.0))
+            in_xf = 'both' if (a_in and b_in) else ('A' if a_in else ('B' if b_in else 'none'))
+
+        is_conc = False
+        n_runs = int(len(epoch_runs)) if (epoch_runs is not None) else 0
+        if (n_runs > 1) and all(c in epoch_runs.columns for c in ('start_t', 'end_t', 'decoder_name')):
+            is_conc = bool(_subfn_has_multi_decoder_overlap(epoch_runs['start_t'].to_numpy(dtype=float), epoch_runs['end_t'].to_numpy(dtype=float), epoch_runs['decoder_name'].astype(str).to_numpy()))
+
+        out.update({f'{p}_n_qualifying_runs': n_runs, f'{p}_trajA_frac': frac_a, f'{p}_trajB_frac': frac_b, f'{p}_edge_dwell_long_frac': edge_long, f'{p}_edge_dwell_short_frac': edge_short,
+                    f'{p}_traj_gate_pass': bool(gate), f'{p}_traj_in_crossfade': in_xf, f'{p}_1d_concurrent': is_conc})
+        return out
+
+
+    @classmethod
+    def _agreement(cls, marginal_flags: pd.Series, one_d_flags: pd.Series) -> Dict[str, Any]:
+        """2x2 counts (marginal edge dwell vs 1D overlap) and Cohen's kappa."""
+        m = marginal_flags.fillna(False).astype(bool).to_numpy()
+        o = one_d_flags.fillna(False).astype(bool).to_numpy()
+        n_both, n_m_only, n_o_only, n_neither = int(np.sum(m & o)), int(np.sum(m & ~o)), int(np.sum(~m & o)), int(np.sum(~m & ~o))
+        n = int(n_both + n_m_only + n_o_only + n_neither)
+        kappa = np.nan
+        if n > 0:
+            po = float(n_both + n_neither) / float(n)
+            pe = float(((n_both + n_m_only) * (n_both + n_o_only)) + ((n_o_only + n_neither) * (n_m_only + n_neither))) / float(n * n)
+            kappa = float((po - pe) / (1.0 - pe)) if (pe < 1.0) else np.nan
+        return dict(n=n, n_both=n_both, n_marginal_only=n_m_only, n_1d_only=n_o_only, n_neither=n_neither, cohen_kappa=kappa)
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'session', 'csv'], input_requires=[], output_provides=[], uses=['cls.fit_session_thresholds', 'cls.classify_epoch', 'cls.gate_with_traj_runs', 'qualify_traj_runs', 'runs_from_spatial_subsequences_df', 'runs_from_flow_trajectories_df'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-10 14:20', related_items=['merge_pbe_traj_phenotypes_onto_fat_df'])
+    def compute_session(cls, per_event_context_marginals: Sequence[Optional[np.ndarray]], parent_epochs_df: Optional[pd.DataFrame], decoder_names: Sequence[str], spatial_df: Optional[pd.DataFrame] = None, flow_df: Optional[pd.DataFrame] = None, session_name: Optional[str] = None,
+                        one_d_n_t_by_epoch: Optional[Sequence[Optional[int]]] = None, quality_thresh: float = 0.0, min_bins: int = 3, traj_min_frac: float = 0.5, fit_kwargs: Optional[Dict[str, Any]] = None, **grammar_kwargs) -> Dict[str, Any]:
+        """Fit thresholds, classify every parent PBE, gate with spatial_pli / flow runs, and summarize marginal-vs-1D concurrency agreement.
+
+        ``per_event_context_marginals[i]`` is the (4, T) marginal of parent PBE ``i`` (rows in ``decoder_names`` order); ``parent_epochs_df``
+        rows (``start`` / ``stop``) align with it. When ``one_d_n_t_by_epoch[i]`` differs from T, the marginal is truncated to the shorter
+        length and ``bin_count_mismatch=True``.
+
+        Returns ``{'phenotypes_df', 'runs_df', 'thresholds', 'agreement'}``; ``phenotypes_df`` carries ``parent_epoch_start`` so it can be passed to
+        ``merge_pbe_traj_phenotypes_onto_fat_df(fat_df, {'ctxswitch': phenotypes_df})``.
+        """
+        names = [str(n) for n in decoder_names]
+        thresholds = cls.fit_session_thresholds(per_event_context_marginals, names, **(fit_kwargs or {}))
+        runs_by_method: Dict[str, pd.DataFrame] = {
+            TrajLikeMethod.spatial_pli.value: qualify_traj_runs(runs_from_spatial_subsequences_df(spatial_df, method=TrajLikeMethod.spatial_pli.value), quality_thresh=float(quality_thresh), min_bins=int(min_bins)),
+            TrajLikeMethod.flow.value: qualify_traj_runs(runs_from_flow_trajectories_df(flow_df, method=TrajLikeMethod.flow.value), quality_thresh=float(quality_thresh), min_bins=int(min_bins)),
+        }
+        runs_by_method_epoch: Dict[str, Dict[int, pd.DataFrame]] = {}
+        for a_method, a_runs in runs_by_method.items():
+            grouped: Dict[int, pd.DataFrame] = {}
+            if (a_runs is not None) and (len(a_runs) > 0) and ('epoch_idx' in a_runs.columns):
+                for ep_key, ep_df in a_runs.groupby(pd.to_numeric(a_runs['epoch_idx'], errors='coerce'), sort=True):
+                    if np.isfinite(ep_key):
+                        grouped[int(ep_key)] = ep_df
+                ## END for ep_key, ep_df in a_runs.groupby(...)...
+            runs_by_method_epoch[a_method] = grouped
+        ## END for a_method, a_runs in runs_by_method.items()...
+
+        has_parents = (parent_epochs_df is not None) and ('start' in parent_epochs_df.columns)
+        records: List[Dict[str, Any]] = []
+        run_frames: List[pd.DataFrame] = []
+        for ei, ctx in enumerate(per_event_context_marginals):
+            parent_start = float(parent_epochs_df['start'].iloc[ei]) if (has_parents and (ei < len(parent_epochs_df))) else np.nan
+            parent_stop = float(parent_epochs_df['stop'].iloc[ei]) if (has_parents and ('stop' in parent_epochs_df.columns) and (ei < len(parent_epochs_df))) else np.nan
+            ctx_arr = np.zeros((4, 0), dtype=float) if (ctx is None) else np.asarray(ctx, dtype=float)
+            if ctx_arr.ndim == 1:
+                ctx_arr = ctx_arr.reshape(-1, 1)
+            if (ctx_arr.shape[0] != 4) and (ctx_arr.shape[1] == 4):
+                ctx_arr = ctx_arr.T
+            mismatch = False
+            if (one_d_n_t_by_epoch is not None) and (ei < len(one_d_n_t_by_epoch)) and (one_d_n_t_by_epoch[ei] is not None):
+                n_1d = int(one_d_n_t_by_epoch[ei])
+                if n_1d != int(ctx_arr.shape[1]):
+                    mismatch = True
+                    ctx_arr = ctx_arr[:, :int(min(n_1d, int(ctx_arr.shape[1])))]
+            row, epoch_runs_df = cls.classify_epoch(ctx_arr, thresholds, names, **grammar_kwargs)
+            row = {'session_name': session_name, 'epoch_idx': int(ei), 'parent_epoch_start': parent_start, 'parent_epoch_stop': parent_stop, 'bin_count_mismatch': bool(mismatch), **row}
+            for a_method in runs_by_method_epoch.keys():
+                row = cls.gate_with_traj_runs(row, runs_by_method_epoch[a_method].get(int(ei), None), method=a_method, min_frac=float(traj_min_frac))
+            ## END for a_method in runs_by_method_epoch.keys()...
+            for lvl in ('track', 'dir'):
+                for k in ('th_hi', 'th_lo', 'fit_fallback'):
+                    row[f'fit_{lvl}_{k}'] = thresholds[lvl][k]
+                ## END for k in ('th_hi', 'th_lo', 'fit_fallback')...
+            ## END for lvl in ('track', 'dir')...
+            records.append(row)
+            if (epoch_runs_df is not None) and (len(epoch_runs_df) > 0):
+                epoch_runs_df = epoch_runs_df.copy()
+                epoch_runs_df.insert(0, 'parent_epoch_start', parent_start)
+                epoch_runs_df.insert(0, 'epoch_idx', int(ei))
+                epoch_runs_df.insert(0, 'session_name', session_name)
+                run_frames.append(epoch_runs_df)
+        ## END for ei, ctx in enumerate(per_event_context_marginals)...
+
+        phenotypes_df = pd.DataFrame.from_records(records)
+        runs_df = pd.concat(run_frames, axis='index', ignore_index=True) if (len(run_frames) > 0) else pd.DataFrame(columns=['session_name', 'epoch_idx', 'parent_epoch_start'] + cls.RUN_COLUMNS + ['level', 'symbol_label', 'track_run_idx'])
+        agreement: Dict[str, Any] = {}
+        if len(phenotypes_df) > 0:
+            for a_method in runs_by_method_epoch.keys():
+                agreement[a_method] = cls._agreement(phenotypes_df['track_has_edge_dwell'], phenotypes_df[f'{a_method}_1d_concurrent'])
+            ## END for a_method in runs_by_method_epoch.keys()...
+        return dict(phenotypes_df=phenotypes_df, runs_df=runs_df, thresholds=thresholds, agreement=agreement)
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['context', 'grammar', 'figure', 'dual-cmap', 'overlay', 'validation'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png', 'cls._share_series'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-10 14:20', related_items=['cls.compute_session'])
+    def save_overlay_png(cls, session_result: Dict[str, Any], per_event_context_marginals: Sequence[Optional[np.ndarray]], decoder_results: Dict[str, Any], decoder_names: Sequence[str], out_path, spatial_df: Optional[pd.DataFrame] = None, flow_df: Optional[pd.DataFrame] = None,
+                         traj_method: str = TrajLikeMethod.spatial_pli.value, min_bins: int = 3, quality_thresh: float = 0.0, px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
+                         t_delta: Optional[float] = None, parent_epoch_starts: Optional[np.ndarray] = None, pseudo2d_by_epoch: Optional[List[Optional[np.ndarray]]] = None, figsize_height: float = 27.0) -> Optional[str]:
+        """Full-timeline dual-cmap figure (Blues = ``traj_method`` runs per decoder) with three extra validation rows under the 4-context marginal.
+
+        Rows: track share ``P(Short)`` with fitted thresholds and per-run spans (Long / Short / mixed; crossfade hatched, edge dwell purple);
+        direction share ``P(RL | track)`` on committed track runs; phenotype strip per PBE (code, spatial_pli / flow traj-gate marks, concurrency
+        agreement ``M`` / ``1D`` / ``M+1D``). ConstA / crossfade / ConstB / edge-dwell brackets are outlined on the context row.
+        """
+        from matplotlib.patches import Rectangle
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        names = [str(n) for n in decoder_names]
+        thresholds = session_result.get('thresholds', {}) or {}
+        th_track = thresholds.get('track', {'th_hi': cls.DEFAULT_TH_HI, 'th_lo': cls.DEFAULT_TH_LO})
+        th_dir = thresholds.get('dir', {'th_hi': cls.DEFAULT_TH_HI, 'th_lo': cls.DEFAULT_TH_LO})
+        pheno_df = session_result.get('phenotypes_df', None)
+        runs_df = session_result.get('runs_df', None)
+        pheno_by_epoch: Dict[int, Dict[str, Any]] = {int(rec['epoch_idx']): rec for rec in pheno_df.to_dict('records')} if ((pheno_df is not None) and (len(pheno_df) > 0)) else {}
+        runs_by_epoch: Dict[int, pd.DataFrame] = {int(k): g for k, g in runs_df.groupby('epoch_idx', sort=True)} if ((runs_df is not None) and (len(runs_df) > 0)) else {}
+        series_by_epoch: Dict[int, Dict[str, np.ndarray]] = {}
+        for ei, ctx in enumerate(per_event_context_marginals):
+            if ctx is not None:
+                series_by_epoch[int(ei)] = cls._share_series(ctx, names)
+        ## END for ei, ctx in enumerate(per_event_context_marginals)...
+
+        ## Blues member mask = qualifying traj runs of the chosen method:
+        src_df = spatial_df if (str(traj_method) == TrajLikeMethod.spatial_pli.value) else flow_df
+        member_df: Optional[pd.DataFrame] = None
+        if (src_df is not None) and (len(src_df) > 0):
+            n_col = 'n_member_bins' if ('n_member_bins' in src_df.columns) else 'n_bins'
+            q_col = 'track_coverage_score' if ('track_coverage_score' in src_df.columns) else ('score' if ('score' in src_df.columns) else None)
+            keep = pd.to_numeric(src_df[n_col], errors='coerce').fillna(-1).ge(float(min_bins)) if (n_col in src_df.columns) else pd.Series(True, index=src_df.index)
+            if q_col is not None:
+                keep = keep & pd.to_numeric(src_df[q_col], errors='coerce').fillna(-np.inf).ge(float(quality_thresh))
+            member_df = src_df.loc[keep]
+
+        def _subfn_finite(v: Any) -> bool:
+            try:
+                return (v is not None) and bool(np.isfinite(float(v)))
+            except (TypeError, ValueError):
+                return False
+
+        def _subfn_phenotype_label(prow: Dict[str, Any]) -> str:
+            pheno = str(prow.get('track_phenotype', ''))
+            sym_short = {'A': 'L', 'B': 'S'}
+            a_s = sym_short.get(str(prow.get('track_constA_symbol')), '?')
+            b_s = sym_short.get(str(prow.get('track_constB_symbol')), '?')
+            if pheno == ContextSwitchPhenotype.solo.value:
+                code = f'SOLO {a_s}' + (' d' if int(prow.get('dir_n_switches_total', 0) or 0) > 0 else '')
+            elif pheno == ContextSwitchPhenotype.multiplex_switch.value:
+                code = f'MUX {a_s}>{b_s}'
+            elif pheno == ContextSwitchPhenotype.multiplex_crossfade.value:
+                xf_w = prow.get('track_crossfade_width_bins', np.nan)
+                code = f'MUX {a_s}>{b_s} xf{int(xf_w) if _subfn_finite(xf_w) else "?"}'
+            elif pheno == ContextSwitchPhenotype.multi_switch.value:
+                code = f"MULTI n{int(prow.get('track_n_switches', 0) or 0)}"
+            else:
+                code = cls.PHENOTYPE_CODES.get(pheno, pheno)
+            gates = ('S+' if bool(prow.get(f'{TrajLikeMethod.spatial_pli.value}_traj_gate_pass', False)) else 'S-') + ('F+' if bool(prow.get(f'{TrajLikeMethod.flow.value}_traj_gate_pass', False)) else 'F-')
+            marg_conc = bool(prow.get('track_has_edge_dwell', False))
+            one_d_conc = bool(prow.get(f'{TrajLikeMethod.spatial_pli.value}_1d_concurrent', False)) or bool(prow.get(f'{TrajLikeMethod.flow.value}_1d_concurrent', False))
+            conc = 'M+1D' if (marg_conc and one_d_conc) else ('M' if marg_conc else ('1D' if one_d_conc else ''))
+            return f'{code} | {gates}' + (f' | {conc}' if conc else '')
+
+        def _subfn_draw_extra_rows(extra_axes, ax_marg, col0: int, col1: int, epoch_idxs: List[int], epoch_col0s: List[int], epoch_col1s: List[int], is_first_chunk: bool, is_last_chunk: bool) -> None:
+            ax_track, ax_dir, ax_pheno = extra_axes[0], extra_axes[1], extra_axes[2]
+            for ax in (ax_track, ax_dir, ax_pheno):
+                ax.set_facecolor('white')
+                ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            ## END for ax in (ax_track, ax_dir, ax_pheno)...
+
+            for ax, th in ((ax_track, th_track), (ax_dir, th_dir)):
+                ax.set_ylim(0.0, 1.0)
+                for y_v, ls in ((float(th['th_hi']), '--'), (1.0 - float(th['th_hi']), '--'), (float(th['th_lo']), ':'), (1.0 - float(th['th_lo']), ':')):
+                    ax.axhline(y_v, color='#555555', linewidth=0.6, linestyle=ls, zorder=3.0)
+                ## END for y_v, ls in (...)...
+                ax.axhline(0.5, color='#999999', linewidth=0.4, zorder=3.0)
+            ## END for ax, th in ((ax_track, th_track), (ax_dir, th_dir))...
+
+            ax_pheno.set_ylim(0.0, 1.0)
+            for ei, ec0, ec1 in zip(epoch_idxs, epoch_col0s, epoch_col1s):
+                if (ec1 <= col0) or (ec0 >= col1):
+                    continue
+                x_off = float(ec0 - col0)
+                width = int(ec1 - ec0)
+                prow = pheno_by_epoch.get(int(ei), None)
+                ep_runs = runs_by_epoch.get(int(ei), None)
+                series = series_by_epoch.get(int(ei), None)
+                committed_track = np.full((width,), '', dtype=object)
+                if ep_runs is not None:
+                    for _, run in ep_runs.iterrows():
+                        sb, eb = int(run['start_bin']), int(run['end_bin'])
+                        if sb >= width:
+                            continue
+                        eb = min(eb, width - 1)
+                        sym = str(run['symbol'])
+                        is_track = (str(run['level']) == 'track')
+                        ax = ax_track if is_track else ax_dir
+                        color = (cls.TRACK_SYMBOL_COLORS if is_track else cls.DIR_SYMBOL_COLORS).get(sym, '#bdbdbd')
+                        hatch = None
+                        if is_track and (sym in ('A', 'B')):
+                            committed_track[sb:eb + 1] = 'Long' if (sym == 'A') else 'Short'
+                        if is_track and (sym == 'X') and (prow is not None):
+                            if bool(prow.get('track_has_edge_dwell', False)) and _subfn_finite(prow.get('track_edge_dwell_start_bin')) and (sb == int(prow['track_edge_dwell_start_bin'])):
+                                color = cls.EDGE_DWELL_COLOR
+                            elif (str(prow.get('track_phenotype')) == ContextSwitchPhenotype.multiplex_crossfade.value) and _subfn_finite(prow.get('track_constA_end_bin')) and (sb == int(prow['track_constA_end_bin']) + 1):
+                                hatch = '////'
+                        ax.axvspan(x_off + sb, x_off + eb + 1, facecolor=color, alpha=0.35, hatch=hatch, edgecolor='#666666' if hatch else 'none', linewidth=0.0, zorder=1.0)
+                    ## END for _, run in ep_runs.iterrows()...
+
+                if series is not None:
+                    r_tr = np.asarray(series['r_track'], dtype=float)[:width]
+                    if len(r_tr) > 0:
+                        xs = x_off + np.arange(len(r_tr) + 1, dtype=float)
+                        ax_track.step(xs, np.append(r_tr, r_tr[-1]), where='post', color='black', linewidth=0.8, zorder=5.0)
+                        d_long = np.asarray(series['d_long'], dtype=float)[:len(r_tr)]
+                        d_short = np.asarray(series['d_short'], dtype=float)[:len(r_tr)]
+                        ct = committed_track[:len(r_tr)]
+                        d_comb = np.where(ct == 'Long', d_long, np.where(ct == 'Short', d_short, np.nan))
+                        ax_dir.step(xs, np.append(d_comb, d_comb[-1]), where='post', color='black', linewidth=0.8, zorder=5.0)
+                if prow is not None:
+                    pheno = str(prow.get('track_phenotype', ''))
+                    ax_pheno.axvspan(x_off, x_off + width, facecolor=cls.PHENOTYPE_COLORS.get(pheno, '#e0e0e0'), alpha=0.85, edgecolor='white', linewidth=0.6, zorder=1.0)
+                    ax_pheno.text(x_off + 0.5 * width, 0.5, _subfn_phenotype_label(prow), rotation=90, ha='center', va='center', fontsize=5.5, color='black', clip_on=True, zorder=5.0)
+                    if ax_marg is not None:
+                        for prefix in ('constA', 'constB'):
+                            s_v, e_v, sym_v = prow.get(f'track_{prefix}_start_bin'), prow.get(f'track_{prefix}_end_bin'), str(prow.get(f'track_{prefix}_symbol'))
+                            if _subfn_finite(s_v) and _subfn_finite(e_v):
+                                ax_marg.add_patch(Rectangle((x_off + float(s_v), 0.04), float(e_v) - float(s_v) + 1.0, 3.92, fill=False, edgecolor=cls.TRACK_SYMBOL_COLORS.get(sym_v, '#bdbdbd'), linewidth=1.4, zorder=30.0))
+                        ## END for prefix in ('constA', 'constB')...
+                        gap_v = prow.get('track_transition_gap_bins')
+                        if _subfn_finite(gap_v) and (int(gap_v) > 0) and _subfn_finite(prow.get('track_constA_end_bin')):
+                            xf_s = float(prow['track_constA_end_bin']) + 1.0
+                            ax_marg.add_patch(Rectangle((x_off + xf_s, 0.04), float(gap_v), 3.92, fill=False, hatch='////', edgecolor='#ff006e', linewidth=0.8, zorder=31.0))
+                        if bool(prow.get('track_has_edge_dwell', False)) and _subfn_finite(prow.get('track_edge_dwell_start_bin')):
+                            dw_s, dw_e = float(prow['track_edge_dwell_start_bin']), float(prow['track_edge_dwell_end_bin'])
+                            ax_marg.add_patch(Rectangle((x_off + dw_s, 0.04), dw_e - dw_s + 1.0, 3.92, fill=False, edgecolor=cls.EDGE_DWELL_COLOR, linewidth=1.6, linestyle='--', zorder=32.0))
+            ## END for ei, ec0, ec1 in zip(epoch_idxs, epoch_col0s, epoch_col1s)...
+
+            SpatialSubsequenceExtraction._style_export_chunk_axis(ax_track, is_first_chunk, is_last_chunk, ylabel='Track share\nP(Short)')
+            SpatialSubsequenceExtraction._style_export_chunk_axis(ax_dir, is_first_chunk, is_last_chunk, ylabel='Dir share\nP(RL | track)')
+            SpatialSubsequenceExtraction._style_export_chunk_axis(ax_pheno, is_first_chunk, is_last_chunk, ylabel='Phenotype', show_yticklabels=False)
+            ax_pheno.set_yticks([])
+
+        title = (f'Context-switch grammar overlay (Blues={traj_method} traj run, Reds=remainder; '
+                 f"track th_hi/lo={float(th_track['th_hi']):.2f}/{float(th_track['th_lo']):.2f}, dir th_hi/lo={float(th_dir['th_hi']):.2f}/{float(th_dir['th_lo']):.2f}; "
+                 'orange=Long, teal=Short, purple=edge dwell, hatched=crossfade)')
+        return SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=member_df, decoder_results=decoder_results, decoder_names=names, out_path=out_path, px_per_bin=int(px_per_bin), gap_bins=int(gap_bins), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi),
+                                                                             cmap_member='Blues', cmap_remainder='Reds', per_decoder_member_mask=True, title=title, t_delta=t_delta, parent_epoch_starts=parent_epoch_starts,
+                                                                             pseudo2d_by_epoch=pseudo2d_by_epoch, context_marginals_by_epoch=list(per_event_context_marginals), figsize_height=float(figsize_height),
+                                                                             extra_row_ratios=[1.0, 0.8, 1.6], extra_rows_draw_fn=_subfn_draw_extra_rows)

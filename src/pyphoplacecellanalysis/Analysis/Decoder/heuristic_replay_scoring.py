@@ -2600,12 +2600,21 @@ class SpatialSubsequenceExtraction:
     DEFAULT_SUBSEQUENCE_PARAMS: ClassVar[Dict[str, Any]] = dict(w_sharpness=0.4, w_locality=0.6, position_like_score_cutoff=0.55, sigma_tolerated_track_length_percent=0.20, noise_threshold_percent=0.02,
         same_thresh_cm=10.7, max_jump_distance_cm=60.0, max_ignore_bins=2, max_stationary_bins=4, min_moving_bins=3, max_bridge_bins=2)
     ## Per-bin reason codes recorded in `debug['reason_by_decoder']` (first failure wins):
-    BIN_REASON_DESCRIPTIONS: ClassVar[Dict[str, str]] = {'pli': 'PLI score below gate (or empty column)', 'stat': 'stationary run > max_stationary_bins', 'short': 'run shorter than min_moving_bins', 'trv': 'run travel <= same_thresh_cm', 'intr': 'bridged hole/intrusion inside kept run', 'kept': 'member of a kept run'}
+    BIN_REASON_DESCRIPTIONS: ClassVar[Dict[str, str]] = {'pli': 'PLI score below gate (or empty column)', 'stat': 'stationary run > max_stationary_bins (v1) / longer than max_stationary_duration_s (v2)', 'short': 'run shorter than min_moving_bins', 'trv': 'run travel <= same_thresh_cm', 'intr': 'bridged hole/intrusion inside kept run', 'kept': 'member of a kept run',
+        'spk': 'too few spikes / active cells in bin (v2)', 'mass': 'decoder mass share of the pseudo2D posterior below min_mass_share (v2)', 'flick': 'short intrusion off the local path, outside any kept run (v2)', 'dur': 'run shorter than min_duration_s (v2)', 'disp': 'run net displacement < min_displacement_cm (v2)', 'fit': 'run |linear-fit R| < min_abs_linear_fit_r (v2)'}
+    ## `algorithm='v2'` output adds these columns after the v1 ones:
+    SPATIAL_SUBSEQUENCE_COLUMNS_V2: ClassVar[List[str]] = SPATIAL_SUBSEQUENCE_COLUMNS + ['displacement_cm', 'duration_s', 'linear_fit_r', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant', 'algorithm']
+    ## `algorithm='v2'` defaults (v1 keys kept so shared controls work; `max_stationary_bins` is unused by v2, which uses `max_stationary_duration_s`):
+    DEFAULT_SUBSEQUENCE_PARAMS_V2: ClassVar[Dict[str, Any]] = dict(DEFAULT_SUBSEQUENCE_PARAMS,
+        min_spikes_per_bin=2, min_active_cells_per_bin=2, min_mass_share=0.2,
+        max_speed_cm_per_s=2400.0, max_stationary_duration_s=0.1,
+        min_displacement_cm=25.0, min_duration_s=0.06, min_abs_linear_fit_r=0.5,
+        min_joint_overlap_frac=0.5, redundant_map_corr=0.8)
 
 
     @classmethod
-    def _empty_spatial_df(cls) -> pd.DataFrame:
-        return pd.DataFrame(columns=cls.SPATIAL_SUBSEQUENCE_COLUMNS)
+    def _empty_spatial_df(cls, algorithm: str = 'v1') -> pd.DataFrame:
+        return pd.DataFrame(columns=(cls.SPATIAL_SUBSEQUENCE_COLUMNS_V2 if str(algorithm) == 'v2' else cls.SPATIAL_SUBSEQUENCE_COLUMNS))
 
 
     @classmethod
@@ -2831,6 +2840,456 @@ class SpatialSubsequenceExtraction:
         return groups
 
 
+    # ==================================================================================================================================================================================================================================================================================== #
+    # v2 (`algorithm='v2'`) per-decoder steps — see docs/2026-12-10-spatial-subsequence-extraction-evaluation.md (option A). Does not use `SubsequencesPartitioningResult`.                                                                                                              #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    @classmethod
+    def _v2_evidence_gate(cls, n_t: int, spike_counts: Optional[NDArray], mass_share: Optional[NDArray], min_spikes_per_bin: float, min_active_cells_per_bin: float, min_mass_share: float) -> Tuple[NDArray, NDArray, Dict[str, NDArray]]:
+        """Per-bin ``(passes_spike_gate, passes_mass_gate, evidence)``.
+
+        ``spike_counts`` is ``(n_neurons, n_t)``; ``mass_share`` is ``(n_t,)``. A missing or mis-shaped input (clusterless decoders, no pseudo2D) passes its gate, as does a NaN bin.
+        """
+        total_spikes = np.full((int(n_t),), np.nan, dtype=float)
+        active_cells = np.full((int(n_t),), np.nan, dtype=float)
+        share = np.full((int(n_t),), np.nan, dtype=float)
+        if spike_counts is not None:
+            try:
+                counts = np.asarray(spike_counts, dtype=float)
+            except (TypeError, ValueError):
+                counts = None
+            if (counts is not None) and (counts.ndim == 2) and (int(counts.shape[1]) == int(n_t)):
+                total_spikes = np.nansum(counts, axis=0)
+                active_cells = np.sum(counts > 0, axis=0).astype(float)
+        if mass_share is not None:
+            share_arr = np.asarray(mass_share, dtype=float).reshape(-1)
+            if int(len(share_arr)) == int(n_t):
+                share = share_arr
+        fails_spk = np.isfinite(total_spikes) & ((total_spikes < float(min_spikes_per_bin)) | (active_cells < float(min_active_cells_per_bin)))
+        fails_mass = np.isfinite(share) & (share < float(min_mass_share))
+        return (~fails_spk), (~fails_mass), {'total_spikes': total_spikes, 'active_cells': active_cells, 'mass_share': share}
+
+
+    @classmethod
+    def _v2_find_intrusions(cls, x_vals: NDArray, t_vals: NDArray, same_thresh_cm: float, max_ignore_bins: int, n_flank_bins: int = 3) -> NDArray:
+        """Bool mask over the finite bins of one bridged segment.
+
+        An interior run of ``<= max_ignore_bins`` bins is an intrusion when a line fit to up to ``n_flank_bins`` clean bins on each side fits those flanks within ``same_thresh_cm``
+        while every run bin sits farther than ``same_thresh_cm`` from it. Segment-edge bins are never intrusions (jump/monotone splits handle them).
+        """
+        x_vals = np.asarray(x_vals, dtype=float)
+        t_vals = np.asarray(t_vals, dtype=float)
+        n = int(len(x_vals))
+        is_intr = np.zeros((n,), dtype=bool)
+        thresh = float(same_thresh_cm)
+        for run_len in range(1, int(max_ignore_bins) + 1):
+            for a in range(1, n - run_len):
+                b = int(a + run_len - 1)
+                if np.any(is_intr[a:b + 1]):
+                    continue
+                left = [k for k in range(a - 1, -1, -1) if not is_intr[k]][:int(n_flank_bins)]
+                right = [k for k in range(b + 1, n) if not is_intr[k]][:int(n_flank_bins)]
+                if (len(left) < 1) or (len(right) < 1):
+                    continue
+                flank = np.asarray(sorted(left + right), dtype=int)
+                slope, intercept = np.polyfit(t_vals[flank], x_vals[flank], 1)
+                flank_resid = np.abs(x_vals[flank] - (slope * t_vals[flank] + intercept))
+                run_resid = np.abs(x_vals[a:b + 1] - (slope * t_vals[a:b + 1] + intercept))
+                if (float(np.max(flank_resid)) <= thresh) and (float(np.min(run_resid)) > thresh):
+                    is_intr[a:b + 1] = True
+            ## END for a in range(1, n - run_len)...
+
+        ## END for run_len in range(1, int(max_ignore_bins) + 1)...
+
+        return is_intr
+
+
+    @classmethod
+    def _v2_split_on_jumps(cls, idx: NDArray, x_vals: NDArray, t_vals: NDArray, max_jump_distance_cm: float, max_speed_cm_per_s: float, jump_splits_out: Optional[List[Tuple[int, float]]] = None) -> List[NDArray]:
+        """Split absolute bin indices ``idx`` wherever the step to the next finite bin exceeds ``max_jump_distance_cm`` or implies a speed above ``max_speed_cm_per_s`` (``t_vals`` in seconds, so bridged holes use their real ``dt``)."""
+        idx = np.asarray(idx, dtype=int)
+        n = int(len(idx))
+        if n < 2:
+            return [idx]
+        dx = np.diff(np.asarray(x_vals, dtype=float))
+        dt = np.diff(np.asarray(t_vals, dtype=float))
+        with np.errstate(divide='ignore', invalid='ignore'):
+            speed = np.where(dt > 0.0, np.abs(dx) / np.where(dt > 0.0, dt, 1.0), np.inf)
+        break_k = np.flatnonzero((np.abs(dx) > float(max_jump_distance_cm)) | (speed > float(max_speed_cm_per_s)))
+        if jump_splits_out is not None:
+            for k in break_k:
+                jump_splits_out.append((int(idx[k + 1]), float(dx[k])))
+            ## END for k in break_k...
+        return [piece for piece in np.split(idx, break_k + 1) if len(piece) > 0]
+
+
+    @classmethod
+    def _v2_split_monotone(cls, x_vals: NDArray, same_thresh_cm: float) -> List[Tuple[NDArray, int]]:
+        """Hysteresis direction split. Returns ``(local_indices, direction)`` pieces covering ``x_vals`` in order.
+
+        Direction is undecided until the range from the piece start exceeds ``same_thresh_cm``; the run then starts at the opposite extremum (earlier bins become a direction-0 piece).
+        The run ends at its running extremum once the path retreats more than ``same_thresh_cm`` from it. Direction-0 pieces never moved more than ``same_thresh_cm``.
+        """
+        x_vals = np.asarray(x_vals, dtype=float)
+        n = int(len(x_vals))
+        thresh = float(same_thresh_cm)
+        pieces: List[Tuple[NDArray, int]] = []
+        start = 0
+        while start < n:
+            direction = 0
+            run_start = int(start)
+            ext_k = int(start)
+            next_start = int(n)
+            for k in range(start + 1, n):
+                if direction == 0:
+                    seg = x_vals[start:k + 1]
+                    if (float(np.max(seg)) - float(np.min(seg))) <= thresh:
+                        continue
+                    direction = 1 if (float(x_vals[k]) >= float(np.max(seg))) else -1
+                    run_start = int(start + (int(np.argmin(seg)) if direction > 0 else int(np.argmax(seg))))
+                    ext_k = int(k)
+                    continue
+                if direction * (float(x_vals[k]) - float(x_vals[ext_k])) >= 0.0:
+                    ext_k = int(k)
+                elif direction * (float(x_vals[ext_k]) - float(x_vals[k])) > thresh:
+                    next_start = int(ext_k + 1)
+                    break
+            ## END for k in range(start + 1, n)...
+
+            if direction == 0:
+                pieces.append((np.arange(start, n), 0))
+                break
+            if run_start > start:
+                pieces.append((np.arange(start, run_start), 0))
+            stop = int(ext_k + 1) if (next_start < n) else int(n)
+            pieces.append((np.arange(run_start, stop), int(direction)))
+            start = int(next_start)
+        ## END while start < n...
+
+        return pieces
+
+
+    @classmethod
+    def _v2_stationary_mask(cls, x_vals: NDArray, bin_start_t: NDArray, bin_stop_t: NDArray, same_thresh_cm: float, max_stationary_duration_s: float) -> NDArray:
+        """Bool mask of maximal stretches whose position range stays ``<= same_thresh_cm`` for longer than ``max_stationary_duration_s``.
+
+        Duration is measured on bin edges, so bridged holes inside the stretch count toward it (0.1 s at 25 ms bins matches v1's ``max_stationary_bins=4``).
+        """
+        x_vals = np.asarray(x_vals, dtype=float)
+        n = int(len(x_vals))
+        mask = np.zeros((n,), dtype=bool)
+        thresh = float(same_thresh_cm)
+        i = 0
+        while i < n:
+            lo = hi = float(x_vals[i])
+            j = int(i)
+            while (j + 1) < n:
+                lo_next = min(lo, float(x_vals[j + 1]))
+                hi_next = max(hi, float(x_vals[j + 1]))
+                if (hi_next - lo_next) > thresh:
+                    break
+                lo, hi, j = lo_next, hi_next, int(j + 1)
+            ## END while (j + 1) < n...
+
+            if (float(bin_stop_t[j]) - float(bin_start_t[i])) > (float(max_stationary_duration_s) + 1e-9):
+                mask[i:j + 1] = True
+                i = int(j + 1)
+            else:
+                i += 1
+        ## END while i < n...
+
+        return mask
+
+
+    @classmethod
+    def _v2_runs_for_decoder(cls, decoder_name: str, gated_map: NDArray, x_edges: NDArray, time_edges: NDArray, time_centers: NDArray, parent_epoch_stop: float, params: Dict[str, Any], decoder_track_length: Optional[float], evidence: Dict[str, NDArray],
+        reason_out: Optional[NDArray] = None, jump_splits_out: Optional[List[Tuple[int, float]]] = None) -> Tuple[List[Dict[str, Any]], NDArray, NDArray, NDArray]:
+        """v2 per-decoder pass on an evidence-gated MAP: bridge holes -> intrusions -> jump/speed breaks -> monotone split -> stationary trim -> run gates.
+
+        Returns ``(runs, intrusion, stationary, flick)`` with bool masks of length ``n_t``: ``intrusion`` is True on holes and intrusions inside kept runs (same meaning as v1),
+        ``stationary`` on trimmed dwell bins, ``flick`` on detected intrusions outside any kept run. ``reason_out`` gets ``'short'``/``'stat'``/``'dur'``/``'disp'``/``'fit'``/``'flick'``/``'intr'``/``'kept'``.
+        """
+        gated_map = np.asarray(gated_map, dtype=float)
+        n_t = int(len(gated_map))
+        intrusion = np.zeros((n_t,), dtype=bool)
+        stationary = np.zeros((n_t,), dtype=bool)
+        flick = np.zeros((n_t,), dtype=bool)
+        runs: List[Dict[str, Any]] = []
+        thresh = float(params['same_thresh_cm'])
+        x_edges_arr = np.asarray(x_edges, dtype=float).reshape(-1)
+        if (decoder_track_length is not None) and np.isfinite(float(decoder_track_length)) and (float(decoder_track_length) > 0.0):
+            track_len = float(decoder_track_length)
+        else:
+            track_len = float(x_edges_arr[-1] - x_edges_arr[0]) if (len(x_edges_arr) >= 2) else np.nan
+        stop_clip = float(parent_epoch_stop) if np.isfinite(parent_epoch_stop) else np.inf
+
+        def _subfn_set_reason(abs_bins: NDArray, code: str):
+            if (reason_out is not None) and (len(abs_bins) > 0):
+                reason_out[np.asarray(abs_bins, dtype=int)] = code
+
+        def _subfn_nanmean(vals: NDArray) -> float:
+            vals = np.asarray(vals, dtype=float)
+            return float(np.nanmean(vals)) if np.any(np.isfinite(vals)) else np.nan
+
+        def _subfn_evaluate_run(run_idx: NDArray, direction: int):
+            x = gated_map[run_idx]
+            t = time_centers[run_idx]
+            start_bin, end_bin = int(run_idx[0]), int(run_idx[-1])
+            start_t = float(time_edges[start_bin])
+            end_t = float(min(float(time_edges[end_bin + 1]), stop_clip))
+            duration = float(end_t - start_t)
+            displacement = float(abs(float(x[-1]) - float(x[0])))
+            linear_fit_r = 0.0
+            if (len(x) >= 2) and (float(np.std(x)) > 0.0) and (float(np.std(t)) > 0.0):
+                linear_fit_r = float(np.corrcoef(t, x)[0, 1])
+            if len(run_idx) < int(params['min_moving_bins']):
+                code = 'short'
+            elif duration < (float(params['min_duration_s']) - 1e-9):
+                code = 'dur'
+            elif displacement < float(params['min_displacement_cm']):
+                code = 'disp'
+            elif abs(linear_fit_r) < float(params['min_abs_linear_fit_r']):
+                code = 'fit'
+            else:
+                code = 'kept'
+            if code != 'kept':
+                _subfn_set_reason(run_idx, code)
+                return
+            span = np.arange(start_bin, end_bin + 1)
+            non_member = span[~np.isin(span, run_idx)]
+            intrusion[non_member] = True
+            flick[non_member] = False
+            _subfn_set_reason(non_member, 'intr')
+            _subfn_set_reason(run_idx, 'kept')
+            if direction == 0:
+                direction = 1 if (float(x[-1]) >= float(x[0])) else -1
+            runs.append({
+                'decoder_name': str(decoder_name),
+                'start_bin': start_bin,
+                'end_bin': end_bin,
+                'start_t': start_t,
+                'end_t': end_t,
+                'direction': int(direction),
+                'n_member_bins': int(len(run_idx)),
+                'n_intrusion_bins': int(len(non_member)),
+                'total_distance_traveled': float(np.sum(np.abs(np.diff(x)))),
+                'track_coverage_score': (float(np.max(x) - np.min(x)) / track_len) if (np.isfinite(track_len) and (track_len > 0.0)) else np.nan,
+                'displacement_cm': displacement,
+                'duration_s': duration,
+                'linear_fit_r': linear_fit_r,
+                'mean_mass_share': _subfn_nanmean(evidence['mass_share'][run_idx]),
+                'mean_active_cells': _subfn_nanmean(evidence['active_cells'][run_idx]),
+                '_member_bins': np.asarray(run_idx, dtype=int),
+                '_member_x': np.asarray(x, dtype=float),
+            })
+
+        for seg_start, seg_end in cls._finite_segments(gated_map, max_bridge_bins=int(params['max_bridge_bins'])):
+            seg_idx = int(seg_start) + np.flatnonzero(np.isfinite(gated_map[seg_start:seg_end]))
+            if len(seg_idx) < 1:
+                continue
+            ## Finite bins default to 'short' until a step or gate claims them:
+            _subfn_set_reason(seg_idx, 'short')
+            is_intr = cls._v2_find_intrusions(gated_map[seg_idx], time_centers[seg_idx], same_thresh_cm=thresh, max_ignore_bins=int(params['max_ignore_bins']))
+            flick[seg_idx[is_intr]] = True
+            _subfn_set_reason(seg_idx[is_intr], 'flick')
+            clean_idx = seg_idx[~is_intr]
+            for jump_piece in cls._v2_split_on_jumps(clean_idx, gated_map[clean_idx], time_centers[clean_idx], max_jump_distance_cm=float(params['max_jump_distance_cm']), max_speed_cm_per_s=float(params['max_speed_cm_per_s']), jump_splits_out=jump_splits_out):
+                for mono_local, direction in cls._v2_split_monotone(gated_map[jump_piece], same_thresh_cm=thresh):
+                    mono_idx = jump_piece[mono_local]
+                    if len(mono_idx) < 1:
+                        continue
+                    is_stat = cls._v2_stationary_mask(gated_map[mono_idx], time_edges[mono_idx], time_edges[mono_idx + 1], same_thresh_cm=thresh, max_stationary_duration_s=float(params['max_stationary_duration_s']))
+                    stationary[mono_idx[is_stat]] = True
+                    _subfn_set_reason(mono_idx[is_stat], 'stat')
+                    keep_local = np.flatnonzero(~is_stat)
+                    if len(keep_local) < 1:
+                        continue
+                    for run_local in np.split(keep_local, np.flatnonzero(np.diff(keep_local) > 1) + 1):
+                        _subfn_evaluate_run(mono_idx[run_local], int(direction))
+                    ## END for run_local in np.split(...)...
+
+                ## END for mono_local, direction in cls._v2_split_monotone(...)...
+
+            ## END for jump_piece in cls._v2_split_on_jumps(...)...
+
+        ## END for seg_start, seg_end in cls._finite_segments(...)...
+
+        return runs, intrusion, stationary, flick
+
+
+    @classmethod
+    def _v2_joint_group_runs(cls, runs: List[Dict[str, Any]], min_joint_overlap_frac: float, redundant_map_corr: float) -> List[Tuple[List[Dict[str, Any]], int]]:
+        """Greedy cliques, longest run first: a run joins a group only if its decoder is new to the group and it overlaps every member by ``>= min_joint_overlap_frac`` of the longer duration.
+
+        Returns ``(members sorted by start, n_nonredundant)`` per group, groups in chronological order. A member is redundant when its MAP over member bins shared with an
+        already-counted member correlates ``>= redundant_map_corr`` (same content decoded by decoders that share cells).
+        """
+        if len(runs) < 1:
+            return []
+
+        def _subfn_duration(r: Dict[str, Any]) -> float:
+            return float(r['end_t']) - float(r['start_t'])
+
+        def _subfn_overlaps(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+            overlap = min(float(a['end_t']), float(b['end_t'])) - max(float(a['start_t']), float(b['start_t']))
+            longer = max(_subfn_duration(a), _subfn_duration(b))
+            return (longer > 0.0) and (overlap >= ((float(min_joint_overlap_frac) * longer) - 1e-12))
+
+        def _subfn_is_redundant(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+            shared, a_i, b_i = np.intersect1d(a['_member_bins'], b['_member_bins'], return_indices=True)
+            if len(shared) < 3:
+                return False
+            xa = np.asarray(a['_member_x'], dtype=float)[a_i]
+            xb = np.asarray(b['_member_x'], dtype=float)[b_i]
+            if (float(np.std(xa)) <= 0.0) or (float(np.std(xb)) <= 0.0):
+                return False
+            return bool(float(np.corrcoef(xa, xb)[0, 1]) >= float(redundant_map_corr))
+
+        ordered = sorted(range(len(runs)), key=lambda i: (-_subfn_duration(runs[i]), float(runs[i]['start_t']), str(runs[i]['decoder_name'])))
+        assigned = np.zeros((len(runs),), dtype=bool)
+        groups: List[Tuple[List[Dict[str, Any]], int]] = []
+        for seed_i in ordered:
+            if assigned[seed_i]:
+                continue
+            members = [int(seed_i)]
+            assigned[seed_i] = True
+            for cand_i in ordered:
+                if assigned[cand_i]:
+                    continue
+                cand = runs[cand_i]
+                if any(str(runs[m]['decoder_name']) == str(cand['decoder_name']) for m in members):
+                    continue
+                if all(_subfn_overlaps(runs[m], cand) for m in members):
+                    members.append(int(cand_i))
+                    assigned[cand_i] = True
+            ## END for cand_i in ordered...
+
+            counted: List[int] = []
+            for m in members:
+                if not any(_subfn_is_redundant(runs[m], runs[c]) for c in counted):
+                    counted.append(int(m))
+            ## END for m in members...
+
+            member_runs = sorted([runs[m] for m in members], key=lambda r: (int(r['start_bin']), str(r['decoder_name'])))
+            groups.append((member_runs, int(len(counted))))
+        ## END for seed_i in ordered...
+
+        groups.sort(key=lambda g: (min(float(r['start_t']) for r in g[0]), min(int(r['start_bin']) for r in g[0])))
+        return groups
+
+
+    @classmethod
+    def _extract_spatial_subsequences_v2(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], edges: NDArray, centers: NDArray, parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int,
+        position_like_score_cutoff: float, pli_score_stack_fn: Callable, params: Dict[str, Any], decoder_track_length_by_decoder: Optional[Dict[str, float]] = None,
+        spike_count_by_decoder: Optional[Dict[str, NDArray]] = None, mass_share_by_decoder: Optional[Dict[str, NDArray]] = None, return_debug: bool = False) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
+        """``algorithm='v2'`` body of ``extract_spatial_subsequences`` (``params`` = resolved ``DEFAULT_SUBSEQUENCE_PARAMS_V2``). Output columns are ``SPATIAL_SUBSEQUENCE_COLUMNS_V2``; debug keys match v1 plus ``evidence_by_decoder``."""
+        decoder_names = [str(name) for name in posterior_by_decoder.keys()]
+        n_t = int(len(edges) - 1)
+        score_by_decoder: Dict[str, NDArray] = {}
+        raw_map_by_decoder: Dict[str, NDArray] = {}
+        gated_by_decoder: Dict[str, NDArray] = {}
+        stationary_by_decoder: Dict[str, NDArray] = {}
+        intrusion_by_decoder: Dict[str, NDArray] = {}
+        sharpness_by_decoder: Dict[str, NDArray] = {}
+        locality_by_decoder: Dict[str, NDArray] = {}
+        reason_by_decoder: Dict[str, NDArray] = {}
+        jump_splits_by_decoder: Dict[str, List[Tuple[int, float]]] = {}
+        evidence_by_decoder: Dict[str, Dict[str, NDArray]] = {}
+        runs: List[Dict[str, Any]] = []
+        for decoder_name in decoder_names:
+            posterior = np.asarray(posterior_by_decoder[decoder_name], dtype=float)
+            x_edges = x_edges_by_decoder[decoder_name]
+            scored = pli_score_stack_fn(posterior, x_edges, w_sharpness=float(params['w_sharpness']), w_locality=float(params['w_locality']), noise_threshold_percent=float(params['noise_threshold_percent']), sigma_tolerated_track_length_percent=params['sigma_tolerated_track_length_percent'])
+            score = np.asarray(scored['score'], dtype=float).reshape(-1)
+            raw_map = np.asarray(scored['map_cm'], dtype=float).reshape(-1)
+            is_pl = np.isfinite(score) & np.isfinite(raw_map) & (score >= float(position_like_score_cutoff))
+            spk = spike_count_by_decoder.get(decoder_name, None) if (spike_count_by_decoder is not None) else None
+            mass = mass_share_by_decoder.get(decoder_name, None) if (mass_share_by_decoder is not None) else None
+            passes_spk, passes_mass, evidence = cls._v2_evidence_gate(n_t, spk, mass, min_spikes_per_bin=float(params['min_spikes_per_bin']), min_active_cells_per_bin=float(params['min_active_cells_per_bin']), min_mass_share=float(params['min_mass_share']))
+            reason = np.full((n_t,), 'pli', dtype=object)
+            reason[is_pl & (~passes_spk)] = 'spk'
+            reason[is_pl & passes_spk & (~passes_mass)] = 'mass'
+            gated = raw_map.copy()
+            gated[~(is_pl & passes_spk & passes_mass)] = np.nan
+            track_len = None
+            if (decoder_track_length_by_decoder is not None) and (decoder_name in decoder_track_length_by_decoder):
+                track_len = decoder_track_length_by_decoder[decoder_name]
+            jump_splits: List[Tuple[int, float]] = []
+            dec_runs, intrusion, stationary, flick = cls._v2_runs_for_decoder(decoder_name, gated, x_edges, edges, centers, parent_epoch_stop=float(parent_epoch_stop), params=params, decoder_track_length=track_len, evidence=evidence, reason_out=reason, jump_splits_out=jump_splits)
+            gated_debug = gated.copy()
+            gated_debug[stationary | flick | intrusion] = np.nan
+            score_by_decoder[decoder_name] = score
+            raw_map_by_decoder[decoder_name] = raw_map
+            gated_by_decoder[decoder_name] = gated_debug
+            stationary_by_decoder[decoder_name] = stationary
+            intrusion_by_decoder[decoder_name] = intrusion
+            sharpness_by_decoder[decoder_name] = np.asarray(scored.get('sharpness', np.full((n_t,), np.nan)), dtype=float).reshape(-1)
+            locality_by_decoder[decoder_name] = np.asarray(scored.get('locality', np.full((n_t,), np.nan)), dtype=float).reshape(-1)
+            reason_by_decoder[decoder_name] = reason
+            jump_splits_by_decoder[decoder_name] = jump_splits
+            evidence_by_decoder[decoder_name] = evidence
+            runs.extend(dec_runs)
+        ## END for decoder_name in decoder_names...
+
+        groups = cls._v2_joint_group_runs(runs, min_joint_overlap_frac=float(params['min_joint_overlap_frac']), redundant_map_corr=float(params['redundant_map_corr']))
+        rows: List[Dict[str, Any]] = []
+        for joint_idx, (group, n_nonredundant) in enumerate(groups):
+            n_decoders = int(len({str(member['decoder_name']) for member in group}))
+            for member in group:
+                rows.append({
+                    'epoch_idx': int(epoch_idx),
+                    'parent_epoch_start': float(parent_epoch_start),
+                    'parent_epoch_stop': float(parent_epoch_stop),
+                    'joint_subsequence_idx': int(joint_idx),
+                    'decoder_name': str(member['decoder_name']),
+                    'direction': int(member['direction']),
+                    'start_t': float(member['start_t']),
+                    'end_t': float(member['end_t']),
+                    'start_bin': int(member['start_bin']),
+                    'end_bin': int(member['end_bin']),
+                    'n_member_bins': int(member['n_member_bins']),
+                    'n_intrusion_bins': int(member['n_intrusion_bins']),
+                    'total_distance_traveled': float(member['total_distance_traveled']),
+                    'track_coverage_score': float(member['track_coverage_score']),
+                    'n_decoders_in_joint': n_decoders,
+                    'displacement_cm': float(member['displacement_cm']),
+                    'duration_s': float(member['duration_s']),
+                    'linear_fit_r': float(member['linear_fit_r']),
+                    'mean_mass_share': float(member['mean_mass_share']),
+                    'mean_active_cells': float(member['mean_active_cells']),
+                    'n_decoders_in_joint_nonredundant': int(n_nonredundant),
+                    'algorithm': 'v2',
+                })
+            ## END for member in group...
+
+        ## END for joint_idx, (group, n_nonredundant) in enumerate(groups)...
+
+        out_df = pd.DataFrame(rows, columns=cls.SPATIAL_SUBSEQUENCE_COLUMNS_V2) if len(rows) > 0 else cls._empty_spatial_df(algorithm='v2')
+        debug = None
+        if return_debug:
+            debug = {
+                'posterior_by_decoder': {k: np.asarray(posterior_by_decoder[k], dtype=float) for k in decoder_names},
+                'x_edges_by_decoder': {k: np.asarray(x_edges_by_decoder[k], dtype=float) for k in decoder_names},
+                'score_by_decoder': score_by_decoder,
+                'raw_map_by_decoder': raw_map_by_decoder,
+                'gated_map_by_decoder': gated_by_decoder,
+                'stationary_by_decoder': stationary_by_decoder,
+                'intrusion_by_decoder': intrusion_by_decoder,
+                'sharpness_by_decoder': sharpness_by_decoder,
+                'locality_by_decoder': locality_by_decoder,
+                'reason_by_decoder': reason_by_decoder,
+                'jump_splits_by_decoder': jump_splits_by_decoder,
+                'evidence_by_decoder': evidence_by_decoder,
+                'time_bin_edges': edges,
+                'position_like_score_cutoff': float(position_like_score_cutoff),
+                'decoder_names': decoder_names,
+                'epoch_idx': int(epoch_idx),
+                'algorithm': 'v2',
+                'params': dict(params, position_like_score_cutoff=float(position_like_score_cutoff)),
+            }
+        return out_df, debug
+
+
     @classmethod
     @function_attributes(short_name=None, tags=['spatial', 'subsequence', '1D', 'position-like', 'joint'], input_requires=[], output_provides=[], uses=['PositionLikePosteriorScoring.calculate_pli_1d_scores_stack', 'SubsequencesPartitioningResult.init_from_positions_list'], used_by=['cls.extract_from_decoded_results'], creation_date='2026-12-08 00:00', related_items=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'])
     def extract_spatial_subsequences(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], time_bin_edges: NDArray,
@@ -2838,12 +3297,16 @@ class SpatialSubsequenceExtraction:
     position_like_score_cutoff: Optional[float] = None, same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
     max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2, decoder_track_length_by_decoder: Optional[Dict[str, float]] = None,
     w_sharpness: float = 0.4, w_locality: float = 0.6, sigma_tolerated_track_length_percent: Optional[float] = None, noise_threshold_percent: float = 0.02,
-    pli_score_stack_fn: Optional[Callable] = None, return_debug: bool = False) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
+    pli_score_stack_fn: Optional[Callable] = None, return_debug: bool = False,
+    algorithm: str = 'v1', spike_count_by_decoder: Optional[Dict[str, NDArray]] = None, mass_share_by_decoder: Optional[Dict[str, NDArray]] = None, **v2_kwargs) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
         """Extract joint spatial subsequences for one epoch.
 
         ``posterior_by_decoder`` values are ``(n_pos, n_t)``. ``time_bin_edges`` has length ``n_t + 1``.
         One output row per decoder that contributes to a joint subsequence.
         PLI score per bin is ``w_sharpness * sharpness + w_locality * locality`` (see ``PositionLikePosteriorScoring.calculate_pli_1d_scores_stack``).
+
+        ``algorithm='v2'`` runs ``_extract_spatial_subsequences_v2`` instead (keys of ``DEFAULT_SUBSEQUENCE_PARAMS_V2`` go in ``**v2_kwargs``). Its evidence gate uses
+        ``spike_count_by_decoder`` (``(n_neurons, n_t)`` per decoder) and ``mass_share_by_decoder`` (``(n_t,)`` share of the pseudo2D posterior per decoder); each is skipped when None.
         """
         if pli_score_stack_fn is None:
             from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import PositionLikePosteriorScoring
@@ -2855,7 +3318,7 @@ class SpatialSubsequenceExtraction:
 
         decoder_names = [str(name) for name in posterior_by_decoder.keys()]
         if len(decoder_names) < 1:
-            return cls._empty_spatial_df(), ({} if return_debug else None)
+            return cls._empty_spatial_df(algorithm=algorithm), ({} if return_debug else None)
 
         n_t = int(np.asarray(posterior_by_decoder[decoder_names[0]]).shape[-1])
         edges = np.asarray(time_bin_edges, dtype=float).reshape(-1)
@@ -2864,6 +3327,21 @@ class SpatialSubsequenceExtraction:
             t1 = float(parent_epoch_stop) if (np.isfinite(parent_epoch_stop) and (parent_epoch_stop > t0)) else (t0 + float(max(n_t, 1)))
             edges = np.linspace(t0, t1, n_t + 1)
         centers = 0.5 * (edges[:-1] + edges[1:]) if n_t > 0 else np.zeros((0,), dtype=float)
+
+        if str(algorithm) == 'v2':
+            v2_params: Dict[str, Any] = dict(cls.DEFAULT_SUBSEQUENCE_PARAMS_V2)
+            unknown_keys = [k for k in v2_kwargs.keys() if k not in v2_params]
+            if len(unknown_keys) > 0:
+                print(f'WARN: extract_spatial_subsequences(algorithm="v2") ignoring unknown kwargs: {unknown_keys}')
+            v2_params.update({k: v for k, v in v2_kwargs.items() if k in v2_params})
+            v2_params.update(dict(w_sharpness=float(w_sharpness), w_locality=float(w_locality), position_like_score_cutoff=float(position_like_score_cutoff), sigma_tolerated_track_length_percent=sigma_tolerated_track_length_percent, noise_threshold_percent=float(noise_threshold_percent),
+                same_thresh_cm=float(same_thresh_cm), max_jump_distance_cm=float(max_jump_distance_cm), max_ignore_bins=int(max_ignore_bins), max_stationary_bins=int(max_stationary_bins), min_moving_bins=int(min_moving_bins), max_bridge_bins=int(max_bridge_bins)))
+            return cls._extract_spatial_subsequences_v2(posterior_by_decoder, x_edges_by_decoder, edges, centers, parent_epoch_start=float(parent_epoch_start), parent_epoch_stop=float(parent_epoch_stop), epoch_idx=int(epoch_idx),
+                position_like_score_cutoff=float(position_like_score_cutoff), pli_score_stack_fn=pli_score_stack_fn, params=v2_params, decoder_track_length_by_decoder=decoder_track_length_by_decoder,
+                spike_count_by_decoder=spike_count_by_decoder, mass_share_by_decoder=mass_share_by_decoder, return_debug=return_debug)
+        if (len(v2_kwargs) > 0) or (spike_count_by_decoder is not None) or (mass_share_by_decoder is not None):
+            unused_keys = list(v2_kwargs.keys()) + [k for k, v in (('spike_count_by_decoder', spike_count_by_decoder), ('mass_share_by_decoder', mass_share_by_decoder)) if v is not None]
+            print(f'WARN: extract_spatial_subsequences(algorithm="{algorithm}") ignores v2-only kwargs: {unused_keys}')
 
         score_by_decoder: Dict[str, NDArray] = {}
         raw_map_by_decoder: Dict[str, NDArray] = {}
@@ -2981,11 +3459,20 @@ class SpatialSubsequenceExtraction:
     def extract_from_decoded_results(cls, decoder_results: Dict[str, Any], decoder_names: List[str], x_edges_by_decoder: Dict[str, NDArray], parent_epochs_df: pd.DataFrame,
     same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
     max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2,
-    decoder_track_length_by_decoder: Optional[Dict[str, float]] = None, position_like_score_cutoff: Optional[float] = None) -> pd.DataFrame:
-        """Run ``extract_spatial_subsequences`` on every parent epoch shared by ``decoder_results``."""
+    decoder_track_length_by_decoder: Optional[Dict[str, float]] = None, position_like_score_cutoff: Optional[float] = None,
+    algorithm: str = 'v1', pseudo2d_result=None, pseudo2d_decoder_names: Optional[List[str]] = None, v2_params: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Run ``extract_spatial_subsequences`` on every parent epoch shared by ``decoder_results``.
+
+        ``algorithm='v2'`` also passes per-epoch spike counts (``decoder_results[name].spkcount``) and, when ``pseudo2d_result`` is decoded on the same parent epochs,
+        per-decoder mass share of its ``(n_x, n_ctx, n_t)`` posterior (context order ``pseudo2d_decoder_names``, default long_LR, long_RL, short_LR, short_RL). ``v2_params`` go to ``**v2_kwargs``.
+        """
         names = [str(name) for name in decoder_names if name in decoder_results]
         if (len(names) < 1) or (parent_epochs_df is None):
-            return cls._empty_spatial_df()
+            return cls._empty_spatial_df(algorithm=algorithm)
+        is_v2: bool = (str(algorithm) == 'v2')
+        ctx_names: List[str] = [str(v) for v in (pseudo2d_decoder_names if (pseudo2d_decoder_names is not None) else ['long_LR', 'long_RL', 'short_LR', 'short_RL'])]
+        ## v1-shared keys (same_thresh_cm, ...) are explicit kwargs of this function, so only v2-only keys are forwarded from `v2_params`:
+        v2_only_params: Dict[str, Any] = {k: v for k, v in (v2_params or {}).items() if k not in cls.DEFAULT_SUBSEQUENCE_PARAMS}
         n_epochs = int(len(parent_epochs_df))
         pieces: List[pd.DataFrame] = []
         for epoch_idx in range(n_epochs):
@@ -3008,14 +3495,114 @@ class SpatialSubsequenceExtraction:
 
             if (len(posterior_by_decoder) < 1) or (edges is None):
                 continue
-            epoch_df, _debug = cls.extract_spatial_subsequences(posterior_by_decoder, {k: x_edges_by_decoder[k] for k in posterior_by_decoder.keys()}, edges, parent_epoch_start=t0, parent_epoch_stop=t1, epoch_idx=int(epoch_idx), position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder, return_debug=False)
+            v2_epoch_kwargs: Dict[str, Any] = {}
+            if is_v2:
+                v2_epoch_kwargs = dict(algorithm='v2', spike_count_by_decoder={k: cls._spike_counts_for_epoch(decoder_results[k], epoch_idx, n_t) for k in posterior_by_decoder.keys()},
+                    mass_share_by_decoder=cls._pseudo2d_mass_share_for_epoch(pseudo2d_result, epoch_idx, n_t, ctx_names), **v2_only_params)
+            epoch_df, _debug = cls.extract_spatial_subsequences(posterior_by_decoder, {k: x_edges_by_decoder[k] for k in posterior_by_decoder.keys()}, edges, parent_epoch_start=t0, parent_epoch_stop=t1, epoch_idx=int(epoch_idx), position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder, return_debug=False, **v2_epoch_kwargs)
             if len(epoch_df) > 0:
                 pieces.append(epoch_df)
         ## END for epoch_idx in range(n_epochs)...
 
         if len(pieces) < 1:
-            return cls._empty_spatial_df()
+            return cls._empty_spatial_df(algorithm=algorithm)
         return pd.concat(pieces, axis='index', ignore_index=True)
+
+
+    @classmethod
+    def _spike_counts_for_epoch(cls, dec_res, epoch_idx: int, n_t: int) -> Optional[NDArray]:
+        """``(n_neurons, n_t)`` float counts from ``dec_res.spkcount[epoch_idx]``, or None (missing, clusterless spike lists, or shape mismatch)."""
+        spk_list = getattr(dec_res, 'spkcount', None)
+        if (spk_list is None) or (epoch_idx >= len(spk_list)) or (spk_list[epoch_idx] is None):
+            return None
+        try:
+            counts = np.asarray(spk_list[epoch_idx], dtype=float)
+        except (TypeError, ValueError):
+            return None
+        if (counts.ndim != 2) or (int(counts.shape[1]) != int(n_t)):
+            return None
+        return counts
+
+
+    @classmethod
+    def _pseudo2d_mass_share_for_epoch(cls, pseudo2d_result, epoch_idx: int, n_t: int, ctx_names: List[str]) -> Optional[Dict[str, NDArray]]:
+        """Per-decoder ``(n_t,)`` share of the jointly normalized pseudo2D posterior ``(n_x, n_ctx, n_t)``; NaN where the column has no mass. None if unavailable or mis-shaped."""
+        if pseudo2d_result is None:
+            return None
+        p_list = getattr(pseudo2d_result, 'p_x_given_n_list', None)
+        if (p_list is None) or (epoch_idx >= len(p_list)) or (p_list[epoch_idx] is None):
+            return None
+        P = np.asarray(p_list[epoch_idx], dtype=float)
+        if P.ndim == 4:
+            P = np.squeeze(P, axis=tuple(ax for ax in range(P.ndim) if (P.shape[ax] == 1) and (ax not in (0, P.ndim - 1))))
+        if (P.ndim != 3) or (int(P.shape[1]) != int(len(ctx_names))) or (int(P.shape[2]) != int(n_t)):
+            return None
+        per_ctx = np.nansum(P, axis=0)  # (n_ctx, n_t)
+        total = np.nansum(per_ctx, axis=0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            share = np.where(total > 0.0, per_ctx / np.where(total > 0.0, total, 1.0), np.nan)
+        return {str(name): share[i, :] for i, name in enumerate(ctx_names)}
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'compare', 'v2'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-10 14:40', related_items=['AcrossSessionResults.load_spatial_subsequences_csvs'])
+    def compare_algorithm_outputs(cls, v1_df: Optional[pd.DataFrame], v2_df: Optional[pd.DataFrame], group_col: str = 'session_name') -> pd.DataFrame:
+        """One row per (``group_col`` value, algorithm) comparing v1 and v2 spatial-subsequence tables (whole table as group ``'all'`` when ``group_col`` is missing).
+
+        PBEs are identified by ``parent_epoch_start``; ``runs_per_pbe`` divides by the union of PBEs seen in either table for that group. ``frac_joints_n{k}`` is the fraction of joints with
+        ``n_decoders_in_joint == k`` (``k = 4`` means >= 4); ``frac_joints_nonredundant_n{k}`` uses ``n_decoders_in_joint_nonredundant`` (NaN for v1).
+
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionHelpers  # owner of `load_spatial_subsequences_csvs`
+        v1_df, _ = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory, algorithm='v1')
+        v2_df, _ = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory, algorithm='v2')
+        compare_df = SpatialSubsequenceExtraction.compare_algorithm_outputs(v1_df, v2_df)
+        """
+        tables: Dict[str, pd.DataFrame] = {}
+        for algorithm_name, a_df in (('v1', v1_df), ('v2', v2_df)):
+            a_df = pd.DataFrame() if (a_df is None) else a_df.copy()
+            if group_col not in a_df.columns:
+                a_df[group_col] = 'all'
+            tables[algorithm_name] = a_df
+        ## END for algorithm_name, a_df in (('v1', v1_df), ('v2', v2_df))...
+
+        def _subfn_numeric(a_df: pd.DataFrame, col: str) -> pd.Series:
+            return pd.to_numeric(a_df[col], errors='coerce') if (col in a_df.columns) else pd.Series(np.nan, index=a_df.index, dtype=float)
+
+        def _subfn_joint_counts(a_df: pd.DataFrame, col: str) -> pd.Series:
+            if (len(a_df) < 1) or (col not in a_df.columns):
+                return pd.Series([], dtype=float)
+            key_cols = [c for c in ('parent_epoch_start', 'epoch_idx', 'joint_subsequence_idx') if c in a_df.columns]
+            return pd.to_numeric(a_df.groupby(key_cols, sort=False)[col].first(), errors='coerce') if (len(key_cols) > 0) else pd.Series([], dtype=float)
+
+        group_values = sorted(set().union(*[set(t[group_col].dropna().astype(str).unique()) for t in tables.values()]))
+        rows: List[Dict[str, Any]] = []
+        for group_value in group_values:
+            group_tables = {k: t[t[group_col].astype(str) == group_value] for k, t in tables.items()}
+            pbe_union = set().union(*[set(_subfn_numeric(t, 'parent_epoch_start').dropna().round(4).tolist()) for t in group_tables.values()])
+            n_pbes_union = int(len(pbe_union))
+            for algorithm_name, g_df in group_tables.items():
+                n_pbes_with_runs = int(_subfn_numeric(g_df, 'parent_epoch_start').dropna().round(4).nunique())
+                joint_n = _subfn_joint_counts(g_df, 'n_decoders_in_joint')
+                joint_n_nonred = _subfn_joint_counts(g_df, 'n_decoders_in_joint_nonredundant')
+                duration = _subfn_numeric(g_df, 'duration_s') if ('duration_s' in g_df.columns) else (_subfn_numeric(g_df, 'end_t') - _subfn_numeric(g_df, 'start_t'))
+                row: Dict[str, Any] = {group_col: group_value, 'algorithm': algorithm_name, 'n_runs': int(len(g_df)), 'n_joints': int(len(joint_n)), 'n_pbes_with_runs': n_pbes_with_runs, 'n_pbes_union': n_pbes_union,
+                    'runs_per_pbe': (float(len(g_df)) / float(n_pbes_union)) if (n_pbes_union > 0) else np.nan, 'frac_pbes_with_runs': (float(n_pbes_with_runs) / float(n_pbes_union)) if (n_pbes_union > 0) else np.nan,
+                    'median_displacement_cm': float(np.nanmedian(_subfn_numeric(g_df, 'displacement_cm'))) if _subfn_numeric(g_df, 'displacement_cm').notna().any() else np.nan,
+                    'median_duration_s': float(np.nanmedian(duration)) if duration.notna().any() else np.nan,
+                    'median_travel_cm': float(np.nanmedian(_subfn_numeric(g_df, 'total_distance_traveled'))) if _subfn_numeric(g_df, 'total_distance_traveled').notna().any() else np.nan}
+                for k in (1, 2, 3, 4):
+                    is_k = (joint_n >= k) if (k == 4) else (joint_n == k)
+                    is_k_nonred = (joint_n_nonred >= k) if (k == 4) else (joint_n_nonred == k)
+                    row[f'frac_joints_n{k}'] = float(is_k.mean()) if (len(joint_n) > 0) else np.nan
+                    row[f'frac_joints_nonredundant_n{k}'] = float(is_k_nonred.mean()) if (len(joint_n_nonred) > 0) else np.nan
+                ## END for k in (1, 2, 3, 4)...
+
+                rows.append(row)
+            ## END for algorithm_name, g_df in group_tables.items()...
+
+        ## END for group_value in group_values...
+
+        return pd.DataFrame(rows)
 
 
     @classmethod
@@ -3236,9 +3823,10 @@ class SpatialSubsequenceExtraction:
 
     @classmethod
     def _make_vertical_export_figure(cls, n_decoder_rows: int, has_pseudo2d: bool, has_context: bool, data_width_in: float, dpi: int,
-    figsize_height: float = 21.5, is_first_chunk: bool = True, is_last_chunk: bool = True):
+    figsize_height: float = 21.5, is_first_chunk: bool = True, is_last_chunk: bool = True, extra_row_ratios: Optional[List[float]] = None):
         """Same vertical stack as ``_subfn_render_event_chunk_figure``: fixed ``figsize_height``, GridSpec height ratios, pseudo2D then context under the 1D rows.
 
+        ``extra_row_ratios`` appends one content row per entry (with a thin spacer) under the context row; those axes come last in the returned array.
         No ``constrained_layout`` (that collapses extra rows on a ~30k-px-wide chunk and leaves a ribbon). Y-label pad is only on the first chunk so horizontal stitches stay seamless.
         """
         import matplotlib.pyplot as plt
@@ -3263,6 +3851,12 @@ class SpatialSubsequenceExtraction:
             height_ratios.append(0.14)
             content_slots.append(int(len(height_ratios)))
             height_ratios.append(1.1)
+        for extra_ratio in (extra_row_ratios or []):
+            height_ratios.append(0.14)
+            content_slots.append(int(len(height_ratios)))
+            height_ratios.append(float(extra_ratio))
+        ## END for extra_ratio in (extra_row_ratios or [])...
+
         left_pad_in: float = 1.35 if bool(is_first_chunk) else 0.0
         right_pad_in: float = 0.30 if bool(is_last_chunk) else 0.0
         fig_w_in: float = left_pad_in + max(float(data_width_in), 1.5) + right_pad_in
@@ -3697,11 +4291,14 @@ class SpatialSubsequenceExtraction:
     px_per_bin: int = 10, gap_bins: int = 2, max_chunk_width_px: int = 30000, dpi: int = 120,
     cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', per_decoder_member_mask: bool = False, title: Optional[str] = None,
     t_delta: Optional[float] = None, parent_epoch_starts: Optional[NDArray] = None,
-    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None, figsize_height: float = 21.5) -> Optional[str]:
+    pseudo2d_by_epoch: Optional[List[Optional[NDArray]]] = None, context_marginals_by_epoch: Optional[List[Optional[NDArray]]] = None, figsize_height: float = 21.5,
+    extra_row_ratios: Optional[List[float]] = None, extra_rows_draw_fn: Optional[Callable] = None) -> Optional[str]:
         """Full-timeline concat keeping every parent-PBE time bin. Blues mark member columns; Reds mark the remainder.
 
         ``per_decoder_member_mask=False`` (default) uses the joint-window union on every row. ``True`` colors each decoder only from its own ``start_bin``/``end_bin`` runs. ``title=None`` keeps the spatial-subsequence title.
         Optional ``pseudo2d_by_epoch`` / ``context_marginals_by_epoch`` add main-concat-style extra rows (no cumulative context); pseudo2D uses the same Blues/Reds dual-cmap mask. When ``t_delta`` is finite, draws the full-height Δt bar.
+        ``extra_row_ratios`` adds rows under the context row; per chunk ``extra_rows_draw_fn(extra_axes, ax_marg, col0, col1, included_epoch_idxs, included_epoch_col0, included_epoch_col1, is_first_chunk, is_last_chunk)``
+        draws them (chunk-local x = stitched column - ``col0``). Epoch under-labels go on the last row.
         """
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
@@ -3973,7 +4570,7 @@ class SpatialSubsequenceExtraction:
             is_first_chunk: bool = (int(chunk_i) == 0)
             is_last_chunk: bool = (int(chunk_i) == (n_chunks - 1))
             data_w_in: float = (n_show * float(px_per_bin)) / float(max(dpi, 1))
-            fig, axes_arr = cls._make_vertical_export_figure(len(names), has_pseudo2d, has_context, data_w_in, int(dpi), figsize_height=float(figsize_height), is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk)
+            fig, axes_arr = cls._make_vertical_export_figure(len(names), has_pseudo2d, has_context, data_w_in, int(dpi), figsize_height=float(figsize_height), is_first_chunk=is_first_chunk, is_last_chunk=is_last_chunk, extra_row_ratios=extra_row_ratios)
             ## Top→bottom matches main concat / pseudo2D origin='lower' (long_LR at bottom):
             display_names_top_to_bottom: List[str] = list(reversed(names))
             for ax_i, name in enumerate(display_names_top_to_bottom):
@@ -3998,6 +4595,13 @@ class SpatialSubsequenceExtraction:
             ax_marg = axes_arr[row_i] if has_context else None
             marg_chunk = stitched_context[:, col0:col1] if has_context else None
             cls._draw_pseudo2d_context_export_rows(ax_raw, ax_marg, raw_chunk, marg_chunk, n_show, is_first_chunk, is_last_chunk, member_mask=chunk_union, pseudo2d_mode='dual', cmap_member=str(cmap_member), cmap_remainder=str(cmap_remainder))
+            n_base_rows: int = int(len(names)) + int(has_pseudo2d) + int(has_context)
+            extra_axes = list(axes_arr[n_base_rows:])
+            if (extra_rows_draw_fn is not None) and (len(extra_axes) > 0):
+                for extra_ax in extra_axes:
+                    extra_ax.set_xlim(0.0, float(n_show))
+                ## END for extra_ax in extra_axes...
+                extra_rows_draw_fn(extra_axes, ax_marg, int(col0), int(col1), list(included_epoch_idxs), list(included_epoch_col0), list(included_epoch_col1), bool(is_first_chunk), bool(is_last_chunk))
             axes_arr[-1].set_xlabel('time bins (all parent PBE bins kept)', labelpad=36)
             if is_first_chunk:
                 fig.text(0.01, 0.981, fig_title, ha='left', va='bottom', fontsize=10, fontweight='bold')
@@ -4023,8 +4627,9 @@ class SpatialSubsequenceExtraction:
     max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2,
     decoder_track_length_by_decoder: Optional[Dict[str, float]] = None, position_like_score_cutoff: Optional[float] = None,
     w_sharpness: float = 0.4, w_locality: float = 0.6, sigma_tolerated_track_length_percent: Optional[float] = None, noise_threshold_percent: float = 0.02,
-    pli_score_stack_fn: Optional[Callable] = None, dpi: int = 120) -> Optional[str]:
-        """Step-by-step figure for one epoch: raw posteriors, PLI, MAP, joint cuts, then the cut-out result."""
+    pli_score_stack_fn: Optional[Callable] = None, dpi: int = 120,
+    algorithm: str = 'v1', spike_count_by_decoder: Optional[Dict[str, NDArray]] = None, mass_share_by_decoder: Optional[Dict[str, NDArray]] = None, **v2_kwargs) -> Optional[str]:
+        """Step-by-step figure for one epoch: raw posteriors, PLI, MAP, joint cuts, then the cut-out result. ``algorithm`` / v2 inputs are forwarded to ``extract_spatial_subsequences``."""
         import os
         os.environ.setdefault('MPLBACKEND', 'Agg')
         import matplotlib
@@ -4034,9 +4639,11 @@ class SpatialSubsequenceExtraction:
         from matplotlib.gridspec import GridSpec
 
         spatial_df, debug = cls.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_epoch_start, parent_epoch_stop=parent_epoch_stop, epoch_idx=epoch_idx, position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder,
-            w_sharpness=w_sharpness, w_locality=w_locality, sigma_tolerated_track_length_percent=sigma_tolerated_track_length_percent, noise_threshold_percent=noise_threshold_percent, pli_score_stack_fn=pli_score_stack_fn, return_debug=True)
+            w_sharpness=w_sharpness, w_locality=w_locality, sigma_tolerated_track_length_percent=sigma_tolerated_track_length_percent, noise_threshold_percent=noise_threshold_percent, pli_score_stack_fn=pli_score_stack_fn, return_debug=True,
+            algorithm=algorithm, spike_count_by_decoder=spike_count_by_decoder, mass_share_by_decoder=mass_share_by_decoder, **v2_kwargs)
         if (debug is None) or (len(debug.get('decoder_names', [])) < 1):
             return None
+        is_v2: bool = (str(debug.get('algorithm', 'v1')) == 'v2')
         names: List[str] = list(debug['decoder_names'])
         n_dec = int(len(names))
         n_t = int(len(debug['time_bin_edges']) - 1)
@@ -4127,7 +4734,10 @@ class SpatialSubsequenceExtraction:
             ax.tick_params(labelsize=6)
         ## END for ax, name in zip(map_axes, names)...
 
-        map_axes[0].set_title('3. MAP after the position-like gate (gray = long stationary, red x = intrusion)')
+        if is_v2:
+            map_axes[0].set_title('3. MAP after PLI + spike/mass-share gates, flicker and jump removal (gray = stationary > max_stationary_duration_s, red x = hole/intrusion in kept run)')
+        else:
+            map_axes[0].set_title('3. MAP after the position-like gate (gray = long stationary, red x = intrusion)')
         ## Legend outside the first MAP axes so it does not steal row height / compress the trace.
         handles, labels = map_axes[0].get_legend_handles_labels()
         if len(handles) > 0:
@@ -4182,7 +4792,7 @@ class SpatialSubsequenceExtraction:
         cut_axes[-1].tick_params(axis='x', which='both', labelbottom=True, labelsize=6, length=4)
         cut_axes[-1].xaxis.set_major_formatter(ScalarFormatter())
         cut_axes[-1].set_xlabel('time bin index', fontsize=8)
-        fig.suptitle(f'Spatial subsequence extraction — epoch {int(epoch_idx)}', fontsize=12)
+        fig.suptitle(f'Spatial subsequence extraction{" (v2)" if is_v2 else ""} — epoch {int(epoch_idx)}', fontsize=12)
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(out_path, format='png', dpi=int(dpi), facecolor='white', bbox_inches='tight')

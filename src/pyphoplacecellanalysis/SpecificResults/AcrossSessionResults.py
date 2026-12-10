@@ -5810,7 +5810,7 @@ class AcrossSessionHelpers:
         ## Apogee fallback: date[_machine]_...-kdiba_...__custom_replay-(spatial_subsequences_df)_tbin-X
         session_match = re.search(r'(kdiba_[a-zA-Z0-9]+_[a-zA-Z0-9]+_[0-9\-]+_[0-9\-]+)', stem)
         tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
-        file_type_match = re.search(r'\((spatial_subsequences_df)\)', stem)
+        file_type_match = re.search(r'\((spatial_subsequences_df|spatial_subsequences_v2_df)\)', stem)
         date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
         if (session_match is None) or (file_type_match is None):
             if should_print_unparsable_filenames:
@@ -5822,7 +5822,7 @@ class AcrossSessionHelpers:
         decoding_time_bin_size_str = str(tbin_match.group(1)) if (tbin_match is not None) else None
         export_datetime = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
         custom_replay_name = None
-        replay_match = re.search(rf'{re.escape(session_str)}__(.+?)-\(spatial_subsequences_df\)', stem)
+        replay_match = re.search(rf'{re.escape(session_str)}__(.+?)-\((?:spatial_subsequences_df|spatial_subsequences_v2_df)\)', stem)
         if replay_match is not None:
             custom_replay_name = str(replay_match.group(1))
         return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
@@ -5830,8 +5830,10 @@ class AcrossSessionHelpers:
 
     @function_attributes(short_name=None, tags=['load', 'spatial_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_spatial_subsequences_filename'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
     @classmethod
-    def load_spatial_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    def load_spatial_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True, algorithm: str = 'v1') -> Tuple[pd.DataFrame, pd.DataFrame]:
         """Discover/load most-recent `spatial_subsequences_df` CSVs; prefer `preferred_tbin` per session.
+
+        ``algorithm='v2'`` loads the `(spatial_subsequences_v2_df)` exports instead (``SpatialSubsequenceExtraction`` v2 columns).
 
         Returns:
             (all_sessions_spatial_subsequences_df, selected_files_df)
@@ -5840,8 +5842,10 @@ class AcrossSessionHelpers:
 
         collected_outputs_directory = Path(collected_outputs_directory).resolve()
         Assert.path_exists(collected_outputs_directory)
-        csv_paths: List[Path] = sorted(collected_outputs_directory.glob('*(spatial_subsequences_df)*.csv'))
-        spatial_cols: List[str] = list(SpatialSubsequenceExtraction.SPATIAL_SUBSEQUENCE_COLUMNS)
+        is_v2: bool = (str(algorithm) == 'v2')
+        data_identifier: str = '(spatial_subsequences_v2_df)' if is_v2 else '(spatial_subsequences_df)'
+        csv_paths: List[Path] = sorted(collected_outputs_directory.glob(f'*{data_identifier}*.csv'))
+        spatial_cols: List[str] = list(SpatialSubsequenceExtraction.SPATIAL_SUBSEQUENCE_COLUMNS_V2 if is_v2 else SpatialSubsequenceExtraction.SPATIAL_SUBSEQUENCE_COLUMNS)
         empty_intervals = pd.DataFrame(columns=spatial_cols + ['session_name', 'custom_replay_name', 'decoding_time_bin_size', 'export_datetime', 'path'])
         empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
         if len(csv_paths) < 1:
@@ -5885,7 +5889,8 @@ class AcrossSessionHelpers:
             a_df: pd.DataFrame = pd.read_csv(a_path, index_col=0)
             if len(a_df) < 1:
                 a_df = pd.DataFrame(columns=spatial_cols)
-            for col_name in ('start_t', 'end_t', 'parent_epoch_start', 'parent_epoch_stop', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint', 'direction', 'epoch_idx', 'joint_subsequence_idx'):
+            for col_name in ('start_t', 'end_t', 'parent_epoch_start', 'parent_epoch_stop', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint', 'direction', 'epoch_idx', 'joint_subsequence_idx',
+                             'displacement_cm', 'duration_s', 'linear_fit_r', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant'):
                 if col_name in a_df.columns:
                     a_df[col_name] = pd.to_numeric(a_df[col_name], errors='coerce')
             ## END for col_name in (...)...

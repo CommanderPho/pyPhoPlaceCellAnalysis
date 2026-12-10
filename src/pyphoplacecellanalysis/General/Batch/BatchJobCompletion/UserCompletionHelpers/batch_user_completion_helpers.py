@@ -5911,7 +5911,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
                                                                       layout_preset: str = 'pseudo2D-focused', layout_overrides: Optional[Dict[str, Any]] = None, should_plot_context_accumulator_tracks: Optional[bool] = None,
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
-                                                                      export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True, return_interactive_render_fn: bool = False,
+                                                                      export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True, return_interactive_render_fn: bool = False, export_context_switch_phenotypes: bool = True,
                                                                       spatial_subseq_steps_epoch_start_t_dict: Optional[Dict[str, Any]] = None, spatial_subseq_steps_epoch_start_ts: Optional[List[float]] = None, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
@@ -5923,6 +5923,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     When `subseq_heuristic_enable_debug_labels=True`, tiny OverlayLabels-style heuristic scores are drawn centered above each per-decoder subsequence interval in the white gutter above each 1D posterior.
 
     When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar) and a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar). Step-by-step explainers (`*_spatial_subsequence_steps_epoch{i}.png`) are skipped unless this session has entries in `spatial_subseq_steps_epoch_start_t_dict` (preferred: `{session_key: start_t | [start_t, ...]}`, e.g. `{'kdiba_gor01_two_2006-6-12_16-53-46': 540.316}`), and/or global `spatial_subseq_steps_epoch_start_ts` / legacy `spatial_subseq_steps_epoch_idxs` is non-empty; starts are matched to parent PBE `start` within 0.01s. The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar).
+
+    When `export_context_switch_phenotypes=True` (default), `ContextSwitchGrammar.compute_session` (pbe_traj_phenotypes) fits per-session hysteresis thresholds on the 4-context marginals, classifies each parent PBE (solo / multiplex_switch / multiplex_crossfade / multi_switch / flicker / edge_dwell / non_replay; track level then direction level), gates with the spatial_pli and flow runs, and writes `(context_switch_phenotypes_df)_tbin-…csv` + `(context_switch_runs_df)_tbin-…csv`. With `export_spatial_subsequences=True` it also writes `_context_switch_overlay.png` (dual-cmap timeline plus track-share / direction-share / phenotype rows) for visual validation.
 
     When `export_decoded_posteriors_h5=True` (default), the same parent-PBE 1D (+ Pseudo2D) decodes used for those CSVs are written beside them under ``self.collected_outputs_path`` as ``(decoded_posteriors)_tbin-…h5`` (epoch-browser compatible; wall-clock starts match CSV `parent_epoch_start`).
 
@@ -6000,6 +6002,9 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     masked_pbe_cmap = str(kwargs.pop('masked_pbe_cmap', masked_pbe_cmap)) if ('masked_pbe_cmap' in kwargs) else str(masked_pbe_cmap)
     subseq_heuristic_enable_debug_labels = bool(kwargs.pop('subseq_heuristic_enable_debug_labels', subseq_heuristic_enable_debug_labels)) if ('subseq_heuristic_enable_debug_labels' in kwargs) else bool(subseq_heuristic_enable_debug_labels)
     export_spatial_subsequences = bool(kwargs.pop('export_spatial_subsequences', export_spatial_subsequences)) if ('export_spatial_subsequences' in kwargs) else bool(export_spatial_subsequences)
+    ## `SpatialSubsequenceExtraction` algorithm='v2' CSV `(spatial_subsequences_v2_df)_tbin-…` beside v1 (needs export_spatial_subsequences=True); optional `spatial_subsequences_v2_params` dict overrides `DEFAULT_SUBSEQUENCE_PARAMS_V2` v2-only keys:
+    export_spatial_subsequences_v2: bool = bool(kwargs.pop('export_spatial_subsequences_v2', True))
+    spatial_subsequences_v2_params: Dict[str, Any] = dict(kwargs.pop('spatial_subsequences_v2_params', None) or {})
     export_decoded_posteriors_h5 = bool(kwargs.pop('export_decoded_posteriors_h5', export_decoded_posteriors_h5)) if ('export_decoded_posteriors_h5' in kwargs) else bool(export_decoded_posteriors_h5)
     if 'spatial_subseq_steps_epoch_start_t_dict' in kwargs:
         spatial_subseq_steps_epoch_start_t_dict = kwargs.pop('spatial_subseq_steps_epoch_start_t_dict')
@@ -6106,10 +6111,12 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_cmap': str(masked_pbe_cmap), 'n_masked_parent_pbe_events': None,
         'subseq_heuristic_enable_debug_labels': bool(subseq_heuristic_enable_debug_labels), 'n_subseq_heuristic_debug_label_entries': None,
         'export_spatial_subsequences': bool(export_spatial_subsequences), 'spatial_subsequences_csv_path': None, 'n_spatial_subsequence_rows': None,
+        'export_spatial_subsequences_v2': bool(export_spatial_subsequences_v2), 'spatial_subsequences_v2_csv_path': None, 'n_spatial_subsequence_v2_rows': None,
         'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subsequences_steps_paths': None,
         'spatial_subseq_steps_epoch_start_t_dict': dict(spatial_subseq_steps_epoch_start_t_dict), 'spatial_subseq_steps_epoch_start_t_dict_matched_key': _matched_dict_key,
         'spatial_subseq_steps_epoch_start_ts': list(spatial_subseq_steps_epoch_start_ts), 'spatial_subseq_steps_epoch_idxs': list(spatial_subseq_steps_epoch_idxs),
         'posterior_flow_trajectories_csv_path': None, 'n_posterior_flow_trajectory_rows': None, 'posterior_flow_trajectories_dual_cmap_path': None,
+        'export_context_switch_phenotypes': bool(export_context_switch_phenotypes), 'context_switch_phenotypes_csv_path': None, 'context_switch_runs_csv_path': None, 'context_switch_thresholds': None, 'context_switch_agreement': None, 'context_switch_overlay_path': None,
         'export_decoded_posteriors_h5': bool(export_decoded_posteriors_h5), 'decoded_posteriors_h5_path': None,
         'render_event_chunk_figure_fn': None, 'chunk_event_ranges': None,
         'layout_preset': layout_preset, 'layout_config': dict(layout_cfg),
@@ -7150,6 +7157,11 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             decoder_1d_results[a_name] = a_decoder.decode_specific_epochs(spikes_df=dec_spikes_arg, filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
         ## END for a_name in decoder_names...
 
+        ## Parent-PBE Pseudo2D decode, done once up front: v2 spatial subsequences use its per-decoder mass share; reused below for figures/H5 while `pbe_filter_epochs` still refers to the parent PBEs:
+        pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
+        parent_pbe_filter_epochs = pbe_filter_epochs
+        parent_pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(parent_pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+
         ## Heuristic subsequence intervals (pink strips and/or PBE_epochs_from_subsequences / debug labels); computed on this figure's 1D parent-PBE decodes:
         enable_heuristic_subseq_strips: bool = False
         heuristic_subseq_lookup: Dict[Tuple[str, int], List[Dict[str, Any]]] = {}
@@ -7247,6 +7259,27 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                     traceback.print_exc()
                 spatial_subsequences_df = None
                 callback_outputs['n_spatial_subsequence_rows'] = None
+
+            if bool(export_spatial_subsequences_v2):
+                try:
+                    if spatial_decoder_results_ref is None:
+                        raise RuntimeError('parent-PBE decoder results were not prepared')
+                    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+                    print(f'\textracting spatial subsequences v2 (same_thresh_cm={spatial_same_thresh_cm}, n_pbes={int(len(spatial_parent_epochs_ref))}, v2 overrides={spatial_subsequences_v2_params})...', flush=True)
+                    spatial_subsequences_v2_df = SpatialSubsequenceExtraction.extract_from_decoded_results(decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), x_edges_by_decoder=spatial_x_edges, parent_epochs_df=spatial_parent_epochs_ref, same_thresh_cm=float(spatial_same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=spatial_track_lengths,
+                        algorithm='v2', pseudo2d_result=parent_pseudo2d_result, pseudo2d_decoder_names=list(decoder_names), v2_params=spatial_subsequences_v2_params)
+                    n_spatial_v2_rows: int = int(len(spatial_subsequences_v2_df)) if (spatial_subsequences_v2_df is not None) else 0
+                    callback_outputs['n_spatial_subsequence_v2_rows'] = n_spatial_v2_rows
+                    a_tbin_size_str: str = f"{round(float(eff_tbin), ndigits=5)}"
+                    spatial_v2_csv_path, _spatial_v2_csv_filename, _spatial_v2_csv_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=str(self.BATCH_DATE_TO_USE), data_identifier_str=f'(spatial_subsequences_v2_df)_tbin-{a_tbin_size_str}', parent_output_path=self.collected_outputs_path.resolve(), out_extension='.csv')
+                    (spatial_subsequences_v2_df if spatial_subsequences_v2_df is not None else pd.DataFrame()).to_csv(spatial_v2_csv_path)
+                    callback_outputs['spatial_subsequences_v2_csv_path'] = spatial_v2_csv_path
+                    print(f'\texported spatial_subsequences_v2_df ({n_spatial_v2_rows} rows) -> {Path(spatial_v2_csv_path).resolve().as_uri()}', flush=True)
+                except Exception as spatial_v2_err:
+                    print(f'WARN: spatial subsequence v2 extraction failed ({spatial_v2_err}); continuing without v2 CSV.', flush=True)
+                    if debug_print:
+                        traceback.print_exc()
+                    callback_outputs['n_spatial_subsequence_v2_rows'] = None
 
             try:
                 if spatial_decoder_results_ref is None:
@@ -7417,8 +7450,10 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             heuristic_subseq_label_lookup = {}
             callback_outputs['n_subseq_heuristic_debug_label_entries'] = 0
 
-        pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
-        pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+        if pbe_filter_epochs is parent_pbe_filter_epochs:
+            pseudo2d_result: DecodedFilterEpochsResult = parent_pseudo2d_result
+        else:
+            pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
 
         ## Parent-PBE `(decoded_posteriors)_tbin-*.h5` beside spatial/flow CSVs (same wall-clock starts for epoch browser):
         if bool(export_decoded_posteriors_h5):
@@ -7426,11 +7461,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                 from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
                 ripple_dict_for_h5 = deepcopy(spatial_decoder_results_ref) if (spatial_decoder_results_ref is not None) else deepcopy(decoder_1d_results)
                 if (spatial_parent_epochs_ref is not None) and (spatial_decoder_results_ref is not None) and (spatial_decoder_results_ref is not decoder_1d_results):
-                    ## Replace-mode figure re-decoded subsequence epochs; re-decode parent Pseudo2D so H5 matches spatial CSV parents:
-                    parent_epochs_for_h5_df = spatial_parent_epochs_ref[['start', 'stop']].copy()
-                    parent_epochs_for_h5_df['label'] = np.arange(len(parent_epochs_for_h5_df), dtype=int)
-                    parent_filter_epochs_for_h5 = ensure_Epoch(parent_epochs_for_h5_df)
-                    pseudo2d_for_h5 = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(parent_filter_epochs_for_h5), decoding_time_bin_size=eff_tbin, debug_print=False)
+                    ## Replace-mode figure re-decoded subsequence epochs; use the parent Pseudo2D so H5 matches spatial CSV parents:
+                    pseudo2d_for_h5 = parent_pseudo2d_result
                 else:
                     pseudo2d_for_h5 = pseudo2d_result
                 posteriors_h5_path: Path = PosteriorExporting.build_custom_export_to_h5_path(curr_active_pipeline, output_date_str=str(self.BATCH_DATE_TO_USE), data_identifier_str='(decoded_posteriors)', a_tbin_size=float(eff_tbin), parent_output_path=self.collected_outputs_path.resolve())
@@ -7503,6 +7535,42 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             per_event_context_marginals.append(marg_mat)
             per_event_n_bins.append(int(max(n_bins_ei, 1)))
         ## END for ei in range(n_total_pbes)...
+
+        ## Context-switch grammar phenotypes (solo / multiplex / edge-dwell) on the 4-context marginals; needs the displayed events to still be the parent PBEs that spatial/flow runs index:
+        context_switch_result: Optional[Dict[str, Any]] = None
+        if bool(export_context_switch_phenotypes):
+            try:
+                from pyphoplacecellanalysis.Analysis.Decoder.pbe_traj_phenotypes import ContextSwitchGrammar
+                parents_align: bool = (spatial_parent_epochs_ref is None) or ((len(spatial_parent_epochs_ref) == int(n_total_pbes)) and np.allclose(spatial_parent_epochs_ref['start'].to_numpy(dtype=float), pbe_epochs_df['start'].to_numpy(dtype=float), atol=1e-6))
+                if not parents_align:
+                    print(f'WARN: context-switch phenotypes skipped: displayed events ({int(n_total_pbes)}) are not the parent PBEs indexed by spatial/flow runs (replace-only subsequence display).', flush=True)
+                else:
+                    ctxsw_one_d_n_t: List[Optional[int]] = []
+                    for ei in range(n_total_pbes):
+                        a_post = per_event_1d_posteriors[decoder_names[0]][ei] if (ei < len(per_event_1d_posteriors[decoder_names[0]])) else None
+                        ctxsw_one_d_n_t.append(int(a_post.shape[1]) if ((a_post is not None) and (np.ndim(a_post) >= 2)) else None)
+                    ## END for ei in range(n_total_pbes)...
+                    context_switch_result = ContextSwitchGrammar.compute_session(per_event_context_marginals, pbe_epochs_df[['start', 'stop']], list(decoder_names), spatial_df=spatial_subsequences_df, flow_df=posterior_flow_trajectories_df, session_name=str(curr_active_pipeline.session_name), one_d_n_t_by_epoch=ctxsw_one_d_n_t)
+                    ctxsw_tbin_str: str = f"{round(float(eff_tbin), ndigits=5)}"
+                    ctxsw_pheno_csv_path, _ctxsw_pheno_fname, _ctxsw_pheno_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=str(self.BATCH_DATE_TO_USE), data_identifier_str=f'(context_switch_phenotypes_df)_tbin-{ctxsw_tbin_str}', parent_output_path=self.collected_outputs_path.resolve(), out_extension='.csv')
+                    context_switch_result['phenotypes_df'].to_csv(ctxsw_pheno_csv_path)
+                    ctxsw_runs_csv_path, _ctxsw_runs_fname, _ctxsw_runs_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=str(self.BATCH_DATE_TO_USE), data_identifier_str=f'(context_switch_runs_df)_tbin-{ctxsw_tbin_str}', parent_output_path=self.collected_outputs_path.resolve(), out_extension='.csv')
+                    context_switch_result['runs_df'].to_csv(ctxsw_runs_csv_path)
+                    callback_outputs.update(context_switch_phenotypes_csv_path=ctxsw_pheno_csv_path, context_switch_runs_csv_path=ctxsw_runs_csv_path, context_switch_thresholds=deepcopy(context_switch_result['thresholds']), context_switch_agreement=deepcopy(context_switch_result['agreement']))
+                    ctxsw_thr = context_switch_result['thresholds']
+                    print(f"\tcontext-switch thresholds: track th_hi/lo={ctxsw_thr['track']['th_hi']:.3f}/{ctxsw_thr['track']['th_lo']:.3f} (fallback={ctxsw_thr['track']['fit_fallback']}, n={ctxsw_thr['track']['n_bins']}), dir th_hi/lo={ctxsw_thr['dir']['th_hi']:.3f}/{ctxsw_thr['dir']['th_lo']:.3f} (fallback={ctxsw_thr['dir']['fit_fallback']}, n={ctxsw_thr['dir']['n_bins']})", flush=True)
+                    ctxsw_pheno_df = context_switch_result['phenotypes_df']
+                    if (len(ctxsw_pheno_df) > 0) and ('track_phenotype' in ctxsw_pheno_df.columns):
+                        print(f"\tcontext-switch phenotype counts: {ctxsw_pheno_df['track_phenotype'].value_counts().to_dict()}", flush=True)
+                    for a_method, a_agree in context_switch_result['agreement'].items():
+                        print(f"\tcontext-switch marginal edge-dwell vs {a_method} 1D overlap: both={a_agree['n_both']}, marginal_only={a_agree['n_marginal_only']}, 1d_only={a_agree['n_1d_only']}, neither={a_agree['n_neither']}, kappa={a_agree['cohen_kappa']:.3f}", flush=True)
+                    ## END for a_method, a_agree in context_switch_result['agreement'].items()...
+                    print(f'\texported context-switch phenotypes ({len(ctxsw_pheno_df)} PBEs) -> {Path(ctxsw_pheno_csv_path).resolve().as_uri()}', flush=True)
+            except Exception as ctxsw_err:
+                print(f'WARN: context-switch phenotype computation failed ({ctxsw_err})', flush=True)
+                if debug_print:
+                    traceback.print_exc()
+                context_switch_result = None
 
         ## In-place masked mode: per-bin subseq mask from wall-clock bin edges vs passing subsequence intervals:
         if bool(effective_keep_masked):
@@ -7811,6 +7879,21 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                     print(f'\tsaved posterior flow dual-cmap full-timeline figure -> {Path(saved_flow_dual).resolve().as_uri()}', flush=True)
             except Exception as flow_fig_err:
                 print(f'WARN: posterior flow trajectory figure export failed ({flow_fig_err})', flush=True)
+                if debug_print:
+                    traceback.print_exc()
+
+        if bool(export_context_switch_phenotypes) and bool(export_spatial_subsequences) and (context_switch_result is not None) and (spatial_decoder_results_ref is not None):
+            try:
+                from pyphoplacecellanalysis.Analysis.Decoder.pbe_traj_phenotypes import ContextSwitchGrammar
+                ctxsw_overlay_path = output_dir.joinpath(f'{combined_image_basename}_context_switch_overlay.png')
+                ctxsw_parent_starts = spatial_parent_epochs_ref['start'].to_numpy(dtype=float) if (spatial_parent_epochs_ref is not None) and ('start' in spatial_parent_epochs_ref.columns) else None
+                saved_ctxsw = ContextSwitchGrammar.save_overlay_png(context_switch_result, per_event_context_marginals, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=ctxsw_overlay_path, spatial_df=spatial_subsequences_df, flow_df=posterior_flow_trajectories_df,
+                                                                    px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), t_delta=t_delta, parent_epoch_starts=ctxsw_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, figsize_height=float(figsize_height) + 5.5)
+                callback_outputs['context_switch_overlay_path'] = saved_ctxsw
+                if saved_ctxsw is not None:
+                    print(f'\tsaved context-switch grammar overlay figure -> {Path(saved_ctxsw).resolve().as_uri()}', flush=True)
+            except Exception as ctxsw_fig_err:
+                print(f'WARN: context-switch overlay figure export failed ({ctxsw_fig_err})', flush=True)
                 if debug_print:
                     traceback.print_exc()
     except Exception as e:
