@@ -8278,7 +8278,7 @@ class Figure5:
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         _PERIOD_KEYS = set(pre_post_all_epoch_names)
         _plot_period_names = ['pre-delta', 'post-delta'] if skip_plotting_all else list(pre_post_all_epoch_names)
-        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays\n(heuristic-passing)', 'SpearmanReplays': 'Replays\n(spearman-passing)'}
+        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays\n(heuristic-passing)', 'SpearmanReplays': 'Replays\n(spearman-passing)', 'SubsequenceReplays': 'Replays\n(heuristic-subseq)', 'SpatialTrajectoryReplays': 'Replays\n(spatial-trajectory)'}
         _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
         decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
@@ -8286,12 +8286,33 @@ class Figure5:
 
         fig5_pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': str(dpi), 'figure.frameon': False})
         _figsize_user_provided: bool = (figsize is not None)
+        ## Per-epoch-row inches: old 1.25"/row left ~20pt axes + huge gaps once titles/labels competed under constrained layout (esp. 3–4 row mosaics).
+        _FIG5_INCHES_PER_EPOCH_ROW: float = 2.2 if prepare_for_publication else 3.0
         if figsize is None:
             if prepare_for_publication:
-                # max width 6.5"; height scaled later by number of epoch rows
-                figsize = [6.25, 2.5] if skip_plotting_all else [6.25, 2.2]
+                # max width 6.5"; height always scaled by epoch-row count via `_FIG5_INCHES_PER_EPOCH_ROW`
+                figsize = [6.25, _FIG5_INCHES_PER_EPOCH_ROW * 2.0]
             else:
-                figsize = [18, 4]
+                figsize = [18, _FIG5_INCHES_PER_EPOCH_ROW * 2.0]
+
+
+        def _subfn_figsize_for_n_epoch_rows(n_epoch_rows: int) -> List[float]:
+            """Keep width; set height = inches/row × n_rows (unless caller passed an explicit figsize)."""
+            out_sz = list(figsize)
+            if (not _figsize_user_provided) and (int(n_epoch_rows) > 0):
+                out_sz[1] = float(_FIG5_INCHES_PER_EPOCH_ROW) * float(n_epoch_rows)
+            return out_sz
+
+
+        def _subfn_new_mosaic_figure(num_str: str, n_epoch_rows: int):
+            """Create a constrained-layout figure with tight pads so axes keep most of the row height."""
+            _sz = _subfn_figsize_for_n_epoch_rows(n_epoch_rows)
+            _fig = plt.figure(layout='constrained', figsize=_sz, dpi=dpi, clear=True, num=num_str)
+            try:
+                _fig.set_constrained_layout_pads(w_pad=0.02, h_pad=0.02, hspace=0.04, wspace=0.04)
+            except Exception:
+                pass
+            return _fig
         _pub_title_fs: float = float(fig5_pub_style.title_font_size) if (fig5_pub_style.title_font_size is not None) else 9.0
         _pub_label_fs: float = float(fig5_pub_style.axis_labelsize) if (fig5_pub_style.axis_labelsize is not None) else 8.0
         _pub_tick_fs: float = float(fig5_pub_style.tick_labelsize) if (fig5_pub_style.tick_labelsize is not None) else 8.0
@@ -8832,12 +8853,7 @@ class Figure5:
                 if enable_figure:
                     with fig5_pub_style.rc_context():
                         _n_epoch_rows: int = len(_resolve_epoch_row_names(sess_decoded_seconds))
-                        _sess_figsize = list(figsize)
-                        if (not _figsize_user_provided) and (_n_epoch_rows != 2):
-                            _base_h: float = float(figsize[1]) / 2.0
-                            _sess_figsize[1] = _base_h * float(_n_epoch_rows)
-                        ## END if (not _figsize_user_provided) and (_n_epoch_rows != 2)...
-                        sess_fig = plt.figure(layout='constrained', figsize=_sess_figsize, dpi=dpi, clear=True, num=f'{num} | {session_name}')
+                        sess_fig = _subfn_new_mosaic_figure(num_str=f'{num} | {session_name}', n_epoch_rows=_n_epoch_rows)
                         _outer_label: Optional[str] = (f'{outer_group_label_prefix}: {session_name}' if (outer_group_label_prefix is not None) else None)
                         _sess_xbin_centers = None
                         if xbin_centers_by_session is not None:
@@ -8991,12 +9007,7 @@ class Figure5:
             ## single figure mode
             with fig5_pub_style.rc_context():
                 _n_epoch_rows: int = len(_resolve_epoch_row_names(full_epoch_occupancy_seconds_dict_dict))
-                _single_figsize = list(figsize)
-                if (not _figsize_user_provided) and (_n_epoch_rows != 2):
-                    _base_h: float = float(figsize[1]) / 2.0
-                    _single_figsize[1] = _base_h * float(_n_epoch_rows)
-                ## END if (not _figsize_user_provided) and (_n_epoch_rows != 2)...
-                fig = plt.figure(layout='constrained', figsize=_single_figsize, dpi=dpi, clear=True, num=num)
+                fig = _subfn_new_mosaic_figure(num_str=str(num), n_epoch_rows=_n_epoch_rows)
                 ax_dict, _captured_legend_handles, _captured_legend_labels, _data_ax_keys = _plot_occupancy_mosaic(fig, full_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_seconds_dict_dict, include_fig_legend=_include_fig_legend)
                 if _global_xlim is not None:
                     _single_forced_xlim = _subfn_apply_fixed_xlim(ax_dict, _data_ax_keys, _global_xlim[0], _global_xlim[1])
@@ -9779,10 +9790,11 @@ class Figure5:
             _heuristic_parent_cols = ['parent_epoch_HIGHEST_mseq_len_ignoring_intrusions', 'parent_epoch_HIGHEST_mseq_tcov']
             _missing_heuristic_cols = [c for c in _heuristic_parent_cols if c not in all_sessions_ripple_time_bin_df.columns]
             assert len(_missing_heuristic_cols) == 0, f'all_sessions_ripple_time_bin_df missing {_missing_heuristic_cols}; run the Figure S8 parent-epoch heuristic join cell first'
-        ## Subsequence filter is optional: drop configs that lack predicate/mask instead of hard-failing.
+        ## Subsequence / spatial-trajectory filters are optional: drop configs that lack predicate/mask instead of hard-failing.
+        _optional_interval_mask_predicates = {'is_in_passing_heuristic_subsequence', 'is_in_spatial_trajectory_subsequence'}
         _resolved_pbe_filtered_configs: List[Tuple[str, str]] = []
         for _cfg_key, pred_key in pbe_filtered_configs:
-            if pred_key == 'is_in_passing_heuristic_subsequence':
+            if pred_key in _optional_interval_mask_predicates:
                 if (pred_key not in additional_filter_predicates) or (pred_key not in all_sessions_ripple_time_bin_df.columns):
                     print(f'WARN: Figure5 dropping optional config {_cfg_key!r} ({pred_key!r} unavailable).')
                     continue
@@ -10156,16 +10168,20 @@ class Figure5:
 
 
     @classmethod
-    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
+    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
             session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0)) -> Dict[str, Any]:
         """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
-        Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']``.
+        Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']`` (unless ``replace_pbes_with_config_key`` is set).
+        When ``replace_pbes_with_config_key`` is a key in ``decoded_seconds_by_session_dict`` (e.g. ``'spatial-trajectory-filtered'``),
+        the mosaic base uses that config so the ``PBEs`` row contains only those filtered bins (laps remain from that same filtered contrib).
         When ``enable_heuristic_filtered_row=True``, adds ``Replays`` from ``decoded_seconds_by_session_dict['heuristic-filtered']``.
         When ``enable_spearman_filtered_row=True``, adds ``SpearmanReplays`` from ``decoded_seconds_by_session_dict['spearman-filtered']``
         (requires ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` with ``spearman-filtered`` / ``sig_spearman_z`` in ``pbe_filtered_configs``).
         When ``enable_subsequence_filtered_row=True``, adds ``SubsequenceReplays`` from ``decoded_seconds_by_session_dict['subsequence-filtered']``
         (requires ``subsequence-filtered`` / ``is_in_passing_heuristic_subsequence`` in ``pbe_filtered_configs``).
+        When ``enable_spatial_trajectory_filtered_row=True``, adds ``SpatialTrajectoryReplays`` from ``decoded_seconds_by_session_dict['spatial-trajectory-filtered']``
+        (requires ``spatial-trajectory-filtered`` / ``is_in_spatial_trajectory_subsequence`` in ``pbe_filtered_configs``).
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
@@ -10186,9 +10202,13 @@ class Figure5:
             return path.with_name(f'{stem}{path.suffix}')
 
 
-        decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = deepcopy(decoded_seconds_by_session_dict['all'])
+        _base_key: str = 'all'
+        if replace_pbes_with_config_key is not None:
+            _base_key = str(replace_pbes_with_config_key)
+            assert _base_key in decoded_seconds_by_session_dict, f"replace_pbes_with_config_key={_base_key!r} missing from decoded_seconds_by_session_dict (have={list(decoded_seconds_by_session_dict.keys())})"
+        decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = deepcopy(decoded_seconds_by_session_dict[_base_key])
         epoch_row_names_list: List[str] = ['laps', 'PBEs']
-        title_parts: List[str] = []
+        title_parts: List[str] = ([_base_key] if (_base_key != 'all') else [])
         if enable_heuristic_filtered_row:
             assert 'heuristic-filtered' in decoded_seconds_by_session_dict, "enable_heuristic_filtered_row=True requires decoded_seconds_by_session_dict['heuristic-filtered']"
             decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
@@ -10210,6 +10230,13 @@ class Figure5:
             epoch_row_names_list.append('SubsequenceReplays')
             title_parts.append('subsequence')
         ## END if enable_subsequence_filtered_row...
+        if enable_spatial_trajectory_filtered_row:
+            assert 'spatial-trajectory-filtered' in decoded_seconds_by_session_dict, "enable_spatial_trajectory_filtered_row=True requires decoded_seconds_by_session_dict['spatial-trajectory-filtered'] (load Figure5 with spatial-trajectory-filtered in pbe_filtered_configs)"
+            decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
+                decoded_seconds_by_session, decoded_seconds_by_session_dict['spatial-trajectory-filtered'], replays_key='SpatialTrajectoryReplays')
+            epoch_row_names_list.append('SpatialTrajectoryReplays')
+            title_parts.append('spatial-trajectory')
+        ## END if enable_spatial_trajectory_filtered_row...
         epoch_row_names: Tuple[str, ...] = tuple(epoch_row_names_list)
         title_suffix = f" ({' + '.join(title_parts)})" if title_parts else ''
 
@@ -10217,7 +10244,7 @@ class Figure5:
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
                             skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body, global_bounds_max=global_bounds_max)
-        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, epoch_row_names=epoch_row_names,
+        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, enable_spatial_trajectory_filtered_row=enable_spatial_trajectory_filtered_row, replace_pbes_with_config_key=replace_pbes_with_config_key, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
                                    use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max)

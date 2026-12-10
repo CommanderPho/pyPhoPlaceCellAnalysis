@@ -8785,10 +8785,15 @@ class SpatialSubsequencePosthocExplorer:
 
 
     @classmethod
-    def resolve_h5_epoch_idx_by_start_t(cls, out_dict: Dict[str, Any], target_start_t: float, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None, start_tol_sec: float = 0.01) -> Optional[int]:
-        """Nearest H5 epoch whose ``time_bin_edges[0]`` is within ``start_tol_sec`` of ``target_start_t`` (same 0.01s tolerance as batch PBE joins)."""
+    def resolve_h5_epoch_idx_by_start_t(cls, out_dict: Dict[str, Any], target_start_t: float, epochs_name: str = 'ripple', decoder_names: Optional[List[str]] = None, start_tol_sec: float = 0.01) -> Tuple[int, float, float]:
+        """Nearest H5 epoch by ``time_bin_edges[0]`` via ``find_nearest_time`` (Nov 9 PosteriorPlottingDatasource pattern).
+
+        Returns ``(h5_epoch_idx, matched_start, matched_time_difference)``. Asserts if ``|dt| > start_tol_sec``.
+        """
+        from neuropy.utils.indexing_helpers import find_nearest_time
+
         if (out_dict is None) or (not np.isfinite(float(target_start_t))):
-            return None
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: invalid out_dict/target_start_t={target_start_t!r}')
         names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
         edges_list = None
         for decoder_name in names:
@@ -8802,7 +8807,7 @@ class SpatialSubsequencePosthocExplorer:
         ## END for decoder_name in names...
 
         if edges_list is None:
-            return None
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: no time_bin_edges for epochs_name={epochs_name!r}')
         starts = np.full((len(edges_list),), np.nan, dtype=float)
         for ei, edges in enumerate(edges_list):
             if edges is None:
@@ -8814,13 +8819,21 @@ class SpatialSubsequencePosthocExplorer:
 
         finite_mask = np.isfinite(starts)
         if not np.any(finite_mask):
-            return None
-        diffs = np.abs(starts - float(target_start_t))
-        diffs = np.where(finite_mask, diffs, np.inf)
-        best_i = int(np.argmin(diffs))
-        if (not np.isfinite(diffs[best_i])) or (float(diffs[best_i]) > float(start_tol_sec)):
-            return None
-        return int(best_i)
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: no finite epoch starts for epochs_name={epochs_name!r}')
+        ## DF path sorts; keep orig H5 index so sorted iloc maps back correctly:
+        starts_df = pd.DataFrame({'start': starts, 'orig_idx': np.arange(len(starts), dtype=int)})
+        starts_df = starts_df.loc[finite_mask].reset_index(drop=True)
+        _sorted_df, closest_iloc, closest_time, matched_time_difference = find_nearest_time(starts_df, target_time=float(target_start_t), time_column_name='start', max_allowed_deviation=None)
+        if closest_iloc is None:
+            raise ValueError(f'resolve_h5_epoch_idx_by_start_t: find_nearest_time returned no index for start_t={target_start_t}')
+        h5_epoch_idx = int(_sorted_df['orig_idx'].iloc[int(closest_iloc)])
+        matched_start = float(closest_time)
+        matched_dt = float(matched_time_difference)
+        assert abs(matched_dt) <= float(start_tol_sec), (
+            f'resolve_h5_epoch_idx_by_start_t: matched_time_difference={matched_dt} exceeds start_tol_sec={start_tol_sec} '
+            f'(start_t={float(target_start_t)}, matched_start={matched_start}, h5_epoch_idx={h5_epoch_idx})'
+        )
+        return h5_epoch_idx, matched_start, matched_dt
 
 
     @classmethod
@@ -8828,22 +8841,20 @@ class SpatialSubsequencePosthocExplorer:
     target_start_t: Optional[float] = None, start_tol_sec: float = 0.01) -> Tuple[Dict[str, NDArray], NDArray, Dict[str, NDArray]]:
         """Pull ``(n_pos, n_t)`` posteriors, shared time edges, and per-decoder x-edges for one ripple/laps epoch from an H5 load dict.
 
-        Prefer matching ``target_start_t`` to H5 ``time_bin_edges[0]`` within ``start_tol_sec`` (default 0.01s). Falls back to ordinal ``epoch_idx`` only if time match fails.
+        When ``target_start_t`` is provided, resolve via ``find_nearest_time`` + assert ``|dt|<=start_tol_sec`` (no ordinal fallback).
+        When ``target_start_t`` is None, use ordinal ``epoch_idx`` only.
 
         Returns:
             (posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
         """
         resolved_idx: Optional[int] = None
         if (target_start_t is not None) and np.isfinite(float(target_start_t)):
-            resolved_idx = cls.resolve_h5_epoch_idx_by_start_t(out_dict, float(target_start_t), epochs_name=epochs_name, decoder_names=decoder_names, start_tol_sec=float(start_tol_sec))
-            if resolved_idx is not None:
-                print(f'H5 epoch resolved by start_t≈{float(target_start_t):.6f} (tol={float(start_tol_sec)}s) -> h5_epoch_idx={int(resolved_idx)}' + (f' (csv epoch_idx={int(epoch_idx)})' if (epoch_idx is not None) else ''))
-            elif epoch_idx is not None:
-                print(f'WARN: no H5 epoch within {float(start_tol_sec)}s of start_t={float(target_start_t):.6f}; falling back to ordinal epoch_idx={int(epoch_idx)}')
-        if resolved_idx is None:
-            if epoch_idx is None:
-                return {}, np.asarray([], dtype=float), {}
+            resolved_idx, matched_start, matched_dt = cls.resolve_h5_epoch_idx_by_start_t(out_dict, float(target_start_t), epochs_name=epochs_name, decoder_names=decoder_names, start_tol_sec=float(start_tol_sec))
+            print(f'H5 epoch resolved by find_nearest_time start_t≈{float(target_start_t):.6f} -> h5_epoch_idx={int(resolved_idx)} matched_start={float(matched_start):.6f} dt={float(matched_dt):+.6f}s' + (f' (csv epoch_idx={int(epoch_idx)})' if (epoch_idx is not None) else ''))
+        elif epoch_idx is not None:
             resolved_idx = int(epoch_idx)
+        else:
+            return {}, np.asarray([], dtype=float), {}
 
         names = list(decoder_names) if (decoder_names is not None) else list(cls.DEFAULT_DECODER_NAMES)
         posterior_by_decoder: Dict[str, NDArray] = {}
@@ -9112,14 +9123,17 @@ class SpatialSubsequencePosthocExplorer:
                 print(f'loading H5: {h5_path}')
                 try:
                     out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
-                    ## Match H5 ripple by wall-clock start (tol=0.01s), not ordinal CSV epoch_idx:
+                    ## Match H5 ripple by wall-clock start via find_nearest_time (Nov 9 pattern); never ordinal CSV epoch_idx:
                     _sess_t_delta = cls._resolve_sess_t_delta(epoch_df, session_name=sess, t_delta_dict=t_delta_dict)
                     target_start_t = cls.resolve_target_start_t_from_epoch_df(epoch_df, t_delta=_sess_t_delta)
-                    posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=epoch_idx, epochs_name='ripple', target_start_t=target_start_t, start_tol_sec=0.01)
-                    if len(posterior_by_decoder) < 1:
-                        print(f'H5 loaded but no ripple posteriors for epoch_idx={epoch_idx} (target_start_t={target_start_t})')
+                    if (target_start_t is None) or (not np.isfinite(float(target_start_t))):
+                        print(f'WARN: no resolvable wall-clock start_t for session={sess} csv epoch_idx={epoch_idx}; table-only view (refusing ordinal H5 fallback).')
                         return
-                    if (time_bin_edges is not None) and (len(time_bin_edges) > 0) and (target_start_t is not None):
+                    posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=epoch_idx, epochs_name='ripple', target_start_t=float(target_start_t), start_tol_sec=0.01)
+                    if len(posterior_by_decoder) < 1:
+                        print(f'H5 loaded but no ripple posteriors for csv epoch_idx={epoch_idx} (target_start_t={float(target_start_t):.6f})')
+                        return
+                    if (time_bin_edges is not None) and (len(time_bin_edges) > 0):
                         print(f'H5 edges [{float(time_bin_edges[0]):.6f}, {float(time_bin_edges[-1]):.6f}] vs CSV start={float(target_start_t):.6f} (dt={float(time_bin_edges[0]) - float(target_start_t):+.6f}s)')
                     ## Prefer real track edges from first posterior width when xbin is provided
                     if xbin is not None:

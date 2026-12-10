@@ -6029,31 +6029,44 @@ class AcrossSessionHelpers:
         return all_sessions_df, selected_files_df
 
 
-    @function_attributes(short_name=None, tags=['merge', 'PBE_epochs_from_subsequences', 'predicate', 'time_bin'], input_requires=[], output_provides=[], uses=['load_PBE_epochs_from_subsequences_csvs'], used_by=[], creation_date='2026-12-08 07:45', related_items=[])
+    @function_attributes(short_name=None, tags=['merge', 'interval', 'predicate', 'time_bin'], input_requires=[], output_provides=[], uses=[], used_by=['merge_subsequence_interval_mask_onto_ripple_time_bin_df', 'merge_spatial_subsequence_interval_mask_onto_ripple_time_bin_df'], creation_date='2026-12-09 15:20', related_items=[])
     @classmethod
-    def merge_subsequence_interval_mask_onto_ripple_time_bin_df(cls, collected_outputs_directory: Path, all_sessions_ripple_time_bin_df: pd.DataFrame, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, mask_column_name: str = 'is_in_passing_heuristic_subsequence', debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """Attach boolean overlap mask for bins falling in any loaded `PBE_epochs_from_subsequences_df` interval.
+    def apply_interval_overlap_mask_onto_ripple_time_bin_df(cls, all_sessions_ripple_time_bin_df: pd.DataFrame, intervals_df: Optional[pd.DataFrame], mask_column_name: str, preferred_tbin: float = 0.025, start_col: str = 'start', stop_col: str = 'stop', debug_print: bool = True) -> pd.DataFrame:
+        """Attach boolean overlap mask for bins falling in any interval row (`start_col`/`stop_col`).
 
         Overlap rule matches batch in-place masking: `max(b0, st) < min(b1, en)`.
         Bin edges use `start`/`stop` when present; else `t_bin_center ± time_bin_size/2`.
+        Accepts alias columns `start_t`/`end_t` when `start`/`stop` are absent on `intervals_df`.
         """
         out_df: pd.DataFrame = deepcopy(all_sessions_ripple_time_bin_df)
         n_rows_before: int = len(out_df)
-        intervals_df, selected_files_df = cls.load_PBE_epochs_from_subsequences_csvs(collected_outputs_directory=collected_outputs_directory, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date, debug_print=debug_print)
         out_df[mask_column_name] = False
         if (intervals_df is None) or (len(intervals_df) < 1) or (len(out_df) < 1) or ('session_name' not in out_df.columns):
             if debug_print:
-                print(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: no intervals or empty time-bin df; {mask_column_name}=False.')
-            return out_df, intervals_df
+                print(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: no intervals or empty time-bin df; {mask_column_name}=False.')
+            return out_df
+
+        iv_df: pd.DataFrame = deepcopy(intervals_df)
+        if (start_col not in iv_df.columns) or (stop_col not in iv_df.columns):
+            if ('start_t' in iv_df.columns) and ('end_t' in iv_df.columns):
+                iv_df[start_col] = pd.to_numeric(iv_df['start_t'], errors='coerce')
+                iv_df[stop_col] = pd.to_numeric(iv_df['end_t'], errors='coerce')
+            elif ('start' in iv_df.columns) and ('stop' in iv_df.columns):
+                iv_df[start_col] = pd.to_numeric(iv_df['start'], errors='coerce')
+                iv_df[stop_col] = pd.to_numeric(iv_df['stop'], errors='coerce')
+            else:
+                raise ValueError(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: intervals_df needs {start_col}/{stop_col} or start_t/end_t (have={list(iv_df.columns)})')
+        if 'session_name' not in iv_df.columns:
+            raise ValueError('apply_interval_overlap_mask_onto_ripple_time_bin_df: intervals_df missing session_name')
 
         has_start_stop: bool = ('start' in out_df.columns) and ('stop' in out_df.columns)
         has_center: bool = 't_bin_center' in out_df.columns
         if (not has_start_stop) and (not has_center):
-            raise ValueError('merge_subsequence_interval_mask_onto_ripple_time_bin_df: need start/stop or t_bin_center on ripple time-bin df.')
+            raise ValueError('apply_interval_overlap_mask_onto_ripple_time_bin_df: need start/stop or t_bin_center on ripple time-bin df.')
 
         mask_arr = np.zeros((len(out_df),), dtype=bool)
         out_session = out_df['session_name'].astype(str).to_numpy()
-        for session_name, session_intervals in intervals_df.groupby('session_name', sort=False):
+        for session_name, session_intervals in iv_df.groupby('session_name', sort=False):
             session_key: str = str(session_name)
             row_idxs = np.flatnonzero(out_session == session_key)
             if len(row_idxs) < 1:
@@ -6063,8 +6076,8 @@ class AcrossSessionHelpers:
             if len(row_idxs) < 1:
                 continue
 
-            starts_arr = pd.to_numeric(session_intervals['start'], errors='coerce').to_numpy(dtype=float)
-            stops_arr = pd.to_numeric(session_intervals['stop'], errors='coerce').to_numpy(dtype=float)
+            starts_arr = pd.to_numeric(session_intervals[start_col], errors='coerce').to_numpy(dtype=float)
+            stops_arr = pd.to_numeric(session_intervals[stop_col], errors='coerce').to_numpy(dtype=float)
             finite_iv = np.isfinite(starts_arr) & np.isfinite(stops_arr) & (stops_arr > starts_arr)
             starts_arr = starts_arr[finite_iv]
             stops_arr = stops_arr[finite_iv]
@@ -6094,13 +6107,44 @@ class AcrossSessionHelpers:
                 if (i1 > 0) and np.any(stops_arr[:i1] > float(b0)):
                     mask_arr[int(row_idxs[local_i])] = True
             ## END for local_i, (b0, b1) in enumerate(zip(b0_arr, b1_arr))...
-        ## END for session_name, session_intervals in intervals_df.groupby('session_name', sort=False)...
+        ## END for session_name, session_intervals in iv_df.groupby('session_name', sort=False)...
 
         out_df[mask_column_name] = mask_arr
         if len(out_df) != n_rows_before:
-            raise ValueError(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: row count changed ({n_rows_before} -> {len(out_df)}); refusing to apply')
+            raise ValueError(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: row count changed ({n_rows_before} -> {len(out_df)}); refusing to apply')
         if debug_print:
-            print(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: {int(mask_arr.sum())}/{len(out_df)} bins True for "{mask_column_name}" from {int(selected_files_df.shape[0])} session CSV(s).')
+            n_iv = int(len(iv_df.drop_duplicates(subset=['session_name', start_col, stop_col]))) if ({start_col, stop_col}.issubset(iv_df.columns)) else int(len(iv_df))
+            print(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: {int(mask_arr.sum())}/{len(out_df)} bins True for "{mask_column_name}" from ~{n_iv} interval(s).')
+        return out_df
+
+
+    @function_attributes(short_name=None, tags=['merge', 'PBE_epochs_from_subsequences', 'predicate', 'time_bin'], input_requires=[], output_provides=[], uses=['load_PBE_epochs_from_subsequences_csvs', 'apply_interval_overlap_mask_onto_ripple_time_bin_df'], used_by=[], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def merge_subsequence_interval_mask_onto_ripple_time_bin_df(cls, collected_outputs_directory: Path, all_sessions_ripple_time_bin_df: pd.DataFrame, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, mask_column_name: str = 'is_in_passing_heuristic_subsequence', debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Attach boolean overlap mask for bins falling in any loaded `PBE_epochs_from_subsequences_df` interval."""
+        intervals_df, selected_files_df = cls.load_PBE_epochs_from_subsequences_csvs(collected_outputs_directory=collected_outputs_directory, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date, debug_print=debug_print)
+        out_df = cls.apply_interval_overlap_mask_onto_ripple_time_bin_df(all_sessions_ripple_time_bin_df=all_sessions_ripple_time_bin_df, intervals_df=intervals_df, mask_column_name=mask_column_name, preferred_tbin=preferred_tbin, debug_print=False)
+        if debug_print:
+            n_true = int(out_df[mask_column_name].astype(bool).sum()) if (mask_column_name in out_df.columns) else 0
+            print(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: {n_true}/{len(out_df)} bins True for "{mask_column_name}" from {int(selected_files_df.shape[0])} session CSV(s).')
+        return out_df, intervals_df
+
+
+    @function_attributes(short_name=None, tags=['merge', 'spatial_subsequences', 'predicate', 'time_bin', 'fig5'], input_requires=[], output_provides=[], uses=['apply_interval_overlap_mask_onto_ripple_time_bin_df'], used_by=[], creation_date='2026-12-09 15:20', related_items=['load_spatial_subsequences_csvs'])
+    @classmethod
+    def merge_spatial_subsequence_interval_mask_onto_ripple_time_bin_df(cls, all_sessions_ripple_time_bin_df: pd.DataFrame, all_sessions_spatial_subsequences_df: Optional[pd.DataFrame], mask_column_name: str = 'is_in_spatial_trajectory_subsequence', preferred_tbin: float = 0.025, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Attach overlap mask for ripple time bins inside any spatial-subsequence window (`start_t`/`end_t`).
+
+        Dedupes intervals on ``(session_name, start_t, end_t)`` so multi-decoder joint members do not inflate masking work.
+        """
+        intervals_df: pd.DataFrame = pd.DataFrame() if (all_sessions_spatial_subsequences_df is None) else deepcopy(all_sessions_spatial_subsequences_df)
+        if len(intervals_df) > 0:
+            if ('start_t' in intervals_df.columns) and ('end_t' in intervals_df.columns):
+                intervals_df['start'] = pd.to_numeric(intervals_df['start_t'], errors='coerce')
+                intervals_df['stop'] = pd.to_numeric(intervals_df['end_t'], errors='coerce')
+            if {'session_name', 'start', 'stop'}.issubset(intervals_df.columns):
+                intervals_df = intervals_df.dropna(subset=['session_name', 'start', 'stop']).drop_duplicates(subset=['session_name', 'start', 'stop'], keep='first').reset_index(drop=True)
+        out_df = cls.apply_interval_overlap_mask_onto_ripple_time_bin_df(all_sessions_ripple_time_bin_df=all_sessions_ripple_time_bin_df, intervals_df=intervals_df, mask_column_name=mask_column_name, preferred_tbin=preferred_tbin, start_col='start', stop_col='stop', debug_print=debug_print)
         return out_df, intervals_df
 
 
