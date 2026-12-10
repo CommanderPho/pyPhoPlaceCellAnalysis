@@ -5908,7 +5908,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       split_PBEs_on_heuristic_subsequences: bool = True,
                                                                       use_PBE_epochs_from_subsequences: bool = False, required_min_percentage_of_active_cells: Optional[float] = None,
                                                                       min_num_time_bins_for_subsequence_pbe: Optional[int] = 3, subseq_len_ignoring_intrusions: Optional[int] = 5, subseq_track_coverage_score: Optional[float] = 0.15,
-                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
+                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray', should_plot_context_accumulator_tracks: bool = False,
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
                                                                       export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True, return_interactive_render_fn: bool = False,
                                                                       spatial_subseq_steps_epoch_start_t_dict: Optional[Dict[str, Any]] = None, spatial_subseq_steps_epoch_start_ts: Optional[List[float]] = None, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
@@ -5924,6 +5924,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar) and a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar). Step-by-step explainers (`*_spatial_subsequence_steps_epoch{i}.png`) are skipped unless this session has entries in `spatial_subseq_steps_epoch_start_t_dict` (preferred: `{session_key: start_t | [start_t, ...]}`, e.g. `{'kdiba_gor01_two_2006-6-12_16-53-46': 540.316}`), and/or global `spatial_subseq_steps_epoch_start_ts` / legacy `spatial_subseq_steps_epoch_idxs` is non-empty; starts are matched to parent PBE `start` within 0.01s. The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar).
 
     When `export_decoded_posteriors_h5=True` (default), the same parent-PBE 1D (+ Pseudo2D) decodes used for those CSVs are written beside them under ``self.collected_outputs_path`` as ``(decoded_posteriors)_tbin-…h5`` (epoch-browser compatible; wall-clock starts match CSV `parent_epoch_start`).
+
+    The two running-cumulative accumulator tracks (4-context marginal seconds and joint soft occupancy) are only drawn when `should_plot_context_accumulator_tracks=True` (default False).
 
     When `return_interactive_render_fn=True` (interactive pipeline / notebook use), the headless Agg/offscreen/ioff setup is skipped and the function returns right after all per-event plot data and `chunk_event_ranges` are built (no combined PNG and no post-render spatial/flow PNGs). `callback_outputs['render_event_chunk_figure_fn']` is then `_subfn_render_event_chunk_figure` bound with `return_fig=True`: call it as `fig = fn(chunk_idx=0, total_chunks=1, event_i0=0, event_i1=20)` to get a live matplotlib figure.
 
@@ -6592,7 +6594,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for ei in range(event_i0, event_i1)...
 
 
-    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 5.5, half_gap_bins: float = 1.6, y_axes_frac: float = -0.06) -> None:
+    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 6.5, half_gap_bins: float = 1.6, y_axes_frac: float = -0.06) -> None:
         """Two vertical labels under each PBE: ``delta_rel_start_t`` (left) and epoch ID (right); pair centered on column mid.
 
         ``delta_rel_start_t = start_t - t_delta`` when ``t_delta`` is finite. Gap is floored from font size so rotated time text does not hide the epoch ID.
@@ -6611,7 +6613,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         dx_nominal = float(max(float(half_gap_bins), font_gap_bins))
         xform = ax.get_xaxis_transform()
         start_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize), clip_on=False, color='#333333', zorder=50.0)
-        id_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize) + 0.5, fontweight='bold', clip_on=False, color='#111111', zorder=51.0)
+        id_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize) + 1.25, fontweight='bold', clip_on=False, color='#111111', zorder=51.0)
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
@@ -6637,47 +6639,43 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         left_pad_in: float = 1.35 if is_first_chunk else 0.0
         right_pad_in: float = 0.30 if is_last_chunk else 0.0
         fig_w_in: float = left_pad_in + data_w_in + right_pad_in
-        fig_h_in: float = float(figsize_height) + (1.2 if enable_heuristic_subseq_strips else 0.0)
+        ## Height ratios: [post, (subseq_strip), rast, spacer] × 4 decoders, then pseudo2D raw, 4-context marginals, and the optional cum. context / cum. soft occupancy accumulators:
+        dec_post_h: float = 1.1
+        dec_rast_h: float = 0.75
+        gs_height_ratios: List[float] = []
+        for dec_i in range(4):
+            gs_height_ratios.extend([dec_post_h, 0.28, dec_rast_h] if enable_heuristic_subseq_strips else [dec_post_h, dec_rast_h])
+            gs_height_ratios.append(0.32 if (dec_i < 3) else 0.28)
+        ## END for dec_i in range(4)...
+
+        rows_per_decoder: int = 4 if enable_heuristic_subseq_strips else 3
+        slot_raw: int = len(gs_height_ratios)
+        gs_height_ratios.extend([2.6 * 1.3, 0.14])
+        slot_marg: int = len(gs_height_ratios)
+        gs_height_ratios.append(1.1 * 0.5)
+        slot_cum_ctx: Optional[int] = None
+        slot_occ: Optional[int] = None
+        if should_plot_context_accumulator_tracks:
+            gs_height_ratios.append(0.14)
+            slot_cum_ctx = len(gs_height_ratios)
+            gs_height_ratios.extend([1.1, 0.14])
+            slot_occ = len(gs_height_ratios)
+            gs_height_ratios.append(2.8)
+
+        ## Inches per ratio unit fixed from the original no-strip layout (ratio sum 24.06 over the 0.952-0.095 grid fraction of `figsize_height`), so `figsize_height` keeps its scale when panels are resized/omitted:
+        inches_per_ratio_unit: float = float(figsize_height) * (0.952 - 0.095) / 24.06
+        gs_top_margin_in: float = float(figsize_height) * (1.0 - 0.952)
+        gs_bottom_margin_in: float = float(figsize_height) * 0.095
+        fig_h_in: float = gs_top_margin_in + gs_bottom_margin_in + (inches_per_ratio_unit * float(np.sum(gs_height_ratios)))
+        gs_top_frac: float = 1.0 - (gs_top_margin_in / fig_h_in)
+        gs_bottom_frac: float = gs_bottom_margin_in / fig_h_in
+        title_y_frac: float = 1.0 - ((float(figsize_height) * (1.0 - 0.981)) / fig_h_in)
 
         fig = plt.figure(figsize=(fig_w_in, fig_h_in), dpi=int(dpi), facecolor='white')
-        if enable_heuristic_subseq_strips:
-            ## post, subseq_strip, rast, spacer × 4 decoders:
-            gs_height_ratios = [
-                2.2, 0.28, 1.5, 0.32,
-                2.2, 0.28, 1.5, 0.32,
-                2.2, 0.28, 1.5, 0.32,
-                2.2, 0.28, 1.5, 0.28,
-                2.6, 0.14,
-                1.1, 0.14,
-                1.1, 0.14,
-                2.8,
-            ]
-            rows_per_decoder: int = 4
-            slot_raw: int = 16
-            slot_marg: int = 18
-            slot_cum_ctx: int = 20
-            slot_occ: int = 22
-        else:
-            gs_height_ratios = [
-                2.2, 1.5, 0.32,
-                2.2, 1.5, 0.32,
-                2.2, 1.5, 0.32,
-                2.2, 1.5, 0.28,
-                2.6, 0.14,
-                1.1, 0.14,
-                1.1, 0.14,
-                2.8,
-            ]
-            rows_per_decoder = 3
-            slot_raw = 12
-            slot_marg = 14
-            slot_cum_ctx = 16
-            slot_occ = 18
         gs_left_frac: float = left_pad_in / fig_w_in
         gs_right_frac: float = (fig_w_in - right_pad_in) / fig_w_in
-        gs_bottom_frac: float = 0.095
         gs = GridSpec(nrows=len(gs_height_ratios), ncols=1, figure=fig, height_ratios=gs_height_ratios, hspace=0.03,
-                      left=gs_left_frac, right=gs_right_frac, top=0.952, bottom=gs_bottom_frac)
+                      left=gs_left_frac, right=gs_right_frac, top=gs_top_frac, bottom=gs_bottom_frac)
 
         ## Top→bottom 1D row order matches pseudo2D `origin='lower'` stack (long_LR at bottom, short_RL at top):
         display_decoder_names_top_to_bottom: List[str] = list(reversed(decoder_names))
@@ -6860,107 +6858,110 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_marg.set_ylabel('Context P\n(4-way)', fontsize=7.5, fontweight='bold')
             ax_marg.set_yticks([0.5, 1.5, 2.5, 3.5])
             ax_marg.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold')
-            fig.text(gs_left_frac, 0.981, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D + cum ctx/soft occ ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
+            fig.text(gs_left_frac, title_y_frac, f"{animal_exper_session} | PBE 4-Decoder + Rasters + pseudo2D{' + cum ctx/soft occ' if should_plot_context_accumulator_tracks else ''} ({pos_ms_tok}ms, {'held-out' if used_heldout_train_decoders else 'TrackTemplates'}; n={n_total_pbes}, sig={n_significant_pbes})", ha='left', va='bottom', fontsize=9.5, fontweight='bold')
         else:
             ax_marg.tick_params(axis='y', left=False, labelleft=False)
             ax_marg.spines['left'].set_visible(False)
         if not is_last_chunk:
             ax_marg.spines['right'].set_visible(False)
 
-        ## Running-cumulative 4-context marginal seconds (P(d|t)·dt); resets at Δt:
-        ax_cum_ctx = fig.add_subplot(gs[slot_cum_ctx, 0])
-        ax_cum_ctx.set_facecolor('black')
-        axes_for_borders.append(ax_cum_ctx)
-        for ei in range(event_i0, event_i1):
-            dx0 = float(display_x0s[ei])
-            dx1 = float(display_x1s[ei])
-            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-            bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
-            cum_ctx_mat = per_event_cum_context_seconds[ei]
-            if (cum_ctx_mat is not None) and (np.size(cum_ctx_mat) > 0) and (cum_ctx_mat.shape[1] > 0):
-                if bin_is_subseq_ei is not None:
-                    _subfn_imshow_mat_with_dual_cmaps(ax_cum_ctx, cum_ctx_mat, extent=(dx0, dx1, 0.0, 4.0), cmap_active=occupancy_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
-                else:
-                    ax_cum_ctx.imshow(cum_ctx_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0, alpha=ev_alpha)
-        ## END for ei in range(event_i0, event_i1)...
+        ax_bottom = ax_marg
+        if should_plot_context_accumulator_tracks:
+            ## Running-cumulative 4-context marginal seconds (P(d|t)·dt); resets at Δt:
+            ax_cum_ctx = fig.add_subplot(gs[slot_cum_ctx, 0])
+            ax_cum_ctx.set_facecolor('black')
+            axes_for_borders.append(ax_cum_ctx)
+            for ei in range(event_i0, event_i1):
+                dx0 = float(display_x0s[ei])
+                dx1 = float(display_x1s[ei])
+                ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
+                bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
+                cum_ctx_mat = per_event_cum_context_seconds[ei]
+                if (cum_ctx_mat is not None) and (np.size(cum_ctx_mat) > 0) and (cum_ctx_mat.shape[1] > 0):
+                    if bin_is_subseq_ei is not None:
+                        _subfn_imshow_mat_with_dual_cmaps(ax_cum_ctx, cum_ctx_mat, extent=(dx0, dx1, 0.0, 4.0), cmap_active=occupancy_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
+                    else:
+                        ax_cum_ctx.imshow(cum_ctx_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(context_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, 4.0), animated=False, zorder=2.0, alpha=ev_alpha)
+            ## END for ei in range(event_i0, event_i1)...
 
-        for yi in (1.0, 2.0, 3.0):
-            ax_cum_ctx.axhline(yi, color='white', linewidth=0.7, alpha=0.65, zorder=8.0)
-        ## END for yi in (1.0, 2.0, 3.0)...
+            for yi in (1.0, 2.0, 3.0):
+                ax_cum_ctx.axhline(yi, color='white', linewidth=0.7, alpha=0.65, zorder=8.0)
+            ## END for yi in (1.0, 2.0, 3.0)...
 
-        ax_cum_ctx.set_xlim(chunk_x0, chunk_x1)
-        ax_cum_ctx.set_ylim(0.0, 4.0)
-        ax_cum_ctx.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            ax_cum_ctx.set_xlim(chunk_x0, chunk_x1)
+            ax_cum_ctx.set_ylim(0.0, 4.0)
+            ax_cum_ctx.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            if is_first_chunk:
+                ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
+                ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
+                ax_cum_ctx.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold', color='white')
+                ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
+            else:
+                ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
+                ax_cum_ctx.spines['left'].set_visible(False)
+            if not is_last_chunk:
+                ax_cum_ctx.spines['right'].set_visible(False)
+
+            ## Running-cumulative joint soft occupancy (seconds), 4 decoder bands; resets at Δt:
+            ax_occ = fig.add_subplot(gs[slot_occ, 0])
+            ax_occ.set_facecolor('black')
+            axes_for_borders.append(ax_occ)
+            n_occ_pos: int = int(max(1, int(occ_n_pos)))
+            n_occ_dec: int = int(len(decoder_names))
+            occ_ylim = (0.0, float(n_occ_dec * n_occ_pos))
+            for ei in range(event_i0, event_i1):
+                dx0 = float(display_x0s[ei])
+                dx1 = float(display_x1s[ei])
+                ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
+                bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
+                cum_mat = per_event_cum_soft_occupancy_seconds[ei]
+                if (cum_mat is not None) and (np.size(cum_mat) > 0) and (cum_mat.shape[1] > 0):
+                    if bin_is_subseq_ei is not None:
+                        _subfn_imshow_mat_with_dual_cmaps(ax_occ, cum_mat, extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), cmap_active=occupancy_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
+                        line_alpha = 0.65
+                    else:
+                        ax_occ.imshow(cum_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), animated=False, zorder=2.0, alpha=ev_alpha)
+                        line_alpha = 0.65 * ev_alpha
+                    for ci in range(1, n_occ_dec):
+                        ax_occ.axhline(float(ci * n_occ_pos), color='white', linewidth=0.7, alpha=line_alpha, zorder=8.0)
+                    ## END for ci in range(1, n_occ_dec)...
+
+            ## END for ei in range(event_i0, event_i1)...
+
+            ax_occ.set_xlim(chunk_x0, chunk_x1)
+            ax_occ.set_ylim(*occ_ylim)
+            ## Track endcap overlays per decoder band (bottom→top: long_LR, long_RL, short_LR, short_RL — stack of separate 1D tracks on the pseudo-y axis):
+            if (long_notable_xs is not None) or (short_notable_xs is not None):
+                for occ_di, occ_name in enumerate(decoder_names):
+                    occ_track_key: str = 'short' if str(occ_name).startswith('short') else 'long'
+                    _subfn_draw_track_endcap_overlay(ax_occ, notable_x_by_track, occ_track_key, decoder_xbins[decoder_names[0]], band_y0=float(occ_di * n_occ_pos), band_y1=float((occ_di + 1) * n_occ_pos))
+                ## END for occ_di, occ_name in enumerate(decoder_names)...
+
+            if is_first_chunk:
+                ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
+                ax_occ.tick_params(axis='y', left=False, labelleft=False)
+                try:
+                    PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=[r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
+                                                                                  additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
+                except Exception:
+                    for _yi, _lab in zip([0.5 * n_occ_pos, 1.5 * n_occ_pos, 2.5 * n_occ_pos, 3.5 * n_occ_pos], [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']):
+                        ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
+                    ## END for _yi, _lab in zip(...)...
+
+            else:
+                ax_occ.tick_params(axis='y', left=False, labelleft=False)
+                ax_occ.spines['left'].set_visible(False)
+            if not is_last_chunk:
+                ax_occ.spines['right'].set_visible(False)
+            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            ax_bottom = ax_occ
+
         if is_first_chunk:
-            ax_cum_ctx.set_ylabel('Cum. context\n(s; 4-way)', fontsize=7.5, fontweight='bold')
-            ax_cum_ctx.set_yticks([0.5, 1.5, 2.5, 3.5])
-            ax_cum_ctx.set_yticklabels([r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], fontsize=6.5, fontweight='bold', color='white')
-            ax_cum_ctx.tick_params(axis='y', colors='white', labelsize=6.5)
-        else:
-            ax_cum_ctx.tick_params(axis='y', left=False, labelleft=False)
-            ax_cum_ctx.spines['left'].set_visible(False)
-        if not is_last_chunk:
-            ax_cum_ctx.spines['right'].set_visible(False)
-
-        ## Running-cumulative joint soft occupancy (seconds), 4 decoder bands; resets at Δt:
-        ax_occ = fig.add_subplot(gs[slot_occ, 0])
-        ax_occ.set_facecolor('black')
-        axes_for_borders.append(ax_occ)
-        n_occ_pos: int = int(max(1, int(occ_n_pos)))
-        n_occ_dec: int = int(len(decoder_names))
-        occ_ylim = (0.0, float(n_occ_dec * n_occ_pos))
-        for ei in range(event_i0, event_i1):
-            dx0 = float(display_x0s[ei])
-            dx1 = float(display_x1s[ei])
-            ev_alpha = float(per_event_draw_alpha[ei]) if (ei < len(per_event_draw_alpha)) else 1.0
-            bin_is_subseq_ei = per_event_bin_is_subseq[ei] if (ei < len(per_event_bin_is_subseq)) else None
-            cum_mat = per_event_cum_soft_occupancy_seconds[ei]
-            if (cum_mat is not None) and (np.size(cum_mat) > 0) and (cum_mat.shape[1] > 0):
-                if bin_is_subseq_ei is not None:
-                    _subfn_imshow_mat_with_dual_cmaps(ax_occ, cum_mat, extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), cmap_active=occupancy_cmap, cmap_masked=masked_heatmap_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), bin_is_subseq=bin_is_subseq_ei, zorder=2.0)
-                    line_alpha = 0.65
-                else:
-                    ax_occ.imshow(cum_mat, origin='lower', aspect='auto', interpolation='nearest', cmap=occupancy_cmap, vmin=0.0, vmax=float(max(occupancy_cum_vmax, 1e-9)), extent=(dx0, dx1, 0.0, float(cum_mat.shape[0])), animated=False, zorder=2.0, alpha=ev_alpha)
-                    line_alpha = 0.65 * ev_alpha
-                for ci in range(1, n_occ_dec):
-                    ax_occ.axhline(float(ci * n_occ_pos), color='white', linewidth=0.7, alpha=line_alpha, zorder=8.0)
-                ## END for ci in range(1, n_occ_dec)...
-
-        ## END for ei in range(event_i0, event_i1)...
-
-        ax_occ.set_xlim(chunk_x0, chunk_x1)
-        ax_occ.set_ylim(*occ_ylim)
-        ## Track endcap overlays per decoder band (bottom→top: long_LR, long_RL, short_LR, short_RL — stack of separate 1D tracks on the pseudo-y axis):
-        if (long_notable_xs is not None) or (short_notable_xs is not None):
-            for occ_di, occ_name in enumerate(decoder_names):
-                occ_track_key: str = 'short' if str(occ_name).startswith('short') else 'long'
-                _subfn_draw_track_endcap_overlay(ax_occ, notable_x_by_track, occ_track_key, decoder_xbins[decoder_names[0]], band_y0=float(occ_di * n_occ_pos), band_y1=float((occ_di + 1) * n_occ_pos))
-            ## END for occ_di, occ_name in enumerate(decoder_names)...
-
-        if is_first_chunk:
-            ax_occ.set_ylabel('Cum. soft occ.\n(s; 4-dec joint)', fontsize=7.5, fontweight='bold')
-            ax_occ.tick_params(axis='y', left=False, labelleft=False)
-            try:
-                PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_occ, y_bin_labels=[r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$'], enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
-                                                                              additional_label_kwargs=dict(color='white', fontsize=7.0, fontweight='bold', alpha=1.0))
-            except Exception:
-                for _yi, _lab in zip([0.5 * n_occ_pos, 1.5 * n_occ_pos, 2.5 * n_occ_pos, 3.5 * n_occ_pos], [r'Long$\blacktriangleleft$', r'Long$\blacktriangleright$', r'Short$\blacktriangleleft$', r'Short$\blacktriangleright$']):
-                    ax_occ.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='white', fontsize=7.0, fontweight='bold', va='center', ha='left', zorder=40.0)
-                ## END for _yi, _lab in zip(...)...
-
-            ax_occ.set_xlabel('PBE display bins (fixed px/bin; events concatenated; cum. tracks reset at \u0394t)', fontsize=8.0, fontweight='bold', loc='left', labelpad=22)
-        else:
-            ax_occ.tick_params(axis='y', left=False, labelleft=False)
-            ax_occ.spines['left'].set_visible(False)
-            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
-        if not is_last_chunk:
-            ax_occ.spines['right'].set_visible(False)
-            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
-        else:
-            ax_occ.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            cum_reset_note: str = '; cum. tracks reset at \u0394t' if should_plot_context_accumulator_tracks else ''
+            ax_bottom.set_xlabel(f'PBE display bins (fixed px/bin; events concatenated{cum_reset_note})', fontsize=8.0, fontweight='bold', loc='left', labelpad=22)
 
         ## Vertical start_t + epoch-ID pair under each PBE column (pair centered on column mid):
-        _subfn_draw_pbe_epoch_underlabels(ax_occ, event_i0=event_i0, event_i1=event_i1)
+        _subfn_draw_pbe_epoch_underlabels(ax_bottom, event_i0=event_i0, event_i1=event_i1)
 
         ## Limegreen full-column borders for heuristic-shuffle-significant events in this chunk:
         for ei in range(event_i0, event_i1):
@@ -6979,7 +6980,6 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for ei in range(event_i0, event_i1)...
 
         ## Prominent full-height vertical bar at Long↔Short `t_delta` (mapped into concatenated display-x):
-        gs_top_frac: float = 0.952
         if (plot_delta_display_x is not None) and (chunk_x0 <= float(plot_delta_display_x) <= chunk_x1):
             delta_x_fig: float = gs_left_frac + ((float(plot_delta_display_x) - chunk_x0) / max(chunk_x1 - chunk_x0, 1e-9)) * (gs_right_frac - gs_left_frac)
             delta_bar_line = Line2D(
