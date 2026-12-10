@@ -9191,6 +9191,8 @@ class SpatialSubsequencePosthocExplorer:
 
         _browser_df = cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
         state['browser_df'] = _browser_df
+        state['h5_cache'] = {} # session_name -> (h5_path, out_dict); avoids reloading the H5 on every selection change
+        state['_suspend_render'] = True # blocks cascading observer renders until initial selection is applied
         _sessions = sorted(_browser_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _browser_df.columns) else []
         _initial_session = (str(session) if ((session is not None) and (str(session) in _sessions)) else (_sessions[0] if (len(_sessions) > 0) else None))
         if (session is not None) and (str(session) not in _sessions):
@@ -9223,6 +9225,8 @@ class SpatialSubsequencePosthocExplorer:
         ## END def _refresh_joint_options...
 
         def _render_epoch(_change=None):
+            if bool(state.get('_suspend_render', False)):
+                return
             with browser_out:
                 clear_output(wait=True)
                 sess = str(session_dd.value)
@@ -9232,13 +9236,22 @@ class SpatialSubsequencePosthocExplorer:
                 epoch_idx = int(epoch_dd.value)
                 epoch_df = cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx, joint_subsequence_idx=joint_dd.value)
                 ipy_display(cls.preview_epoch_df(epoch_df))
-                h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=sess, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
+                _cached = state['h5_cache'].get(sess, None)
+                if _cached is not None:
+                    h5_path, out_dict = _cached
+                else:
+                    h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=sess, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
+                    out_dict = None
                 if h5_path is None:
                     print(f'No matching (decoded_posteriors) H5 for session={sess}; table-only view.')
                     return
-                print(f'loading H5: {h5_path}')
                 try:
-                    out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
+                    if out_dict is None:
+                        print(f'loading H5: {h5_path}')
+                        out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
+                        state['h5_cache'][sess] = (h5_path, out_dict)
+                    else:
+                        print(f'using cached H5: {h5_path}')
                     ## Match H5 ripple by wall-clock start via find_nearest_time (Nov 9 pattern); never ordinal CSV epoch_idx:
                     _sess_t_delta = cls._resolve_sess_t_delta(epoch_df, session_name=sess, t_delta_dict=t_delta_dict)
                     target_start_t = cls.resolve_target_start_t_from_epoch_df(epoch_df, t_delta=_sess_t_delta)
@@ -9282,11 +9295,34 @@ class SpatialSubsequencePosthocExplorer:
                     print(f'WARN: epoch browser H5/plot failed: {e}')
         ## END def _render_epoch...
 
-        session_dd.observe(_refresh_epoch_options, names='value')
-        epoch_dd.observe(_refresh_joint_options, names='value')
-        for w in (session_dd, epoch_dd, joint_dd, show_steps_cb):
+        def _on_session_change(_change=None):
+            if bool(state.get('_suspend_render', False)):
+                return
+            state['_suspend_render'] = True
+            try:
+                _refresh_epoch_options()
+                _refresh_joint_options()
+            finally:
+                state['_suspend_render'] = False
+            _render_epoch()
+        ## END def _on_session_change...
+
+        def _on_epoch_change(_change=None):
+            if bool(state.get('_suspend_render', False)):
+                return
+            state['_suspend_render'] = True
+            try:
+                _refresh_joint_options()
+            finally:
+                state['_suspend_render'] = False
+            _render_epoch()
+        ## END def _on_epoch_change...
+
+        session_dd.observe(_on_session_change, names='value')
+        epoch_dd.observe(_on_epoch_change, names='value')
+        for w in (joint_dd, show_steps_cb):
             w.observe(_render_epoch, names='value')
-        ## END for w in (session_dd, epoch_dd, joint_dd, show_steps_cb)...
+        ## END for w in (joint_dd, show_steps_cb)...
 
         ui = widgets.VBox([widgets.HBox([session_dd, epoch_dd, joint_dd, show_steps_cb]), browser_out])
         if bool(display):
@@ -9309,6 +9345,7 @@ class SpatialSubsequencePosthocExplorer:
             else:
                 print(f'WARN: initial joint_subsequence_idx={_j} not in options for session={session_dd.value!r} epoch_idx={epoch_dd.value!r}; using {joint_dd.value!r}')
         ## END if joint_subsequence_idx is not None...
+        state['_suspend_render'] = False
         _render_epoch()
         return ui, state
 
