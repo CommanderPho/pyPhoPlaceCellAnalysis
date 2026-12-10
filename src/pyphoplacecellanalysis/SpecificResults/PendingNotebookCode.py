@@ -8691,7 +8691,7 @@ class SpatialSubsequencePosthocExplorer:
     def enrich_spatial_df(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
         """Add derived columns used by notebook filters (`is_concurrent`, duration, animal/exper when session_name is present).
 
-        When ``t_delta`` is available (column or ``t_delta_dict``), also adds figure-matching delta-relative times via ``add_delta_rel_time_columns``.
+        When ``t_delta`` is available (column or ``t_delta_dict``), also adds ``delta_aligned_*`` times via ``add_delta_aligned_time_columns``.
         """
         out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
         if len(out_df) < 1:
@@ -8705,19 +8705,23 @@ class SpatialSubsequencePosthocExplorer:
             if session_parts.shape[1] >= 4:
                 out_df['animal'] = session_parts[1]
                 out_df['exper_name'] = session_parts[2]
-        out_df = cls.add_delta_rel_time_columns(out_df, t_delta_dict=t_delta_dict)
+        out_df = cls.add_delta_aligned_time_columns(out_df, t_delta_dict=t_delta_dict)
         return out_df
 
 
     @classmethod
-    def add_delta_rel_time_columns(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
-        """Add ``delta_rel_start_t`` / ``delta_aligned_parent_start`` / ``delta_aligned_start_t`` (``start - t_delta``) to match PBE-concat underlabels.
+    def add_delta_aligned_time_columns(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Add ``delta_aligned_parent_start`` / ``delta_aligned_start_t`` / ``delta_aligned_end_t`` (``start - t_delta``).
 
-        ``delta_rel_start_t`` mirrors the figure label (``parent_epoch_start - t_delta``). ``delta_t_rel_start_t`` is kept as an alias of that column.
+        Drops legacy synonym columns (``delta_rel_*`` / ``delta_t_rel_*``) and dedupes the column Index so names cannot accumulate.
         """
         out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
         if len(out_df) < 1:
             return out_df
+        out_df = out_df.loc[:, ~out_df.columns.duplicated(keep='last')]
+        drop_synonyms = [c for c in out_df.columns if (str(c).startswith('delta_rel_') or str(c).startswith('delta_t_rel_'))]
+        if len(drop_synonyms) > 0:
+            out_df = out_df.drop(columns=list(drop_synonyms))
         if ('t_delta' not in out_df.columns) and (t_delta_dict is not None) and ('session_name' in out_df.columns):
             def _lookup_t_delta(sess_name: str) -> float:
                 entry = t_delta_dict.get(str(sess_name), None)
@@ -8729,33 +8733,31 @@ class SpatialSubsequencePosthocExplorer:
                 return np.nan
             out_df['t_delta'] = out_df['session_name'].astype(str).map(_lookup_t_delta)
         if 't_delta' not in out_df.columns:
-            return out_df
+            return out_df.loc[:, ~out_df.columns.duplicated(keep='last')]
         t_delta_vals = pd.to_numeric(out_df['t_delta'], errors='coerce')
         if 'parent_epoch_start' in out_df.columns:
-            parent_delta = pd.to_numeric(out_df['parent_epoch_start'], errors='coerce') - t_delta_vals
-            out_df['delta_aligned_parent_start'] = parent_delta
-            out_df['delta_rel_start_t'] = parent_delta  # figure underlabel: start_t - t_delta
-            out_df['delta_t_rel_start_t'] = parent_delta  # alias requested by notebook / search
+            out_df['delta_aligned_parent_start'] = pd.to_numeric(out_df['parent_epoch_start'], errors='coerce') - t_delta_vals
         if 'start_t' in out_df.columns:
             out_df['delta_aligned_start_t'] = pd.to_numeric(out_df['start_t'], errors='coerce') - t_delta_vals
         if 'end_t' in out_df.columns:
             out_df['delta_aligned_end_t'] = pd.to_numeric(out_df['end_t'], errors='coerce') - t_delta_vals
-        return out_df
+        return out_df.loc[:, ~out_df.columns.duplicated(keep='last')]
 
 
     @classmethod
     def preview_epoch_df(cls, epoch_df: pd.DataFrame) -> pd.DataFrame:
-        """Reorder epoch preview so delta-relative times / identity cols appear first (figure underlabel matching)."""
+        """Reorder epoch preview so ``delta_aligned_*`` / identity cols appear first (figure underlabel matching)."""
         if (epoch_df is None) or (len(epoch_df) < 1):
             return epoch_df if epoch_df is not None else pd.DataFrame()
+        out_df = epoch_df.loc[:, ~epoch_df.columns.duplicated(keep='last')]
         preferred = [
-            'epoch_idx', 'delta_rel_start_t', 'delta_t_rel_start_t', 'delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_aligned_end_t',
+            'epoch_idx', 'delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_aligned_end_t',
             'parent_epoch_start', 'parent_epoch_stop', 't_delta', 'joint_subsequence_idx', 'decoder_name', 'direction',
             'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_decoders_in_joint', 'total_distance_traveled', 'track_coverage_score',
         ]
-        front = [c for c in preferred if c in epoch_df.columns]
-        rest = [c for c in epoch_df.columns if c not in front]
-        return epoch_df.loc[:, front + rest]
+        front = [c for c in preferred if c in out_df.columns]
+        rest = [c for c in out_df.columns if c not in front]
+        return out_df.loc[:, front + rest]
 
 
     @classmethod
@@ -8825,14 +8827,14 @@ class SpatialSubsequencePosthocExplorer:
         ## END for col in ('parent_epoch_start', 'start_t', 'start')...
 
         has_t_delta: bool = (t_delta is not None) and np.isfinite(float(t_delta))
-        for col in ('delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_rel_start_t'):
+        for col in ('delta_aligned_parent_start', 'delta_aligned_start_t'):
             if (not has_t_delta) or (col not in epoch_df.columns):
                 continue
             vals = pd.to_numeric(epoch_df[col], errors='coerce').to_numpy(dtype=float)
             finite_vals = vals[np.isfinite(vals)]
             if len(finite_vals) > 0:
                 return float(np.nanmin(finite_vals) + float(t_delta))
-        ## END for col in ('delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_rel_start_t')...
+        ## END for col in ('delta_aligned_parent_start', 'delta_aligned_start_t')...
 
         return None
 
@@ -9129,7 +9131,7 @@ class SpatialSubsequencePosthocExplorer:
             print(empty_message)
             return None, state
 
-        _browser_df = cls.add_delta_rel_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
+        _browser_df = cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
         state['browser_df'] = _browser_df
         _sessions = sorted(_browser_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _browser_df.columns) else []
         session_dd = widgets.Dropdown(options=_sessions, description='session')
