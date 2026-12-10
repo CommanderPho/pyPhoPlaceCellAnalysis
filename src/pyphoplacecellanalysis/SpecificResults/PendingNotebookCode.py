@@ -9120,8 +9120,14 @@ class SpatialSubsequencePosthocExplorer:
     @classmethod
     @function_attributes(short_name=None, tags=['widget', 'spatial', 'epoch_browser', 'interactive'], input_requires=[], output_provides=[], uses=['PosteriorExporting.load_decoded_posteriors_from_HDF5'], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
     def build_epoch_browser_widget(cls, spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None,
-    t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, start_tol_sec: float = 0.01, display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df'):
-        """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``."""
+            t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, start_tol_sec: float = 0.01,
+            session: Optional[str] = None, epoch_idx: Optional[int] = None, joint_subsequence_idx: Optional[int] = None,
+            display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df',
+        ):
+        """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``.
+
+        Optional ``session`` / ``epoch_idx`` / ``joint_subsequence_idx`` set the initial dropdown selection when present in ``spatial_df``.
+        """
         import ipywidgets as widgets
         from IPython.display import display as ipy_display, clear_output
         from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
@@ -9134,7 +9140,10 @@ class SpatialSubsequencePosthocExplorer:
         _browser_df = cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
         state['browser_df'] = _browser_df
         _sessions = sorted(_browser_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _browser_df.columns) else []
-        session_dd = widgets.Dropdown(options=_sessions, description='session')
+        _initial_session = (str(session) if ((session is not None) and (str(session) in _sessions)) else (_sessions[0] if (len(_sessions) > 0) else None))
+        if (session is not None) and (str(session) not in _sessions):
+            print(f'WARN: initial session={session!r} not in browser_df; using {_initial_session!r}')
+        session_dd = widgets.Dropdown(options=_sessions, value=_initial_session, description='session')
         epoch_dd = widgets.Dropdown(options=[], description='epoch_idx')
         joint_dd = widgets.Dropdown(options=[('all joints', None)], description='joint')
         show_steps_cb = widgets.Checkbox(value=True, description='show steps explainer PNG')
@@ -9215,7 +9224,23 @@ class SpatialSubsequencePosthocExplorer:
         if bool(display):
             ipy_display(ui)
         _refresh_epoch_options()
+        if epoch_idx is not None:
+            _ep = int(epoch_idx)
+            _epoch_opts = list(epoch_dd.options) if (epoch_dd.options is not None) else []
+            if _ep in _epoch_opts:
+                epoch_dd.value = _ep
+            else:
+                print(f'WARN: initial epoch_idx={_ep} not in options for session={session_dd.value!r}; using {epoch_dd.value!r}')
+        ## END if epoch_idx is not None...
         _refresh_joint_options()
+        if joint_subsequence_idx is not None:
+            _j = int(joint_subsequence_idx)
+            _joint_vals = [v for (_label, v) in list(joint_dd.options)] if (joint_dd.options is not None) else []
+            if _j in _joint_vals:
+                joint_dd.value = _j
+            else:
+                print(f'WARN: initial joint_subsequence_idx={_j} not in options for session={session_dd.value!r} epoch_idx={epoch_dd.value!r}; using {joint_dd.value!r}')
+        ## END if joint_subsequence_idx is not None...
         _render_epoch()
         return ui, state
 
