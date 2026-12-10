@@ -2593,6 +2593,8 @@ class SpatialSubsequenceExtraction:
     from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
     spatial_df, debug = SpatialSubsequenceExtraction.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start, parent_epoch_stop)
     """
+    DECODER_COLOR_DICT: ClassVar[Dict[str, str]] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # matches Figure 5 decoder legend colors
+    DECODER_DISPLAY_NAME_DICT: ClassVar[Dict[str, str]] = {'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$'}  # Long◀ / Long▶ / Short◀ / Short▶ via mathtext (many fonts lack U+25C0/U+25B6; matches Figure 5 legend)
     SPATIAL_SUBSEQUENCE_COLUMNS: ClassVar[List[str]] = ['epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'joint_subsequence_idx', 'decoder_name', 'direction', 'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint']
 
 
@@ -4016,14 +4018,14 @@ class SpatialSubsequenceExtraction:
 
 
         for ax, name in zip(raw_axes, names):
-            ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
-            ax.set_ylabel(name, fontsize=7)
+            ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0)
+            ax.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(name, name), fontsize=7, color=cls.DECODER_COLOR_DICT.get(name, 'black'))
             ax.tick_params(labelsize=6)
         ## END for ax, name in zip(raw_axes, names)...
 
         raw_axes[0].set_title(f'1. Raw 1D posteriors  (epoch {int(epoch_idx)})')
         for name in names:
-            ax_pli.plot(np.arange(n_t), debug['score_by_decoder'][name], linewidth=1.0, label=name)
+            ax_pli.plot(np.arange(n_t), debug['score_by_decoder'][name], linewidth=1.0, label=cls.DECODER_DISPLAY_NAME_DICT.get(name, name), color=cls.DECODER_COLOR_DICT.get(name, None))
         ## END for name in names...
 
         ax_pli.axhline(cutoff, color='black', linestyle='--', linewidth=0.8, label=f'cutoff {cutoff:.2f}')
@@ -4064,8 +4066,8 @@ class SpatialSubsequenceExtraction:
             if np.any(intrusion):
                 ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=18, c='crimson', marker='x', linewidths=0.7, zorder=3, label='intrusion')
             if np.any(kept):
-                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color='C0', linewidth=1.4, zorder=4, label='kept MAP')
-            ax.set_ylabel(name, fontsize=7)
+                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color=cls.DECODER_COLOR_DICT.get(name, 'C0'), linewidth=1.4, zorder=4, label='kept MAP')
+            ax.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(name, name), fontsize=7, color=cls.DECODER_COLOR_DICT.get(name, 'black'))
             ax.set_ylim(*map_ylim)
             ax.set_xlim(0, x_max)
             ax.tick_params(labelsize=6)
@@ -4079,16 +4081,16 @@ class SpatialSubsequenceExtraction:
 
 
         for ax, name in zip(cut_axes, names):
-            ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
+            ax.imshow(debug['posterior_by_decoder'][name], origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0)
             for cut_bin in cut_bins:
-                ax.axvline(float(cut_bin) - 0.5, color='white', linewidth=1.0)
+                ax.axvline(float(cut_bin) - 0.5, color='black', linewidth=1.0)
             ## END for cut_bin in cut_bins...
 
-            ax.set_ylabel(name, fontsize=7)
+            ax.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(name, name), fontsize=7, color=cls.DECODER_COLOR_DICT.get(name, 'black'))
             ax.tick_params(labelsize=6)
         ## END for ax, name in zip(cut_axes, names)...
 
-        cut_axes[0].set_title(f'4. Minimal joint cuts ({len(windows)} subsequence(s); white lines)')
+        cut_axes[0].set_title(f'4. Minimal joint cuts ({len(windows)} subsequence(s); black lines)')
         cut_blocks = cls._concat_posterior_blocks(debug['posterior_by_decoder'], names, windows, gap_bins=2)
         if len(windows) < 1:
             ax_out.set_axis_off()

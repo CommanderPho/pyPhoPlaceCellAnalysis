@@ -8685,6 +8685,8 @@ class SpatialSubsequencePosthocExplorer:
         ui, _ = SpatialSubsequencePosthocExplorer.build_interactive_flow_scatter_widget(all_sessions_posterior_flow_trajectories_df)
     """
     DEFAULT_DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+    DECODER_COLOR_DICT = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # matches Figure 5 decoder legend colors
+    DECODER_DISPLAY_NAME_DICT = {'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$'}  # Long◀ / Long▶ / Short◀ / Short▶ via mathtext (many fonts lack U+25C0/U+25B6; matches Figure 5 legend)
 
 
     @classmethod
@@ -8967,8 +8969,8 @@ class SpatialSubsequencePosthocExplorer:
             mat = np.asarray(posterior_by_decoder.get(decoder_name, np.zeros((1, 0))), dtype=float)
             if mat.ndim != 2:
                 mat = np.zeros((1, 0), dtype=float)
-            ax_i.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0)
-            ax_i.set_ylabel(str(decoder_name), fontsize=8)
+            ax_i.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0)
+            ax_i.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(str(decoder_name), str(decoder_name)), fontsize=8, color=cls.DECODER_COLOR_DICT.get(str(decoder_name), 'black'), fontweight='bold')
             ax_i.tick_params(labelsize=7)
             dec_rows = epoch_df[epoch_df['decoder_name'].astype(str) == str(decoder_name)] if ('decoder_name' in epoch_df.columns) else epoch_df.iloc[0:0]
             for _, row in dec_rows.iterrows():
@@ -8981,7 +8983,7 @@ class SpatialSubsequencePosthocExplorer:
                 ax_i.axvspan(start_bin - 0.5, end_bin + 0.5, color=color, alpha=0.22, linewidth=0)
                 direction = int(row['direction']) if np.isfinite(row.get('direction', np.nan)) else 0
                 n_joint = int(row['n_decoders_in_joint']) if np.isfinite(row.get('n_decoders_in_joint', np.nan)) else 1
-                ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='white', fontsize=6, ha='center', va='top')
+                ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='black', fontsize=6, ha='center', va='top')
             ## END for _, row in dec_rows.iterrows()...
 
         ## END for ax_i, decoder_name in zip(axes_arr, names)...
