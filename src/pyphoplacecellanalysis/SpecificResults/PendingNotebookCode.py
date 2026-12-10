@@ -8687,6 +8687,21 @@ class SpatialSubsequencePosthocExplorer:
     DEFAULT_DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
     DECODER_COLOR_DICT = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # matches Figure 5 decoder legend colors
     DECODER_DISPLAY_NAME_DICT = {'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$'}  # Long◀ / Long▶ / Short◀ / Short▶ via mathtext (many fonts lack U+25C0/U+25B6; matches Figure 5 legend)
+    ## One-line meanings for `SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS` (shown next to the controls and in the debug parameter strip):
+    SUBSEQUENCE_PARAM_DESCRIPTIONS = {
+        'w_sharpness': 'PLI weight on sharpness (1 - entropy/log(n_pos))',
+        'w_locality': 'PLI weight on locality exp(-rms_cm / sigma)',
+        'position_like_score_cutoff': 'bins with PLI score below this are gated out (pli)',
+        'sigma_tolerated_track_length_percent': 'locality length scale sigma, as a fraction of track length',
+        'noise_threshold_percent': 'posterior mass below this fraction of the column peak is zeroed before scoring',
+        'same_thresh_cm': 'similarity tolerance: |dpos| <= this is "no change"; runs with travel <= this are dropped (trv)',
+        'max_jump_distance_cm': 'adjacent MAP step larger than this splits the run (yellow dotted)',
+        'max_ignore_bins': 'max intrusion length (bins) that can be bridged inside a run (intr)',
+        'max_stationary_bins': 'longer stays within same_thresh_cm are removed (stat)',
+        'min_moving_bins': 'runs with fewer non-intrusion bins are dropped (short)',
+        'max_bridge_bins': 'max NaN hole kept inside a segment, and max gap that still joins decoders into one joint',
+    }
+    BIN_REASON_COLOR_DICT = {'pli': '#9467bd', 'stat': '#ff7f0e', 'short': '#17becf', 'trv': '#bcbd22', 'intr': 'red'}
 
 
     @classmethod
@@ -8969,14 +8984,18 @@ class SpatialSubsequencePosthocExplorer:
     @classmethod
     @function_attributes(short_name=None, tags=['plot', 'spatial', 'overlay'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction._draw_pseudo2d_context_export_rows'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
     def plot_parent_pbe_with_overlays(cls, session_name: str, epoch_idx: int, spatial_df: pd.DataFrame, posterior_by_decoder: Dict[str, NDArray],
-    time_bin_edges: NDArray, x_edges_by_decoder: Optional[Dict[str, NDArray]] = None, decoder_names: Optional[List[str]] = None, ax=None, title: Optional[str] = None, pseudo2d_mat: Optional[NDArray] = None, axes_height_scale: float = 0.25):
+    time_bin_edges: NDArray, x_edges_by_decoder: Optional[Dict[str, NDArray]] = None, decoder_names: Optional[List[str]] = None, ax=None, title: Optional[str] = None, pseudo2d_mat: Optional[NDArray] = None, axes_height_scale: float = 0.25,
+    debug_subsequence_params: bool = False, subsequence_debug: Optional[Dict[str, Any]] = None):
         """4-row posterior imshow for one parent PBE with joint-subsequence window overlays from the CSV.
 
         Optional ``pseudo2d_mat`` (stacked ``(4*n_x, n_t)``) adds a bottom row styled like the batch ``*_spatial_subsequences.png`` pseudo2D raw row.
+        ``debug_subsequence_params=True`` with ``subsequence_debug`` (the ``extract_spatial_subsequences(..., return_debug=True)`` dict) adds per-bin exclusion washes/codes,
+        max-jump split lines, a legend, and a parameter strip explaining why each bin is in or out.
         """
         import matplotlib.pyplot as plt
 
         epoch_df = cls.epoch_rows(spatial_df, session_name=session_name, epoch_idx=epoch_idx)
+        has_debug: bool = bool(debug_subsequence_params) and (subsequence_debug is not None) and ('reason_by_decoder' in subsequence_debug)
         names = list(decoder_names) if (decoder_names is not None) else [n for n in cls.DEFAULT_DECODER_NAMES if n in posterior_by_decoder]
         if len(names) < 1:
             names = list(posterior_by_decoder.keys())
@@ -8985,11 +9004,23 @@ class SpatialSubsequencePosthocExplorer:
             return None, None
 
         has_pseudo2d: bool = (pseudo2d_mat is not None) and (np.ndim(pseudo2d_mat) == 2) and (int(np.shape(pseudo2d_mat)[1]) > 0)
-        n_rows: int = len(names) + (1 if has_pseudo2d else 0)
+        n_rows: int = len(names) + (1 if has_pseudo2d else 0) + (1 if has_debug else 0)
         ## Pseudo2D row ratio matches the batch export (1D posterior 2.2 : pseudo2D raw 2.6):
         height_ratios = [1.0] * len(names) + ([2.6 / 2.2] if has_pseudo2d else [])
-        fig, axes = plt.subplots(n_rows, 1, figsize=(11.0, float(axes_height_scale) * (1.35 * len(names) + (1.6 if has_pseudo2d else 0.0)) + 1.2), sharex=True, constrained_layout=True, gridspec_kw=dict(height_ratios=height_ratios))
+        base_fig_h: float = float(axes_height_scale) * (1.35 * len(names) + (1.6 if has_pseudo2d else 0.0)) + 1.2
+        ## Debug legend + 7-line param strip needs a fixed ~2.4in; scale its ratio so the posterior rows keep their non-debug height:
+        debug_info_height_in: float = 2.4 if has_debug else 0.0
+        if has_debug:
+            height_ratios.append(float(sum(height_ratios)) * debug_info_height_in / max(base_fig_h - 1.0, 0.5))
+        fig, axes = plt.subplots(n_rows, 1, figsize=(11.0, base_fig_h + debug_info_height_in), sharex=(not has_debug), constrained_layout=True, gridspec_kw=dict(height_ratios=height_ratios))
         all_axes_arr = np.atleast_1d(axes)
+        ax_debug_info = None
+        if has_debug:
+            ax_debug_info = all_axes_arr[-1]
+            all_axes_arr = all_axes_arr[:-1]
+            for _shared_ax in all_axes_arr[1:]:
+                _shared_ax.sharex(all_axes_arr[0])
+            ## END for _shared_ax in all_axes_arr[1:]...
         axes_arr = all_axes_arr[:len(names)]
         cmap_tab = plt.get_cmap('tab10')
         joint_ids = sorted(pd.to_numeric(epoch_df['joint_subsequence_idx'], errors='coerce').dropna().unique().astype(int).tolist()) if ('joint_subsequence_idx' in epoch_df.columns) else []
@@ -9022,6 +9053,9 @@ class SpatialSubsequencePosthocExplorer:
                 ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='black', fontsize=6, ha='center', va='top')
             ## END for _, row in dec_rows.iterrows()...
 
+            if has_debug:
+                cls._draw_subsequence_debug_marks(ax_i, decoder_name=str(decoder_name), subsequence_debug=subsequence_debug, n_pos=int(mat.shape[0]))
+
         ## END for ax_i, decoder_name in zip(axes_arr, display_names_top_to_bottom)...
 
         if has_pseudo2d:
@@ -9039,8 +9073,92 @@ class SpatialSubsequencePosthocExplorer:
             ax_raw.set_xlim(-0.5, float(n_t) - 0.5)
             ax_raw.tick_params(axis='x', which='both', bottom=True, labelbottom=True, labelsize=7)
         all_axes_arr[-1].set_xlabel('time bin index')
+        if has_debug:
+            for _inner_ax in all_axes_arr[:-1]:
+                _inner_ax.tick_params(axis='x', which='both', labelbottom=False)
+            ## END for _inner_ax in all_axes_arr[:-1]...
+            cls._draw_subsequence_debug_info_panel(ax_debug_info, subsequence_debug=subsequence_debug)
         fig.suptitle(title or f'{session_name} epoch_idx={int(epoch_idx)} ({len(epoch_df)} CSV rows, {len(joint_ids)} joint)')
         return fig, all_axes_arr
+
+
+    @classmethod
+    def _contiguous_code_runs(cls, codes: NDArray) -> List[Tuple[str, int, int]]:
+        """``(code, start_bin, end_bin_inclusive)`` for each maximal run of identical codes."""
+        out: List[Tuple[str, int, int]] = []
+        n = int(len(codes))
+        i = 0
+        while i < n:
+            j = i
+            while ((j + 1) < n) and (str(codes[j + 1]) == str(codes[i])):
+                j += 1
+            out.append((str(codes[i]), int(i), int(j)))
+            i = j + 1
+        ## END while i < n...
+        return out
+
+
+    @classmethod
+    def _draw_subsequence_debug_marks(cls, ax, decoder_name: str, subsequence_debug: Dict[str, Any], n_pos: int) -> None:
+        """Per-decoder exclusion washes + one stroked reason code per contiguous excluded run, and max-jump split lines with Δcm labels.
+
+        Styles mirror ``SubsequencesPartitioningResult._debug_plot_time_bins_multiple`` (intrusion red @ alpha 0.15, yellow ':' lw=2 direction/jump lines, stroked labels).
+        """
+        import matplotlib.transforms as mtransforms
+        from neuropy.utils.matplotlib_helpers import add_text_with_stroke
+
+        reason = subsequence_debug.get('reason_by_decoder', {}).get(decoder_name, None)
+        if reason is None:
+            return
+        x_data_y_axes = mtransforms.blended_transform_factory(ax.transData, ax.transAxes)
+        ## White stroke: the colored outline from the white-background heuristic plot vanishes on gray_r
+        _label_kwargs = dict(stroke_alpha=0.8, strokewidth=1.5, stroke_foreground='w', text_foreground='black', ha='center', va='bottom', text_prop_kwargs=dict(transform=x_data_y_axes, zorder=30, clip_on=True))
+        for code, start_bin, end_bin in cls._contiguous_code_runs(np.asarray(reason, dtype=object)):
+            if code == 'kept':
+                continue
+            color = cls.BIN_REASON_COLOR_DICT.get(code, 'red')
+            ax.axvspan(float(start_bin) - 0.5, float(end_bin) + 0.5, facecolor=color, alpha=0.15, linewidth=0, zorder=0.5)
+            add_text_with_stroke(ax, text=str(code), x_pos=0.5 * float(start_bin + end_bin), y_pos=0.03, font_size=7.5, **_label_kwargs)
+        ## END for code, start_bin, end_bin in cls._contiguous_code_runs(...)...
+
+        for jump_bin, delta_cm in subsequence_debug.get('jump_splits_by_decoder', {}).get(decoder_name, []):
+            ax.axvline(float(jump_bin) - 0.5, color='yellow', linestyle=':', linewidth=2, zorder=22)
+            add_text_with_stroke(ax, text=f'Δ{float(delta_cm):+.0f}cm', x_pos=float(jump_bin) - 0.5, y_pos=0.55, font_size=6, **_label_kwargs)
+        ## END for jump_bin, delta_cm in ...
+
+
+    @classmethod
+    def _format_subsequence_params_lines(cls, params: Dict[str, Any]) -> List[str]:
+        """Human-readable parameter strip lines: live PLI formula, gate, and each constraint with its meaning."""
+        p = dict(params or {})
+        w_s, w_l = float(p.get('w_sharpness', 0.4)), float(p.get('w_locality', 0.6))
+        sigma = p.get('sigma_tolerated_track_length_percent', None)
+        sigma_str = f'{float(sigma):.2f}' if (sigma is not None) else 'default'
+        lines = [
+            f'PLI score = {w_s:.2f} × sharpness + {w_l:.2f} × locality   (sum {w_s + w_l:.2f})   gate: score ≥ {float(p.get("position_like_score_cutoff", 0.55)):.2f}   σ = {sigma_str} × track length   noise floor = {float(p.get("noise_threshold_percent", 0.02)):.2f} × peak',
+        ]
+        for k in ['same_thresh_cm', 'max_jump_distance_cm', 'max_ignore_bins', 'max_stationary_bins', 'min_moving_bins', 'max_bridge_bins']:
+            if k in p:
+                lines.append(f'{k} = {p[k]}  —  {cls.SUBSEQUENCE_PARAM_DESCRIPTIONS.get(k, "")}')
+        ## END for k in [...]...
+        return lines
+
+
+    @classmethod
+    def _draw_subsequence_debug_info_panel(cls, ax, subsequence_debug: Dict[str, Any]) -> None:
+        """Proxy legend (``_draw_partition_plot_legend`` style) + parameter strip on an axis-off row."""
+        from matplotlib.lines import Line2D
+        from matplotlib.patches import Patch
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        ax.axis('off')
+        handles = [Patch(facecolor=cls.BIN_REASON_COLOR_DICT[k], alpha=0.15 * 2.0, edgecolor='none', label=f'{k}: {SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS.get(k, k)}') for k in ['pli', 'stat', 'short', 'trv', 'intr']]
+        handles.append(Patch(facecolor='C0', alpha=0.22, edgecolor='none', label='kept run (joint j#, direction d±, n decoders)'))
+        handles.append(Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='step > max_jump_distance_cm (Δcm)'))
+        handles.append(Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'))
+        ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(0.0, 1.0), frameon=False, fontsize=8, handlelength=2.5, borderaxespad=0.0, ncol=2)
+        params_lines = cls._format_subsequence_params_lines(subsequence_debug.get('params', {}))
+        ax.text(0.0, 0.0, '\n'.join(params_lines), transform=ax.transAxes, fontsize=7, ha='left', va='bottom', family='monospace')
 
 
     @classmethod
@@ -9175,19 +9293,28 @@ class SpatialSubsequencePosthocExplorer:
             t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, start_tol_sec: float = 0.01,
             session: Optional[str] = None, epoch_idx: Optional[int] = None, joint_subsequence_idx: Optional[int] = None,
             display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df', axes_height_scale: float = 0.25,
+            show_subsequence_param_controls: bool = False, debug_subsequence_params: bool = True, subsequence_params: Optional[Dict[str, Any]] = None,
         ):
         """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``.
 
         Optional ``session`` / ``epoch_idx`` / ``joint_subsequence_idx`` set the initial dropdown selection when present in ``spatial_df``.
+
+        ``show_subsequence_param_controls=True`` adds sliders for every ``SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS`` knob (PLI weights, position-like gate,
+        similarity tolerance, heuristic constraints); ``state['subsequence_params']`` holds the live values. While controls or ``debug_subsequence_params`` are on,
+        windows are recomputed from the cached H5 epoch (not the GL CSV). ``debug_subsequence_params=True`` draws per-bin exclusion reasons, jump splits, and a parameter strip.
         """
         import ipywidgets as widgets
         from IPython.display import display as ipy_display, clear_output
         from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
 
         state: Dict[str, Any] = {'browser_df': (spatial_df.copy() if spatial_df is not None else pd.DataFrame())}
         if (spatial_df is None) or (len(spatial_df) < 1):
             print(empty_message)
             return None, state
+        _default_params: Dict[str, Any] = dict(SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS)
+        state['subsequence_params'] = _default_params | dict(subsequence_params or {})
+        should_recompute: bool = bool(show_subsequence_param_controls) or bool(debug_subsequence_params)
 
         _browser_df = cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
         state['browser_df'] = _browser_df
@@ -9202,6 +9329,52 @@ class SpatialSubsequencePosthocExplorer:
         joint_dd = widgets.Dropdown(options=[('all joints', None)], description='joint')
         show_steps_cb = widgets.Checkbox(value=True, description='show steps explainer PNG')
         browser_out = widgets.Output()
+
+        ## Subsequence parameter controls ____________________________________________________________________________________ #
+        _slider_style = {'description_width': '168px'}
+        _slider_layout = widgets.Layout(width='460px')
+        ## key -> (widget class, min, max, step, readout_format)
+        _param_slider_specs = {
+            'w_sharpness': (widgets.FloatSlider, 0.0, 1.0, 0.05, '.2f'),
+            'w_locality': (widgets.FloatSlider, 0.0, 1.0, 0.05, '.2f'),
+            'position_like_score_cutoff': (widgets.FloatSlider, 0.0, 1.0, 0.01, '.2f'),
+            'sigma_tolerated_track_length_percent': (widgets.FloatSlider, 0.02, 1.0, 0.01, '.2f'),
+            'noise_threshold_percent': (widgets.FloatSlider, 0.0, 0.2, 0.005, '.3f'),
+            'same_thresh_cm': (widgets.FloatSlider, 0.0, 50.0, 0.1, '.1f'),
+            'max_jump_distance_cm': (widgets.FloatSlider, 5.0, 250.0, 1.0, '.0f'),
+            'max_ignore_bins': (widgets.IntSlider, 0, 10, 1, 'd'),
+            'max_stationary_bins': (widgets.IntSlider, 1, 20, 1, 'd'),
+            'min_moving_bins': (widgets.IntSlider, 1, 20, 1, 'd'),
+            'max_bridge_bins': (widgets.IntSlider, 0, 10, 1, 'd'),
+        }
+        param_widgets: Dict[str, Any] = {}
+        formula_html = widgets.HTML()
+        params_panel = None
+
+        def _update_formula_readout():
+            p = state['subsequence_params']
+            w_s, w_l = float(p['w_sharpness']), float(p['w_locality'])
+            formula_html.value = (f"<b>PLI score = {w_s:.2f} × sharpness + {w_l:.2f} × locality</b> (sum {w_s + w_l:.2f}) &nbsp;|&nbsp; "
+                                  f"gate: score ≥ {float(p['position_like_score_cutoff']):.2f} &nbsp;|&nbsp; similarity tolerance: {float(p['same_thresh_cm']):.1f} cm")
+        ## END def _update_formula_readout...
+
+        if bool(show_subsequence_param_controls):
+            _rows = []
+            for k, (w_cls, w_min, w_max, w_step, w_fmt) in _param_slider_specs.items():
+                _init_val = state['subsequence_params'].get(k, _default_params[k])
+                if _init_val is None:
+                    _init_val = _default_params[k]
+                w = w_cls(value=(int(_init_val) if (w_cls is widgets.IntSlider) else float(_init_val)), min=w_min, max=w_max, step=w_step, readout_format=w_fmt, description=k, continuous_update=False, style=_slider_style, layout=_slider_layout)
+                param_widgets[k] = w
+                _rows.append(widgets.HBox([w, widgets.HTML(f"<span style='font-size:11px;color:#555'>{cls.SUBSEQUENCE_PARAM_DESCRIPTIONS.get(k, '')}</span>")]))
+            ## END for k, (w_cls, w_min, w_max, w_step, w_fmt) in _param_slider_specs.items()...
+
+            reset_btn = widgets.Button(description='Reset to defaults', button_style='warning', layout=widgets.Layout(width='180px'))
+            _update_formula_readout()
+            params_panel = widgets.Accordion(children=[widgets.VBox([formula_html] + _rows + [reset_btn])])
+            params_panel.set_title(0, 'Subsequence parameters (PLI / gate / similarity / heuristic constraints)')
+            params_panel.selected_index = 0
+        ## END if bool(show_subsequence_param_controls)...
 
         def _refresh_epoch_options(_change=None):
             sess = str(session_dd.value)
@@ -9268,6 +9441,22 @@ class SpatialSubsequencePosthocExplorer:
                     if xbin is not None:
                         x_edges_by_decoder = {k: np.asarray(xbin, dtype=float) for k in posterior_by_decoder.keys()}
                     overlay_df = epoch_df if (joint_dd.value is not None) else cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx)
+                    parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[0])
+                    parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[-1])
+                    active_params: Dict[str, Any] = dict(state['subsequence_params'])
+                    subsequence_debug = None
+                    if should_recompute:
+                        if xbin is None:
+                            print('WARN: xbin=None so x-edges are in bin units; cm-valued params (same_thresh_cm, max_jump_distance_cm) will not mean cm.')
+                        recomputed_df, subsequence_debug = SpatialSubsequenceExtraction.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, return_debug=True, **active_params)
+                        recomputed_df = recomputed_df.copy()
+                        recomputed_df['session_name'] = sess
+                        state['last_recomputed_df'] = recomputed_df
+                        state['last_subsequence_debug'] = subsequence_debug
+                        n_csv_rows: int = int(len(cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx)))
+                        print(f'CSV rows: {n_csv_rows} vs recomputed rows: {len(recomputed_df)} (recomputed from H5 with live subsequence params)')
+                        ipy_display(cls.preview_epoch_df(recomputed_df))
+                        overlay_df = cls.epoch_rows(recomputed_df, session_name=sess, epoch_idx=epoch_idx, joint_subsequence_idx=joint_dd.value)
                     try:
                         pseudo2d_mat = cls.extract_epoch_pseudo2d_from_h5_dict(out_dict, target_start_t=float(target_start_t), epochs_name='ripple', start_tol_sec=float(start_tol_sec))
                     except Exception as p2_err:
@@ -9276,7 +9465,8 @@ class SpatialSubsequencePosthocExplorer:
                     if pseudo2d_mat is None:
                         print('No pseudo2D `p_x_given_n_full` in this H5 for this epoch (needs save_full_object=True export); plotting 1D rows only.')
                     state['last_pseudo2d_mat'] = pseudo2d_mat
-                    fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder, pseudo2d_mat=pseudo2d_mat, axes_height_scale=float(axes_height_scale))
+                    fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder, pseudo2d_mat=pseudo2d_mat, axes_height_scale=float(axes_height_scale),
+                        debug_subsequence_params=bool(debug_subsequence_params), subsequence_debug=subsequence_debug)
                     if fig is not None:
                         ## Display as PNG bytes so it renders under non-inline backends (e.g. AGG) where ``ipy_display(fig)`` only prints the repr:
                         import io
@@ -9288,9 +9478,7 @@ class SpatialSubsequencePosthocExplorer:
                         state['last_fig'] = fig
                         plt.close(fig)
                     if bool(show_steps_cb.value):
-                        parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[0])
-                        parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[-1])
-                        cls.show_steps_for_epoch(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, out_path=Path('.').resolve().joinpath(f'_tmp_spatial_steps_{sess}_epoch{epoch_idx}.png'), display=True)
+                        cls.show_steps_for_epoch(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, out_path=Path('.').resolve().joinpath(f'_tmp_spatial_steps_{sess}_epoch{epoch_idx}.png'), display=True, **active_params)
                 except Exception as e:
                     print(f'WARN: epoch browser H5/plot failed: {e}')
         ## END def _render_epoch...
@@ -9324,7 +9512,36 @@ class SpatialSubsequencePosthocExplorer:
             w.observe(_render_epoch, names='value')
         ## END for w in (joint_dd, show_steps_cb)...
 
-        ui = widgets.VBox([widgets.HBox([session_dd, epoch_dd, joint_dd, show_steps_cb]), browser_out])
+        def _on_param_change(_change=None):
+            for k, w in param_widgets.items():
+                state['subsequence_params'][k] = (int(w.value) if isinstance(w, widgets.IntSlider) else float(w.value))
+            ## END for k, w in param_widgets.items()...
+            _update_formula_readout()
+            if bool(state.get('_suspend_render', False)):
+                return
+            _render_epoch()
+        ## END def _on_param_change...
+
+        def _on_reset_params(_btn=None):
+            state['_suspend_render'] = True
+            try:
+                for k, w in param_widgets.items():
+                    w.value = (int(_default_params[k]) if isinstance(w, widgets.IntSlider) else float(_default_params[k]))
+                ## END for k, w in param_widgets.items()...
+            finally:
+                state['_suspend_render'] = False
+            _on_param_change()
+        ## END def _on_reset_params...
+
+        for w in param_widgets.values():
+            w.observe(_on_param_change, names='value')
+        ## END for w in param_widgets.values()...
+
+        if params_panel is not None:
+            reset_btn.on_click(_on_reset_params)
+        state['param_widgets'] = param_widgets
+
+        ui = widgets.VBox([widgets.HBox([session_dd, epoch_dd, joint_dd, show_steps_cb])] + ([params_panel] if (params_panel is not None) else []) + [browser_out])
         if bool(display):
             ipy_display(ui)
         _refresh_epoch_options()

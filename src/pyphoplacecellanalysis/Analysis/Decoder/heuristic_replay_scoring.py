@@ -2596,6 +2596,11 @@ class SpatialSubsequenceExtraction:
     DECODER_COLOR_DICT: ClassVar[Dict[str, str]] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # matches Figure 5 decoder legend colors
     DECODER_DISPLAY_NAME_DICT: ClassVar[Dict[str, str]] = {'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$'}  # Long◀ / Long▶ / Short◀ / Short▶ via mathtext (many fonts lack U+25C0/U+25B6; matches Figure 5 legend)
     SPATIAL_SUBSEQUENCE_COLUMNS: ClassVar[List[str]] = ['epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'joint_subsequence_idx', 'decoder_name', 'direction', 'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint']
+    ## Shared defaults for `extract_spatial_subsequences` kwargs (also used by the interactive epoch-browser controls so they cannot drift):
+    DEFAULT_SUBSEQUENCE_PARAMS: ClassVar[Dict[str, Any]] = dict(w_sharpness=0.4, w_locality=0.6, position_like_score_cutoff=0.55, sigma_tolerated_track_length_percent=0.20, noise_threshold_percent=0.02,
+        same_thresh_cm=10.7, max_jump_distance_cm=60.0, max_ignore_bins=2, max_stationary_bins=4, min_moving_bins=3, max_bridge_bins=2)
+    ## Per-bin reason codes recorded in `debug['reason_by_decoder']` (first failure wins):
+    BIN_REASON_DESCRIPTIONS: ClassVar[Dict[str, str]] = {'pli': 'PLI score below gate (or empty column)', 'stat': 'stationary run > max_stationary_bins', 'short': 'run shorter than min_moving_bins', 'trv': 'run travel <= same_thresh_cm', 'intr': 'bridged hole/intrusion inside kept run', 'kept': 'member of a kept run'}
 
 
     @classmethod
@@ -2710,14 +2715,36 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    def _runs_for_decoder(cls, decoder_name: str, gated_map: NDArray, x_edges: NDArray, time_centers: NDArray, time_edges: NDArray, same_thresh_cm: float, max_ignore_bins: int, max_jump_distance_cm: float, min_moving_bins: int, max_bridge_bins: int, decoder_track_length: Optional[float]) -> Tuple[List[Dict[str, Any]], NDArray]:
-        """Partition one gated MAP into moving runs. Second return is a per-bin intrusion mask (True on holes and bridged intrusions inside kept runs)."""
+    def _runs_for_decoder(cls, decoder_name: str, gated_map: NDArray, x_edges: NDArray, time_centers: NDArray, time_edges: NDArray, same_thresh_cm: float, max_ignore_bins: int, max_jump_distance_cm: float, min_moving_bins: int, max_bridge_bins: int, decoder_track_length: Optional[float], reason_out: Optional[NDArray] = None, jump_splits_out: Optional[List[Tuple[int, float]]] = None) -> Tuple[List[Dict[str, Any]], NDArray]:
+        """Partition one gated MAP into moving runs. Second return is a per-bin intrusion mask (True on holes and bridged intrusions inside kept runs).
+
+        Optional ``reason_out`` (length ``n_t`` object array, pre-filled with ``'pli'``/``'stat'``) is updated in place with ``'short'``/``'trv'``/``'intr'``/``'kept'`` (see ``BIN_REASON_DESCRIPTIONS``).
+        Optional ``jump_splits_out`` is extended with ``(abs_bin, delta_cm)`` for adjacent finite MAP steps exceeding ``max_jump_distance_cm``.
+        """
         n_t = int(len(gated_map))
         intrusion = np.zeros((n_t,), dtype=bool)
         runs: List[Dict[str, Any]] = []
         x_edges_arr = np.asarray(x_edges, dtype=float).reshape(-1)
+
+        def _subfn_set_reason(abs_start: int, abs_stop_inclusive: int, code: str, only_finite: bool = True):
+            if reason_out is None:
+                return
+            for abs_i in range(int(abs_start), int(abs_stop_inclusive) + 1):
+                if (not only_finite) or np.isfinite(gated_map[abs_i]):
+                    reason_out[abs_i] = code
+            ## END for abs_i in range(int(abs_start), int(abs_stop_inclusive) + 1)...
+
         for seg_start, seg_end in cls._finite_segments(gated_map, max_bridge_bins=max_bridge_bins):
             seg_pos = np.asarray(gated_map[seg_start:seg_end], dtype=float).copy()
+            ## Finite bins in this segment default to 'short' until a kept/trv run claims them:
+            _subfn_set_reason(seg_start, seg_end - 1, 'short')
+            if jump_splits_out is not None:
+                seg_finite_idx = np.flatnonzero(np.isfinite(seg_pos))
+                if len(seg_finite_idx) > 1:
+                    seg_finite_diff = np.diff(seg_pos[seg_finite_idx])
+                    for k_i in np.flatnonzero(np.abs(seg_finite_diff) > float(max_jump_distance_cm)):
+                        jump_splits_out.append((int(seg_start + seg_finite_idx[k_i + 1]), float(seg_finite_diff[k_i])))
+                    ## END for k_i in np.flatnonzero(...)...
             if int(np.sum(np.isfinite(seg_pos))) < int(min_moving_bins):
                 continue
             try:
@@ -2736,17 +2763,20 @@ class SpatialSubsequenceExtraction:
             for _, sub_row in sub_df.iterrows():
                 if ('len_excluding_both' not in sub_row.index) or (not np.isfinite(sub_row['len_excluding_both'])):
                     continue
-                if int(sub_row['len_excluding_both']) < int(min_moving_bins):
-                    continue
-                travel = float(sub_row['total_distance_traveled']) if ('total_distance_traveled' in sub_row.index and pd.notna(sub_row['total_distance_traveled'])) else 0.0
-                if travel <= float(same_thresh_cm):
-                    continue
                 local_first = int(sub_row['flat_idx_first']) if ('flat_idx_first' in sub_row.index and pd.notna(sub_row['flat_idx_first'])) else 0
                 local_last = int(sub_row['flat_idx_last']) if ('flat_idx_last' in sub_row.index and pd.notna(sub_row['flat_idx_last'])) else (len(seg_pos) - 1)
                 local_first = int(np.clip(local_first, 0, len(seg_pos) - 1))
                 local_last = int(np.clip(local_last, local_first, len(seg_pos) - 1))
+                if int(sub_row['len_excluding_both']) < int(min_moving_bins):
+                    _subfn_set_reason(seg_start + local_first, seg_start + local_last, 'short')
+                    continue
+                travel = float(sub_row['total_distance_traveled']) if ('total_distance_traveled' in sub_row.index and pd.notna(sub_row['total_distance_traveled'])) else 0.0
+                if travel <= float(same_thresh_cm):
+                    _subfn_set_reason(seg_start + local_first, seg_start + local_last, 'trv')
+                    continue
                 local_finite = np.flatnonzero(np.isfinite(seg_pos[local_first:local_last + 1]))
                 if len(local_finite) < int(min_moving_bins):
+                    _subfn_set_reason(seg_start + local_first, seg_start + local_last, 'short')
                     continue
                 trim_first = int(local_first + int(local_finite[0]))
                 trim_last = int(local_first + int(local_finite[-1]))
@@ -2758,6 +2788,8 @@ class SpatialSubsequenceExtraction:
                     part_intr = np.zeros((len(hole),), dtype=bool)
                 intr_mask = hole | part_intr
                 intrusion[abs_first:abs_last + 1] = intr_mask
+                if reason_out is not None:
+                    reason_out[abs_first:abs_last + 1] = np.where(intr_mask, 'intr', 'kept')
                 coverage = float(sub_row['track_coverage_score']) if ('track_coverage_score' in sub_row.index and pd.notna(sub_row['track_coverage_score'])) else 0.0
                 runs.append({
                     'decoder_name': str(decoder_name),
@@ -2805,11 +2837,13 @@ class SpatialSubsequenceExtraction:
     parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int = 0,
     position_like_score_cutoff: Optional[float] = None, same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
     max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2, decoder_track_length_by_decoder: Optional[Dict[str, float]] = None,
+    w_sharpness: float = 0.4, w_locality: float = 0.6, sigma_tolerated_track_length_percent: Optional[float] = None, noise_threshold_percent: float = 0.02,
     pli_score_stack_fn: Optional[Callable] = None, return_debug: bool = False) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
         """Extract joint spatial subsequences for one epoch.
 
         ``posterior_by_decoder`` values are ``(n_pos, n_t)``. ``time_bin_edges`` has length ``n_t + 1``.
         One output row per decoder that contributes to a joint subsequence.
+        PLI score per bin is ``w_sharpness * sharpness + w_locality * locality`` (see ``PositionLikePosteriorScoring.calculate_pli_1d_scores_stack``).
         """
         if pli_score_stack_fn is None:
             from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import PositionLikePosteriorScoring
@@ -2836,26 +2870,37 @@ class SpatialSubsequenceExtraction:
         gated_by_decoder: Dict[str, NDArray] = {}
         stationary_by_decoder: Dict[str, NDArray] = {}
         intrusion_by_decoder: Dict[str, NDArray] = {}
+        sharpness_by_decoder: Dict[str, NDArray] = {}
+        locality_by_decoder: Dict[str, NDArray] = {}
+        reason_by_decoder: Dict[str, NDArray] = {}
+        jump_splits_by_decoder: Dict[str, List[Tuple[int, float]]] = {}
         runs: List[Dict[str, Any]] = []
         for decoder_name in decoder_names:
             posterior = np.asarray(posterior_by_decoder[decoder_name], dtype=float)
             x_edges = x_edges_by_decoder[decoder_name]
-            scored = pli_score_stack_fn(posterior, x_edges)
+            scored = pli_score_stack_fn(posterior, x_edges, w_sharpness=float(w_sharpness), w_locality=float(w_locality), noise_threshold_percent=float(noise_threshold_percent), sigma_tolerated_track_length_percent=sigma_tolerated_track_length_percent)
             score = np.asarray(scored['score'], dtype=float).reshape(-1)
             raw_map = np.asarray(scored['map_cm'], dtype=float).reshape(-1)
             is_pl = np.isfinite(score) & np.isfinite(raw_map) & (score >= float(position_like_score_cutoff))
             gated = raw_map.copy()
             gated[~is_pl] = np.nan
             gated, is_stationary = cls._mask_long_stationary_runs(gated, same_thresh_cm=float(same_thresh_cm), max_stationary_bins=int(max_stationary_bins))
+            reason = np.full((n_t,), 'pli', dtype=object)
+            reason[is_stationary] = 'stat'
+            jump_splits: List[Tuple[int, float]] = []
             track_len = None
             if (decoder_track_length_by_decoder is not None) and (decoder_name in decoder_track_length_by_decoder):
                 track_len = decoder_track_length_by_decoder[decoder_name]
-            dec_runs, intrusion = cls._runs_for_decoder(decoder_name, gated, x_edges, centers, edges, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), max_jump_distance_cm=float(max_jump_distance_cm), min_moving_bins=int(min_moving_bins), max_bridge_bins=int(max_bridge_bins), decoder_track_length=track_len)
+            dec_runs, intrusion = cls._runs_for_decoder(decoder_name, gated, x_edges, centers, edges, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), max_jump_distance_cm=float(max_jump_distance_cm), min_moving_bins=int(min_moving_bins), max_bridge_bins=int(max_bridge_bins), decoder_track_length=track_len, reason_out=reason, jump_splits_out=jump_splits)
             score_by_decoder[decoder_name] = score
             raw_map_by_decoder[decoder_name] = raw_map
             gated_by_decoder[decoder_name] = gated
             stationary_by_decoder[decoder_name] = is_stationary
             intrusion_by_decoder[decoder_name] = intrusion
+            sharpness_by_decoder[decoder_name] = np.asarray(scored.get('sharpness', np.full((n_t,), np.nan)), dtype=float).reshape(-1)
+            locality_by_decoder[decoder_name] = np.asarray(scored.get('locality', np.full((n_t,), np.nan)), dtype=float).reshape(-1)
+            reason_by_decoder[decoder_name] = reason
+            jump_splits_by_decoder[decoder_name] = jump_splits
             runs.extend(dec_runs)
         ## END for decoder_name in decoder_names...
 
@@ -2898,10 +2943,16 @@ class SpatialSubsequenceExtraction:
                 'gated_map_by_decoder': gated_by_decoder,
                 'stationary_by_decoder': stationary_by_decoder,
                 'intrusion_by_decoder': intrusion_by_decoder,
+                'sharpness_by_decoder': sharpness_by_decoder,
+                'locality_by_decoder': locality_by_decoder,
+                'reason_by_decoder': reason_by_decoder,
+                'jump_splits_by_decoder': jump_splits_by_decoder,
                 'time_bin_edges': edges,
                 'position_like_score_cutoff': float(position_like_score_cutoff),
                 'decoder_names': decoder_names,
                 'epoch_idx': int(epoch_idx),
+                'params': dict(w_sharpness=float(w_sharpness), w_locality=float(w_locality), position_like_score_cutoff=float(position_like_score_cutoff), sigma_tolerated_track_length_percent=sigma_tolerated_track_length_percent, noise_threshold_percent=float(noise_threshold_percent),
+                    same_thresh_cm=float(same_thresh_cm), max_jump_distance_cm=float(max_jump_distance_cm), max_ignore_bins=int(max_ignore_bins), max_stationary_bins=int(max_stationary_bins), min_moving_bins=int(min_moving_bins), max_bridge_bins=int(max_bridge_bins)),
             }
         return out_df, debug
 
@@ -3971,6 +4022,7 @@ class SpatialSubsequenceExtraction:
     same_thresh_cm: float = 10.7, max_ignore_bins: int = 2, max_jump_distance_cm: float = 60.0,
     max_stationary_bins: int = 4, min_moving_bins: int = 3, max_bridge_bins: int = 2,
     decoder_track_length_by_decoder: Optional[Dict[str, float]] = None, position_like_score_cutoff: Optional[float] = None,
+    w_sharpness: float = 0.4, w_locality: float = 0.6, sigma_tolerated_track_length_percent: Optional[float] = None, noise_threshold_percent: float = 0.02,
     pli_score_stack_fn: Optional[Callable] = None, dpi: int = 120) -> Optional[str]:
         """Step-by-step figure for one epoch: raw posteriors, PLI, MAP, joint cuts, then the cut-out result."""
         import os
@@ -3981,7 +4033,8 @@ class SpatialSubsequenceExtraction:
         from pathlib import Path
         from matplotlib.gridspec import GridSpec
 
-        spatial_df, debug = cls.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_epoch_start, parent_epoch_stop=parent_epoch_stop, epoch_idx=epoch_idx, position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder, pli_score_stack_fn=pli_score_stack_fn, return_debug=True)
+        spatial_df, debug = cls.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_epoch_start, parent_epoch_stop=parent_epoch_stop, epoch_idx=epoch_idx, position_like_score_cutoff=position_like_score_cutoff, same_thresh_cm=same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, max_stationary_bins=max_stationary_bins, min_moving_bins=min_moving_bins, max_bridge_bins=max_bridge_bins, decoder_track_length_by_decoder=decoder_track_length_by_decoder,
+            w_sharpness=w_sharpness, w_locality=w_locality, sigma_tolerated_track_length_percent=sigma_tolerated_track_length_percent, noise_threshold_percent=noise_threshold_percent, pli_score_stack_fn=pli_score_stack_fn, return_debug=True)
         if (debug is None) or (len(debug.get('decoder_names', [])) < 1):
             return None
         names: List[str] = list(debug['decoder_names'])
@@ -4032,7 +4085,7 @@ class SpatialSubsequenceExtraction:
         ax_pli.axhline(cutoff, color='black', linestyle='--', linewidth=0.8, label=f'cutoff {cutoff:.2f}')
         ax_pli.set_xlim(0, x_max)
         ax_pli.set_ylim(-0.02, 1.02)
-        ax_pli.set_title('2. Position-like score (bins below the cutoff cannot start a trajectory)')
+        ax_pli.set_title(f'2. Position-like score = {float(w_sharpness):.2f}×sharpness + {float(w_locality):.2f}×locality (bins below the cutoff cannot start a trajectory)')
         ax_pli.legend(fontsize=6, ncol=min(5, n_dec + 1), loc='upper right')
         ax_pli.tick_params(labelsize=6)
 
