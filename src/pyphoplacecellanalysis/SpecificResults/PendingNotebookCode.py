@@ -14280,10 +14280,47 @@ class InteractiveTimeBinPainter:
         return self.selected_ranges_dict_to_epoch_df(self.selected_ranges_dict, bin_edges=edges)
 
 
-    def _bin_index_from_event(self, event) -> Optional[int]:
+    def _is_valid_bin_index(self, bin_index: int) -> bool:
+        """Reject negative bins and, when bin_edges is set, indices outside [0, n_bins)."""
+        if bin_index < 0:
+            return False
+        if self.bin_edges is not None:
+            n_bins = len(self.bin_edges) - 1
+            if bin_index >= n_bins:
+                return False
+        return True
+
+
+    def _bin_index_from_display(self, event, ax_id: Any) -> Optional[int]:
+        """Map display pointer position into `ax_id`'s data x, then to a validated bin index."""
+        if (event is None) or (event.x is None) or (event.y is None):
+            return None
+        ax = self.ax_dict[ax_id]
+        try:
+            xdata, _ydata = ax.transData.inverted().transform((event.x, event.y))
+        except Exception:
+            return None
+        if not np.isfinite(xdata):
+            return None
+        x_min, x_max = sorted(ax.get_xlim())
+        if (xdata < x_min) or (xdata >= x_max):
+            return None
+        bin_index = int(np.floor(xdata))
+        if not self._is_valid_bin_index(bin_index):
+            return None
+        return bin_index
+
+
+    def _bin_index_from_event(self, event, ax_id: Optional[Any] = None) -> Optional[int]:
+        """Resolve a bin index from an event; when `ax_id` is given, use that axes' display→data transform."""
+        if ax_id is not None:
+            return self._bin_index_from_display(event, ax_id)
         if (event is None) or (event.xdata is None):
             return None
-        return int(np.floor(event.xdata))
+        bin_index = int(np.floor(event.xdata))
+        if not self._is_valid_bin_index(bin_index):
+            return None
+        return bin_index
 
 
     def _ax_id_from_event(self, event) -> Optional[Any]:
@@ -14301,11 +14338,13 @@ class InteractiveTimeBinPainter:
 
             self.fig.canvas.draw_idle()
         if self._is_painting:
-            bin_index = self._bin_index_from_event(event)
-            if bin_index is None:
-                return
-            paint_ax_id = self._active_ax_id if (self._active_ax_id is not None) else ax_id
+            paint_ax_id = self._active_ax_id
             if paint_ax_id is None:
+                return
+            # Map pointer through the active axes' transform so sibling shared-x axes keep working,
+            # while unrelated axes / padded margins outside the active xlim are ignored.
+            bin_index = self._bin_index_from_display(event, paint_ax_id)
+            if bin_index is None:
                 return
             self._paint_bin_span(paint_ax_id, bin_index)
 
@@ -14314,7 +14353,7 @@ class InteractiveTimeBinPainter:
         ax_id = self._ax_id_from_event(event)
         if ax_id is None:
             return
-        bin_index = self._bin_index_from_event(event)
+        bin_index = self._bin_index_from_event(event, ax_id=ax_id)
         if bin_index is None:
             return
         # Left button paints; right button (or Shift+left) erases
@@ -14363,6 +14402,8 @@ class InteractiveTimeBinPainter:
 
 
     def select_bin(self, ax_id: Any, bin_index: int, redraw: bool = True):
+        if not self._is_valid_bin_index(bin_index):
+            return
         artists = self._selected_artists_dict[ax_id]
         if bin_index in artists:
             return
