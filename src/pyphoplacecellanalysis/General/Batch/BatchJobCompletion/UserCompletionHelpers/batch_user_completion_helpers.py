@@ -5908,7 +5908,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       split_PBEs_on_heuristic_subsequences: bool = True,
                                                                       use_PBE_epochs_from_subsequences: bool = False, required_min_percentage_of_active_cells: Optional[float] = None,
                                                                       min_num_time_bins_for_subsequence_pbe: Optional[int] = 3, subseq_len_ignoring_intrusions: Optional[int] = 5, subseq_track_coverage_score: Optional[float] = 0.15,
-                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray', should_plot_context_accumulator_tracks: bool = False,
+                                                                      keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
+                                                                      layout_preset: str = 'pseudo2D-focused', layout_overrides: Optional[Dict[str, Any]] = None, should_plot_context_accumulator_tracks: Optional[bool] = None,
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
                                                                       export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True, return_interactive_render_fn: bool = False,
                                                                       spatial_subseq_steps_epoch_start_t_dict: Optional[Dict[str, Any]] = None, spatial_subseq_steps_epoch_start_ts: Optional[List[float]] = None, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
@@ -5925,7 +5926,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `export_decoded_posteriors_h5=True` (default), the same parent-PBE 1D (+ Pseudo2D) decodes used for those CSVs are written beside them under ``self.collected_outputs_path`` as ``(decoded_posteriors)_tbin-…h5`` (epoch-browser compatible; wall-clock starts match CSV `parent_epoch_start`).
 
-    The two running-cumulative accumulator tracks (4-context marginal seconds and joint soft occupancy) are only drawn when `should_plot_context_accumulator_tracks=True` (default False).
+    Track heights (GridSpec height ratios), hidden tracks and under-label font sizes come from `layout_preset`: `'pseudo2D-focused'` (default; half-height 1D posterior+raster groups, 1.3x pseudo2D, half-height context marginals, accumulator tracks hidden) or `'accumulated-occ-focused'` (previous layout with both running-cumulative accumulator tracks shown).
+    Any preset key can be overridden via `layout_overrides={...}` or directly as a kwarg (e.g. `dec_post_h=1.5`); an explicit `should_plot_context_accumulator_tracks=True/False` wins over both. The resolved config is returned in `callback_outputs['layout_config']`.
 
     When `return_interactive_render_fn=True` (interactive pipeline / notebook use), the headless Agg/offscreen/ioff setup is skipped and the function returns right after all per-event plot data and `chunk_event_ranges` are built (no combined PNG and no post-render spatial/flow PNGs). `callback_outputs['render_event_chunk_figure_fn']` is then `_subfn_render_event_chunk_figure` bound with `return_fig=True`: call it as `fig = fn(chunk_idx=0, total_chunks=1, event_i0=0, event_i1=20)` to get a live matplotlib figure.
 
@@ -6066,6 +6068,33 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     else:
         spatial_subseq_steps_epoch_idxs = [int(x) for x in list(spatial_subseq_steps_epoch_idxs)]
 
+    ## Layout presets (GridSpec height ratios; inches per ratio unit are fixed by `figsize_height`, so changing a height changes the figure height):
+    layout_presets: Dict[str, Dict[str, Any]] = {
+        'pseudo2D-focused': dict(dec_post_h=1.1, dec_rast_h=0.75, subseq_strip_h=0.28, dec_spacer_h=0.32, last_dec_spacer_h=0.28, panel_gap_h=0.14,
+                                 pseudo2d_raw_h=2.6 * 1.3, context_marg_h=1.1 * 0.5, cum_ctx_h=1.1, cum_occ_h=2.8, should_plot_context_accumulator_tracks=False,
+                                 underlabel_start_t_fontsize=6.5, underlabel_epoch_id_fontsize_delta=1.25),
+        'accumulated-occ-focused': dict(dec_post_h=2.2, dec_rast_h=1.5, subseq_strip_h=0.28, dec_spacer_h=0.32, last_dec_spacer_h=0.28, panel_gap_h=0.14,
+                                        pseudo2d_raw_h=2.6, context_marg_h=1.1, cum_ctx_h=1.1, cum_occ_h=2.8, should_plot_context_accumulator_tracks=True,
+                                        underlabel_start_t_fontsize=5.5, underlabel_epoch_id_fontsize_delta=0.5),
+    }
+    layout_preset = str(layout_preset)
+    if layout_preset not in layout_presets:
+        raise ValueError(f'unknown layout_preset={layout_preset!r}; expected one of {list(layout_presets.keys())}')
+    layout_cfg: Dict[str, Any] = dict(layout_presets[layout_preset])
+    if layout_overrides is not None:
+        _unknown_override_keys = [k for k in layout_overrides.keys() if k not in layout_cfg]
+        if len(_unknown_override_keys) > 0:
+            raise ValueError(f'unknown layout_overrides keys {_unknown_override_keys}; valid keys: {list(layout_cfg.keys())}')
+        layout_cfg.update(dict(layout_overrides))
+    for _layout_key in list(layout_cfg.keys()):
+        if _layout_key in kwargs:
+            layout_cfg[_layout_key] = kwargs.pop(_layout_key)
+    ## END for _layout_key in list(layout_cfg.keys())...
+
+    if should_plot_context_accumulator_tracks is not None:
+        layout_cfg['should_plot_context_accumulator_tracks'] = bool(should_plot_context_accumulator_tracks)
+    should_plot_context_accumulator_tracks = bool(layout_cfg['should_plot_context_accumulator_tracks'])
+
     print(f'figures_export_pbe_4decoder_pseudo2D_concat_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, active_ripple_decoding_time_bin_size={active_ripple_decoding_time_bin_size}, px_per_bin={px_per_bin}, split_PBEs_on_heuristic_subsequences={split_PBEs_on_heuristic_subsequences}, use_PBE_epochs_from_subsequences={use_PBE_epochs_from_subsequences}, keep_non_subsequence_PBEs_masked={keep_non_subsequence_PBEs_masked}, masked_pbe_cmap={masked_pbe_cmap}, subseq_heuristic_enable_debug_labels={subseq_heuristic_enable_debug_labels}, ...)', flush=True)
     callback_outputs: Dict[str, Any] = {
         'out_path': None, 'output_dir': None, 'n_chunks': None, 'n_pbes': None, 'n_significant_pbes': None, 'pbe_source': None,
@@ -6083,6 +6112,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'posterior_flow_trajectories_csv_path': None, 'n_posterior_flow_trajectory_rows': None, 'posterior_flow_trajectories_dual_cmap_path': None,
         'export_decoded_posteriors_h5': bool(export_decoded_posteriors_h5), 'decoded_posteriors_h5_path': None,
         'render_event_chunk_figure_fn': None, 'chunk_event_ranges': None,
+        'layout_preset': layout_preset, 'layout_config': dict(layout_cfg),
         'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
@@ -6594,7 +6624,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for ei in range(event_i0, event_i1)...
 
 
-    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 6.5, half_gap_bins: float = 1.6, y_axes_frac: float = -0.06) -> None:
+    def _subfn_draw_pbe_epoch_underlabels(ax, event_i0: int, event_i1: int, fontsize: float = 6.5, epoch_id_fontsize_delta: float = 1.25, half_gap_bins: float = 1.6, y_axes_frac: float = -0.06) -> None:
         """Two vertical labels under each PBE: ``delta_rel_start_t`` (left) and epoch ID (right); pair centered on column mid.
 
         ``delta_rel_start_t = start_t - t_delta`` when ``t_delta`` is finite. Gap is floored from font size so rotated time text does not hide the epoch ID.
@@ -6613,7 +6643,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         dx_nominal = float(max(float(half_gap_bins), font_gap_bins))
         xform = ax.get_xaxis_transform()
         start_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize), clip_on=False, color='#333333', zorder=50.0)
-        id_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize) + 1.25, fontweight='bold', clip_on=False, color='#111111', zorder=51.0)
+        id_kw = dict(rotation=90, ha='center', va='top', fontsize=float(fontsize) + float(epoch_id_fontsize_delta), fontweight='bold', clip_on=False, color='#111111', zorder=51.0)
         for ei in range(event_i0, event_i1):
             dx0 = float(display_x0s[ei])
             dx1 = float(display_x1s[ei])
@@ -6640,27 +6670,28 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         right_pad_in: float = 0.30 if is_last_chunk else 0.0
         fig_w_in: float = left_pad_in + data_w_in + right_pad_in
         ## Height ratios: [post, (subseq_strip), rast, spacer] × 4 decoders, then pseudo2D raw, 4-context marginals, and the optional cum. context / cum. soft occupancy accumulators:
-        dec_post_h: float = 1.1
-        dec_rast_h: float = 0.75
+        dec_post_h: float = float(layout_cfg['dec_post_h'])
+        dec_rast_h: float = float(layout_cfg['dec_rast_h'])
+        panel_gap_h: float = float(layout_cfg['panel_gap_h'])
         gs_height_ratios: List[float] = []
         for dec_i in range(4):
-            gs_height_ratios.extend([dec_post_h, 0.28, dec_rast_h] if enable_heuristic_subseq_strips else [dec_post_h, dec_rast_h])
-            gs_height_ratios.append(0.32 if (dec_i < 3) else 0.28)
+            gs_height_ratios.extend([dec_post_h, float(layout_cfg['subseq_strip_h']), dec_rast_h] if enable_heuristic_subseq_strips else [dec_post_h, dec_rast_h])
+            gs_height_ratios.append(float(layout_cfg['dec_spacer_h']) if (dec_i < 3) else float(layout_cfg['last_dec_spacer_h']))
         ## END for dec_i in range(4)...
 
         rows_per_decoder: int = 4 if enable_heuristic_subseq_strips else 3
         slot_raw: int = len(gs_height_ratios)
-        gs_height_ratios.extend([2.6 * 1.3, 0.14])
+        gs_height_ratios.extend([float(layout_cfg['pseudo2d_raw_h']), panel_gap_h])
         slot_marg: int = len(gs_height_ratios)
-        gs_height_ratios.append(1.1 * 0.5)
+        gs_height_ratios.append(float(layout_cfg['context_marg_h']))
         slot_cum_ctx: Optional[int] = None
         slot_occ: Optional[int] = None
         if should_plot_context_accumulator_tracks:
-            gs_height_ratios.append(0.14)
+            gs_height_ratios.append(panel_gap_h)
             slot_cum_ctx = len(gs_height_ratios)
-            gs_height_ratios.extend([1.1, 0.14])
+            gs_height_ratios.extend([float(layout_cfg['cum_ctx_h']), panel_gap_h])
             slot_occ = len(gs_height_ratios)
-            gs_height_ratios.append(2.8)
+            gs_height_ratios.append(float(layout_cfg['cum_occ_h']))
 
         ## Inches per ratio unit fixed from the original no-strip layout (ratio sum 24.06 over the 0.952-0.095 grid fraction of `figsize_height`), so `figsize_height` keeps its scale when panels are resized/omitted:
         inches_per_ratio_unit: float = float(figsize_height) * (0.952 - 0.095) / 24.06
@@ -6961,7 +6992,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             ax_bottom.set_xlabel(f'PBE display bins (fixed px/bin; events concatenated{cum_reset_note})', fontsize=8.0, fontweight='bold', loc='left', labelpad=22)
 
         ## Vertical start_t + epoch-ID pair under each PBE column (pair centered on column mid):
-        _subfn_draw_pbe_epoch_underlabels(ax_bottom, event_i0=event_i0, event_i1=event_i1)
+        _subfn_draw_pbe_epoch_underlabels(ax_bottom, event_i0=event_i0, event_i1=event_i1, fontsize=float(layout_cfg['underlabel_start_t_fontsize']), epoch_id_fontsize_delta=float(layout_cfg['underlabel_epoch_id_fontsize_delta']))
 
         ## Limegreen full-column borders for heuristic-shuffle-significant events in this chunk:
         for ei in range(event_i0, event_i1):
