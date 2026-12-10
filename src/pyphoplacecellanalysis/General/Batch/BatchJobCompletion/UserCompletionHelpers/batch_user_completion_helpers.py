@@ -5910,7 +5910,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       min_num_time_bins_for_subsequence_pbe: Optional[int] = 3, subseq_len_ignoring_intrusions: Optional[int] = 5, subseq_track_coverage_score: Optional[float] = 0.15,
                                                                       keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
-                                                                      export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True,
+                                                                      export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True, return_interactive_render_fn: bool = False,
                                                                       spatial_subseq_steps_epoch_start_t_dict: Optional[Dict[str, Any]] = None, spatial_subseq_steps_epoch_start_ts: Optional[List[float]] = None, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
@@ -5925,24 +5925,29 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `export_decoded_posteriors_h5=True` (default), the same parent-PBE 1D (+ Pseudo2D) decodes used for those CSVs are written beside them under ``self.collected_outputs_path`` as ``(decoded_posteriors)_tbin-…h5`` (epoch-browser compatible; wall-clock starts match CSV `parent_epoch_start`).
 
+    When `return_interactive_render_fn=True` (interactive pipeline / notebook use), the headless Agg/offscreen/ioff setup is skipped and the function returns right after all per-event plot data and `chunk_event_ranges` are built (no combined PNG and no post-render spatial/flow PNGs). `callback_outputs['render_event_chunk_figure_fn']` is then `_subfn_render_event_chunk_figure` bound with `return_fig=True`: call it as `fig = fn(chunk_idx=0, total_chunks=1, event_i0=0, event_i1=20)` to get a live matplotlib figure.
+
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
     """
     import io
     import math
     import os
+    import functools
     import traceback
     from copy import deepcopy
     from pathlib import Path
     from typing import Dict, List, Tuple, Optional, Any
-    os.environ.setdefault('MPLBACKEND', 'Agg')
-    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+    if not return_interactive_render_fn:
+        os.environ.setdefault('MPLBACKEND', 'Agg')
+        os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
     import numpy as np
     import pandas as pd
     from numpy.typing import NDArray
     from PIL import Image
     import matplotlib
-    matplotlib.use('Agg', force=False)
+    if not return_interactive_render_fn:
+        matplotlib.use('Agg', force=False)
     import matplotlib.pyplot as plt
     import matplotlib.patheffects as pe
     from matplotlib.collections import LineCollection
@@ -5950,7 +5955,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     from matplotlib.gridspec import GridSpec
     from matplotlib.lines import Line2D
     from matplotlib.patches import Rectangle
-    plt.ioff()
+    if not return_interactive_render_fn:
+        plt.ioff()
 
     from neuropy.core.epoch import ensure_dataframe, ensure_Epoch
     from neuropy.utils.matplotlib_helpers import get_heatmap_cmap
@@ -6074,6 +6080,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'spatial_subseq_steps_epoch_start_ts': list(spatial_subseq_steps_epoch_start_ts), 'spatial_subseq_steps_epoch_idxs': list(spatial_subseq_steps_epoch_idxs),
         'posterior_flow_trajectories_csv_path': None, 'n_posterior_flow_trajectory_rows': None, 'posterior_flow_trajectories_dual_cmap_path': None,
         'export_decoded_posteriors_h5': bool(export_decoded_posteriors_h5), 'decoded_posteriors_h5_path': None,
+        'render_event_chunk_figure_fn': None, 'chunk_event_ranges': None,
         'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
@@ -6620,8 +6627,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## END for ei in range(event_i0, event_i1)...
 
 
-    def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int) -> Image.Image:
-        """Render contiguous event indices `[event_i0, event_i1)` across all tracks into one Agg PIL image."""
+    def _subfn_render_event_chunk_figure(chunk_idx: int, total_chunks: int, event_i0: int, event_i1: int, return_fig: bool = False):
+        """Render contiguous event indices `[event_i0, event_i1)` across all tracks into one Agg PIL image (or the live matplotlib figure when `return_fig=True`)."""
         is_first_chunk: bool = (chunk_idx == 0)
         is_last_chunk: bool = (chunk_idx == (total_chunks - 1))
         chunk_x0: float = float(display_x0s[event_i0]) if (event_i1 > event_i0) else 0.0
@@ -7000,6 +7007,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                     zorder=110.0,
                 )
 
+        if return_fig:
+            return fig
         buf = io.BytesIO()
         fig.savefig(buf, format='png', dpi=int(dpi), facecolor=fig.get_facecolor(), edgecolor='none')
         plt.close(fig)
@@ -7647,6 +7656,13 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         pos_ms_tok: int = int(round(eff_tbin * 1000.0))
         if combined_image_basename is None:
             combined_image_basename = f'{self.BATCH_DATE_TO_USE}-{animal_exper_session}{extra_suffix_str}_tbin_{pos_ms_tok}ms_pbe_4decoder_pseudo2D_concat'
+
+        if return_interactive_render_fn:
+            callback_outputs.update(dict(render_event_chunk_figure_fn=functools.partial(_subfn_render_event_chunk_figure, return_fig=True), chunk_event_ranges=list(chunk_event_ranges), n_chunks=int(n_chunks), n_pbes=int(n_total_pbes), n_significant_pbes=int(n_significant_pbes),
+                                         pbe_source=str(resolved_pbe_source), used_heldout_train_decoders=bool(used_heldout_train_decoders), shuffle_significance_available=bool(shuffle_significance_available)))
+            print(f'\tinteractive render fn ready ({n_total_pbes} PBEs, {n_chunks} chunk(s)); skipping PNG export.', flush=True)
+            across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
+            return across_session_results_extended_dict
 
         output_dir: Path = self.collected_outputs_path.resolve().joinpath('pbe_4decoder_pseudo2D_concat')
         output_dir.mkdir(parents=True, exist_ok=True)
