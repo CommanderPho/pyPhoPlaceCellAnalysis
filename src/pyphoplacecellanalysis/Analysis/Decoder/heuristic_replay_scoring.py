@@ -3991,9 +3991,10 @@ class SpatialSubsequenceExtraction:
         windows = cls._joint_windows(spatial_df)
         cut_bins = sorted({int(start_bin) for (_j, start_bin, _end) in windows if int(start_bin) > 0})
 
-        ## Flat GridSpec (no nested subgridspec): MAP line rows get more height than posterior heatmap rows; one shared time label at section 4.
+        ## Flat GridSpec (no nested subgridspec): MAP line rows match the posterior heatmap row height; one shared time label at section 4.
         from matplotlib.ticker import NullFormatter, ScalarFormatter
-        raw_h, map_h, cut_h = 0.9, 1.85, 0.9
+        raw_h, cut_h = 0.9, 0.9
+        map_h = raw_h
         height_ratios = ([raw_h] * n_dec) + [1.05] + ([map_h] * n_dec) + ([cut_h] * n_dec) + [1.7]
         fig_h = max(12.0, 1.25 * float(sum(height_ratios)) + 1.8)
         fig = plt.figure(figsize=(11.5, fig_h), dpi=int(dpi))
@@ -4025,7 +4026,7 @@ class SpatialSubsequenceExtraction:
 
         raw_axes[0].set_title(f'1. Raw 1D posteriors  (epoch {int(epoch_idx)})')
         for name in names:
-            ax_pli.plot(np.arange(n_t), debug['score_by_decoder'][name], linewidth=1.0, label=cls.DECODER_DISPLAY_NAME_DICT.get(name, name), color=cls.DECODER_COLOR_DICT.get(name, None))
+            ax_pli.plot(np.arange(n_t), debug['score_by_decoder'][name], linewidth=1.0, marker='o', markersize=2.5, markeredgewidth=0, label=cls.DECODER_DISPLAY_NAME_DICT.get(name, name), color=cls.DECODER_COLOR_DICT.get(name, None))
         ## END for name in names...
 
         ax_pli.axhline(cutoff, color='black', linestyle='--', linewidth=0.8, label=f'cutoff {cutoff:.2f}')
@@ -4066,7 +4067,7 @@ class SpatialSubsequenceExtraction:
             if np.any(intrusion):
                 ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=18, c='crimson', marker='x', linewidths=0.7, zorder=3, label='intrusion')
             if np.any(kept):
-                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color=cls.DECODER_COLOR_DICT.get(name, 'C0'), linewidth=1.4, zorder=4, label='kept MAP')
+                ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color=cls.DECODER_COLOR_DICT.get(name, 'C0'), linewidth=1.4, marker='o', markersize=3.0, markeredgewidth=0, zorder=4, label='kept MAP')
             ax.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(name, name), fontsize=7, color=cls.DECODER_COLOR_DICT.get(name, 'black'))
             ax.set_ylim(*map_ylim)
             ax.set_xlim(0, x_max)
