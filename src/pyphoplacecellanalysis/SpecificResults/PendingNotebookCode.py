@@ -8993,6 +8993,8 @@ class SpatialSubsequencePosthocExplorer:
         max-jump split lines, a legend, and a parameter strip explaining why each bin is in or out.
         """
         import matplotlib.pyplot as plt
+        import matplotlib.transforms as mtransforms
+        from matplotlib.patches import Rectangle
 
         epoch_df = cls.epoch_rows(spatial_df, session_name=session_name, epoch_idx=epoch_idx)
         has_debug: bool = bool(debug_subsequence_params) and (subsequence_debug is not None) and ('reason_by_decoder' in subsequence_debug)
@@ -9049,6 +9051,8 @@ class SpatialSubsequencePosthocExplorer:
                 jid = int(row['joint_subsequence_idx']) if np.isfinite(row.get('joint_subsequence_idx', np.nan)) else -1
                 color = joint_color.get(jid, 'white')
                 ax_i.axvspan(start_bin - 0.5, end_bin + 0.5, color=color, alpha=0.22, linewidth=0)
+                ## Solid black outline (full row height) marks the final detected subsequence apart from the debug-colored bins:
+                ax_i.add_patch(Rectangle((start_bin - 0.5, 0.0), float(end_bin - start_bin + 1), 1.0, transform=mtransforms.blended_transform_factory(ax_i.transData, ax_i.transAxes), fill=False, edgecolor='black', linewidth=1.6, zorder=26, clip_on=False))
                 direction = int(row['direction']) if np.isfinite(row.get('direction', np.nan)) else 0
                 n_joint = int(row['n_decoders_in_joint']) if np.isfinite(row.get('n_decoders_in_joint', np.nan)) else 1
                 ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='black', fontsize=6, ha='center', va='top')
@@ -9154,7 +9158,7 @@ class SpatialSubsequencePosthocExplorer:
 
         ax.axis('off')
         handles = [Patch(facecolor=cls.BIN_REASON_COLOR_DICT[k], alpha=0.15 * 2.0, edgecolor='none', label=f'{k}: {SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS.get(k, k)}') for k in ['pli', 'stat', 'short', 'trv', 'intr']]
-        handles.append(Patch(facecolor='C0', alpha=0.22, edgecolor='none', label='kept run (joint j#, direction d±, n decoders)'))
+        handles.append(Patch(facecolor=(0.12, 0.47, 0.71, 0.22), edgecolor='black', linewidth=1.6, label='kept run (joint j#, direction d±, n decoders)'))
         handles.append(Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='step > max_jump_distance_cm (Δcm)'))
         handles.append(Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'))
         ax.legend(handles=handles, loc='upper left', bbox_to_anchor=(0.0, 1.0), frameon=False, fontsize=8, handlelength=2.5, borderaxespad=0.0, ncol=2)
