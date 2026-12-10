@@ -4430,6 +4430,7 @@ class PrePostDeltaDistributionComparison:
                                          pbe_heuristic_passing_results=None, pbe_heuristic_p_value: Optional[float] = None,
                                          pbe_additional_filter_results=None, pbe_additional_filter_p_value: Optional[float] = None,
                                          pbe_additional_filter_label: Optional[str] = None, pbe_additional_filter_color: Optional[str] = None,
+                                         pbe_extra_filter_series: Optional[Sequence[Dict[str, Any]]] = None,
                                          ylabel: str = 'Session-mean $P_{Short}$', title: str = 'Decoded $P_{Short}$',
                                          group_labels: Tuple[str, str] = ('Laps', 'PBEs'), prepare_for_publication: bool = True,
                                          defer_show: bool = False, save_figure: bool = False, export_folder: Optional[Path] = None,
@@ -4454,6 +4455,10 @@ class PrePostDeltaDistributionComparison:
         Pass `pbe_additional_filter_results` (e.g. `*_sig_spearman_z`) for a third PBE series. With both additional + heuristic,
         each PBE column splits into three bars: all | additional | heuristic. Order is fixed; colors default to Tab10 blue
         then green (`FigureS8.ADDITIONAL_FILTER_PASSING_COLOR` / `HEURISTIC_PASSING_COLOR`).
+
+        Prefer `pbe_extra_filter_series` for N overlay predicates from `overlay_filter_panels` (Fig S8 a–d). Each entry is a dict
+        with ``results`` (run dict / session_summary), ``label``, optional ``color`` / ``p_value`` / ``predicate_key``.
+        When provided, it fully defines the extra PBE series (legacy additional/heuristic kwargs are ignored for bar building).
 
         Saving uses `FigureCollector` plus `PhoPublicationFigureHelper.rc_context_kwargs`. When `save_figure=True`, writes PDF/PNG
         via `build_and_write_to_file` (or `AcrossSessionsVisualizations.output_figure` if `export_folder` is omitted) and SVG via `fig.savefig`.
@@ -4562,16 +4567,41 @@ class PrePostDeltaDistributionComparison:
         if pbe_additional_filter_color is None:
             pbe_additional_filter_color = FigureS8.ADDITIONAL_FILTER_PASSING_COLOR
 
-        # Extra PBE overlay series drawn beside "all PBEs" (order: additional then heuristic when both present)
+        # Extra PBE overlay series drawn beside "all PBEs"
+        # Prefer `pbe_extra_filter_series` (Fig S8 overlay_filter_panels order); else legacy additional then heuristic.
         extra_pbe_series: List[Dict[str, Any]] = []
-        if include_pbes and (pbe_additional_session_summary is not None):
-            extra_pbe_series.append(dict(label=str(pbe_additional_filter_label), color=str(pbe_additional_filter_color), summary=pbe_additional_session_summary, p_value=pbe_additional_filter_p_value))
-        if include_pbes and (pbe_heuristic_session_summary is not None):
-            extra_pbe_series.append(dict(label=FigureS8.filter_predicate_display_label('is_heuristic_passing'), color=FigureS8.HEURISTIC_PASSING_COLOR, summary=pbe_heuristic_session_summary, p_value=pbe_heuristic_p_value))
-        ## END if include_pbes and (pbe_heuristic_session_summary is not None)...
+        if include_pbes and (pbe_extra_filter_series is not None):
+            for _series_i, _series_spec in enumerate(list(pbe_extra_filter_series)):
+                _pred_key = _series_spec.get('predicate_key', None)
+                _label = _series_spec.get('label', None)
+                if _label is None:
+                    _label = FigureS8.filter_predicate_display_label(_pred_key)
+                else:
+                    _label = FigureS8.filter_predicate_display_label(str(_label))
+                _color = _series_spec.get('color', None)
+                if _color is None:
+                    _color = FigureS8.overlay_filter_passing_color(_pred_key, series_index=int(_series_i))
+                _summary, _p_val = _coerce_session_summary(
+                    _series_spec.get('results', _series_spec.get('session_summary', None)),
+                    _series_spec.get('p_value', None),
+                    f'pbe_extra_filter_series[{_series_i}]', required=False,
+                )
+                if _summary is None:
+                    continue
+                extra_pbe_series.append(dict(label=str(_label), color=str(_color), summary=_summary, p_value=_p_val, predicate_key=_pred_key))
+            ## END for _series_i, _series_spec in enumerate(list(pbe_extra_filter_series))...
+        else:
+            if include_pbes and (pbe_additional_session_summary is not None):
+                extra_pbe_series.append(dict(label=str(pbe_additional_filter_label), color=str(pbe_additional_filter_color), summary=pbe_additional_session_summary, p_value=pbe_additional_filter_p_value))
+            if include_pbes and (pbe_heuristic_session_summary is not None):
+                extra_pbe_series.append(dict(label=FigureS8.filter_predicate_display_label('is_heuristic_passing'), color=FigureS8.HEURISTIC_PASSING_COLOR, summary=pbe_heuristic_session_summary, p_value=pbe_heuristic_p_value))
+            ## END if include_pbes and (pbe_heuristic_session_summary is not None)...
+        ## END if include_pbes and (pbe_extra_filter_series is not None)...
         n_extra_pbe: int = len(extra_pbe_series)
         has_pbe_extras: bool = (n_extra_pbe > 0)
         has_heuristic: bool = pbe_heuristic_session_summary is not None
+        if (not has_heuristic) and include_pbes:
+            has_heuristic = any(str(s.get('predicate_key', '')) in ('is_heuristic_passing', 'heuristic_passing') for s in extra_pbe_series)
 
         y_values = []
         x_labels = []
@@ -5844,6 +5874,16 @@ class FigureS8:
         'is_in_spatial_trajectory_subsequence': 'Spatial-trajectory',
         'is_not_novel_exposure': 'prior Short exposure',
     }
+    # Predicate key → overlay / summary-bar color (Tab10; distinct per Fig S8 panel)
+    FILTER_PREDICATE_COLORS: Dict[str, str] = {
+        'sig_spearman_z': ADDITIONAL_FILTER_PASSING_COLOR,  # blue
+        'is_heuristic_passing': HEURISTIC_PASSING_COLOR,  # green
+        'heuristic_passing': HEURISTIC_PASSING_COLOR,
+        'is_in_passing_heuristic_subsequence': '#ff7f0e',  # orange
+        'is_in_spatial_trajectory_subsequence': '#9467bd',  # purple
+        'is_not_novel_exposure': '#8c564b',  # brown
+    }
+    _OVERLAY_FILTER_COLOR_FALLBACKS: ClassVar[Tuple[str, ...]] = ('#1f77b4', '#ff7f0e', '#9467bd', '#8c564b', '#e377c2', '#7f7f7f', '#bcbd22', '#17becf')
     # Optional overlay predicates: skip panel (WARN) when missing from additional_filter_predicates instead of hard-failing.
     OPTIONAL_OVERLAY_FILTER_PREDICATES: ClassVar[Tuple[str, ...]] = (
         'is_in_passing_heuristic_subsequence',
@@ -5876,11 +5916,15 @@ class FigureS8:
 
 
     @classmethod
-    def overlay_filter_passing_color(cls, predicate_key: Optional[str]) -> str:
-        """Foreground color for overlay hist-scatter / summary bars — green for heuristic, Tab10 blue otherwise (e.g. sig_spearman_z)."""
-        if (predicate_key is not None) and (str(predicate_key) == 'is_heuristic_passing'):
-            return cls.HEURISTIC_PASSING_COLOR
-        return cls.ADDITIONAL_FILTER_PASSING_COLOR
+    def overlay_filter_passing_color(cls, predicate_key: Optional[str], series_index: int = 0) -> str:
+        """Foreground color for overlay hist-scatter / summary bars — known predicates use FILTER_PREDICATE_COLORS; else cycle fallbacks."""
+        if predicate_key is None:
+            return cls.ADDITIONAL_FILTER_PASSING_COLOR
+        key: str = str(predicate_key)
+        if key in cls.FILTER_PREDICATE_COLORS:
+            return str(cls.FILTER_PREDICATE_COLORS[key])
+        fallbacks = cls._OVERLAY_FILTER_COLOR_FALLBACKS
+        return str(fallbacks[int(series_index) % len(fallbacks)])
 
 
     @classmethod
@@ -6909,16 +6953,6 @@ class FigureS8:
                         ('S8a', 'sig_spearman_z'),
                         ('S8b', 'is_heuristic_passing'),
                         ('S8c', 'is_in_passing_heuristic_subsequence'),
-                    ),
-                    'pub_fig_size_key': 'full_width',
-                },
-                # Spatial-trajectory-only S8 (same overlay style; requires is_in_spatial_trajectory_subsequence mask+predicate):
-                'Figure S8 spatial-trajectory': {
-                    'figures_parent_folder': figures_root.joinpath(f'Figure S8 - Effect of Heuristic-filtering P_Short Scatter over Time - perTimeBin/Inputs/{figures_date}/spatial-trajectory').resolve(),
-                    'enable_heuristic_filtered_outputs': False,
-                    'enabled_granularities': ('_perTimeBin',),
-                    'enabled_epoch_kinds': ('PBEs',),
-                    'overlay_filter_panels': (
                         ('S8d', 'is_in_spatial_trajectory_subsequence'),
                     ),
                     'pub_fig_size_key': 'full_width',
@@ -7004,33 +7038,73 @@ class FigureS8:
                         ## END for suffix in ('_heuristic_passing', '_is_heuristic_passing')...
                         return None
 
-                    def _subfn_resolve_additional_filter_sibling_key(results_dict: Dict, pbes_key: str, overlay_panels) -> Tuple[Optional[str], Optional[str]]:
-                        """Return `(results_key, label)` for the first non-heuristic overlay predicate sibling of `pbes_key`."""
-                        candidate_suffixes: List[str] = []
+                    def _subfn_resolve_overlay_filter_series(results_dict: Dict, pbes_key: str, overlay_panels) -> List[Dict[str, Any]]:
+                        """Resolve all `overlay_filter_panels` predicates to summary-bar series specs (order preserved).
+
+                        Each returned dict: ``results_key``, ``predicate_key``, ``label``, ``color``.
+                        Soft-skips predicates whose stats sibling is missing from `results_dict`.
+                        """
+                        series_out: List[Dict[str, Any]] = []
+                        seen_pred_keys: Set[str] = set()
+                        candidate_pred_keys: List[str] = []
                         if overlay_panels is not None:
                             for _panel_id, pred_key in overlay_panels:
-                                if pred_key in (None, 'is_heuristic_passing'):
+                                if pred_key is None:
                                     continue
-                                candidate_suffixes.append(str(pred_key))
+                                candidate_pred_keys.append(str(pred_key))
                             ## END for _panel_id, pred_key in overlay_panels...
-                        if not candidate_suffixes:
-                            # Fallback: any sibling that is not heuristic
+                        if not candidate_pred_keys:
+                            # Legacy fallback: heuristic sibling + any other non-heuristic sibling (first only was old behavior; include all)
+                            heur_key = _subfn_resolve_heuristic_sibling_key(results_dict, pbes_key)
+                            if heur_key is not None:
+                                candidate_pred_keys.append('is_heuristic_passing')
                             prefix = f'{pbes_key}_'
                             for k in results_dict.keys():
                                 if (not str(k).startswith(prefix)) or str(k).endswith(('_heuristic_passing', '_is_heuristic_passing')):
                                     continue
-                                candidate_suffixes.append(str(k)[len(prefix):])
+                                candidate_pred_keys.append(str(k)[len(prefix):])
                             ## END for k in results_dict.keys()...
-                        for suffix in candidate_suffixes:
-                            candidate: str = f'{pbes_key}_{suffix}'
-                            if candidate in results_dict:
-                                return candidate, cls.filter_predicate_display_label(suffix)
-                        ## END for suffix in candidate_suffixes...
+                        for series_i, pred_key in enumerate(candidate_pred_keys):
+                            if pred_key in seen_pred_keys:
+                                continue
+                            seen_pred_keys.add(pred_key)
+                            results_key: Optional[str] = None
+                            # Heuristic: accept legacy *_heuristic_passing alias
+                            if pred_key in ('is_heuristic_passing', 'heuristic_passing'):
+                                results_key = _subfn_resolve_heuristic_sibling_key(results_dict, pbes_key)
+                                if results_key is None:
+                                    candidate = f'{pbes_key}_{pred_key}'
+                                    if candidate in results_dict:
+                                        results_key = candidate
+                            else:
+                                candidate = f'{pbes_key}_{pred_key}'
+                                if candidate in results_dict:
+                                    results_key = candidate
+                            if results_key is None:
+                                print(f'WARN: FigureS8 summary skipping overlay predicate {pred_key!r} — no stats sibling under {pbes_key!r}')
+                                continue
+                            series_out.append(dict(
+                                results_key=results_key,
+                                predicate_key=pred_key,
+                                label=cls.filter_predicate_display_label(pred_key),
+                                color=cls.overlay_filter_passing_color(pred_key, series_index=int(series_i)),
+                            ))
+                        ## END for series_i, pred_key in enumerate(candidate_pred_keys)...
+                        return series_out
+
+                    def _subfn_resolve_additional_filter_sibling_key(results_dict: Dict, pbes_key: str, overlay_panels) -> Tuple[Optional[str], Optional[str]]:
+                        """Compat: first non-heuristic overlay sibling `(results_key, label)`."""
+                        for spec in _subfn_resolve_overlay_filter_series(results_dict, pbes_key, overlay_panels):
+                            if str(spec['predicate_key']) in ('is_heuristic_passing', 'heuristic_passing'):
+                                continue
+                            return spec['results_key'], spec['label']
+                        ## END for spec in _subfn_resolve_overlay_filter_series(...)...
                         return None, None
 
                     def _subfn_iter_summary_four_bar_specs(results_dict: Dict, grainularity: str = '_perTimeBin'):
-                        """Yield `(group_key, laps_key, pbes_key, heuristic_key, additional_key, additional_label)` for pooled or split-by-group stats.
+                        """Yield `(group_key, laps_key, pbes_key, overlay_series_specs)` for pooled or split-by-group stats.
 
+                        `overlay_series_specs` lists all available `overlay_filter_panels` siblings (Fig S8 a–d).
                         Respects `fig_include_laps` / `fig_include_pbes` from `enabled_epoch_kinds` (missing kind → key is None).
                         """
                         heuristic_suffixes = ('_heuristic_passing', '_is_heuristic_passing')
@@ -7039,15 +7113,13 @@ class FigureS8:
                         have_laps: bool = fig_include_laps and (laps_base in results_dict)
                         have_pbes: bool = fig_include_pbes and (pbes_base in results_dict)
                         if have_laps and have_pbes:
-                            add_key, add_label = _subfn_resolve_additional_filter_sibling_key(results_dict, pbes_base, fig_overlay_filter_panels)
-                            yield None, laps_base, pbes_base, _subfn_resolve_heuristic_sibling_key(results_dict, pbes_base), add_key, add_label
+                            yield None, laps_base, pbes_base, _subfn_resolve_overlay_filter_series(results_dict, pbes_base, fig_overlay_filter_panels)
                             return
                         if have_pbes and (not fig_include_laps):
-                            add_key, add_label = _subfn_resolve_additional_filter_sibling_key(results_dict, pbes_base, fig_overlay_filter_panels)
-                            yield None, None, pbes_base, _subfn_resolve_heuristic_sibling_key(results_dict, pbes_base), add_key, add_label
+                            yield None, None, pbes_base, _subfn_resolve_overlay_filter_series(results_dict, pbes_base, fig_overlay_filter_panels)
                             return
                         if have_laps and (not fig_include_pbes):
-                            yield None, laps_base, None, None, None, None
+                            yield None, laps_base, None, []
                             return
 
                         # Split-by-group: prefer Laps-keyed groups when Laps included; else PBEs-keyed groups
@@ -7086,12 +7158,10 @@ class FigureS8:
                                     pbes_key = None
                                 else:
                                     continue
-                            add_key, add_label = (None, None)
-                            heur_key = None
+                            overlay_specs: List[Dict[str, Any]] = []
                             if pbes_key is not None:
-                                add_key, add_label = _subfn_resolve_additional_filter_sibling_key(results_dict, pbes_key, fig_overlay_filter_panels)
-                                heur_key = _subfn_resolve_heuristic_sibling_key(results_dict, pbes_key)
-                            yield group_name, laps_key, pbes_key, heur_key, add_key, add_label
+                                overlay_specs = _subfn_resolve_overlay_filter_series(results_dict, pbes_key, fig_overlay_filter_panels)
+                            yield group_name, laps_key, pbes_key, overlay_specs
                         ## END for group_name in ordered_groups...
 
                     summary_specs = list(_subfn_iter_summary_four_bar_specs(pre_post_delta_stats_results_dict, grainularity=grainularity))
@@ -7099,10 +7169,10 @@ class FigureS8:
                         print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for summary figure. Skipping for fig_name: "{fig_name}"')
                     elif fig_color_by_time_bin_size and (len(summary_specs) >= 1) and (summary_specs[0][0] is not None):
                         # Figure S3: one panel with side-by-side bars per time_bin_size (colors match scatter)
-                        ordered_tbins = [group_name for group_name, _, _, _, _, _ in summary_specs if group_name is not None]
+                        ordered_tbins = [group_name for group_name, _, _, _ in summary_specs if group_name is not None]
                         results_by_tbin = {
                             group_name: (pre_post_delta_stats_results_dict[laps_key], pre_post_delta_stats_results_dict[pbes_key])
-                            for group_name, laps_key, pbes_key, _heuristic_key, _add_key, _add_label in summary_specs
+                            for group_name, laps_key, pbes_key, _overlay_specs in summary_specs
                             if (group_name is not None) and (laps_key is not None) and (pbes_key is not None)
                         }
                         combined_basename: str = f'{fig_name}_SummaryStats_{grainularity_token}_by_time_bin_size'
@@ -7121,7 +7191,7 @@ class FigureS8:
                         fig_summary_dict = {}
                         group_svg_paths = []
                         group_pdf_paths = []
-                        for group_name, laps_key, pbes_key, heuristic_key, additional_key, additional_label in summary_specs:
+                        for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs:
                             combined_basename: str = _subfn_summary_fig_file_name('all' if (laps_key is not None and pbes_key is not None) else ('PBEs' if pbes_key is not None else 'Laps'), group_name)
                             save_folder = figures_parent_folder
                             if group_name is not None:
@@ -7149,12 +7219,27 @@ class FigureS8:
                                 plot_kwargs.setdefault('pbe_panel_title_subtitle', '')
                             if group_name is not None:
                                 plot_kwargs['title'] = f'Decoded $P_{{Short}}$ | {group_name}'
+                            # Build N overlay summary series from overlay_filter_panels (S8a–d); soft-skip missing stats.
+                            pbe_extra_filter_series: Optional[List[Dict[str, Any]]] = None
+                            if overlay_series_specs:
+                                pbe_extra_filter_series = []
+                                for _spec in overlay_series_specs:
+                                    _rk = _spec['results_key']
+                                    if _rk not in pre_post_delta_stats_results_dict:
+                                        continue
+                                    pbe_extra_filter_series.append(dict(
+                                        results=pre_post_delta_stats_results_dict[_rk],
+                                        predicate_key=_spec['predicate_key'],
+                                        label=_spec['label'],
+                                        color=_spec['color'],
+                                    ))
+                                ## END for _spec in overlay_series_specs...
+                                if len(pbe_extra_filter_series) < 1:
+                                    pbe_extra_filter_series = None
                             _out_extra_plot = PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
                                 None if laps_key is None else pre_post_delta_stats_results_dict[laps_key],
                                 None if pbes_key is None else pre_post_delta_stats_results_dict[pbes_key],
-                                pbe_heuristic_passing_results=None if heuristic_key is None else pre_post_delta_stats_results_dict.get(heuristic_key, None),
-                                pbe_additional_filter_results=None if additional_key is None else pre_post_delta_stats_results_dict.get(additional_key, None),
-                                pbe_additional_filter_label=additional_label,
+                                pbe_extra_filter_series=pbe_extra_filter_series,
                                 **plot_kwargs,
                             )
                             fig_summary_dict[group_name if group_name is not None else 'all'] = _out_extra_plot
@@ -7166,7 +7251,7 @@ class FigureS8:
                                     group_pdf_paths.append(a_path)
                             ## END for a_path in (_out_extra_plot.get('saved_paths') or [])...
 
-                        ## END for group_name, laps_key, pbes_key, heuristic_key, additional_key, additional_label in summary_specs...
+                        ## END for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs...
 
                         if (len(summary_specs) == 1) and (summary_specs[0][0] is None):
                             _out_figs_dict_dict_dict['fig_summary'] = fig_summary_dict['all']
