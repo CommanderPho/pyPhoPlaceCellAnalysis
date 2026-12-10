@@ -5911,7 +5911,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
                                                                       export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True,
-                                                                      spatial_subseq_steps_epoch_start_ts: Optional[List[float]] = None, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
+                                                                      spatial_subseq_steps_epoch_start_t_dict: Optional[Dict[str, Any]] = None, spatial_subseq_steps_epoch_start_ts: Optional[List[float]] = None, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
@@ -5921,7 +5921,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
     When `subseq_heuristic_enable_debug_labels=True`, tiny OverlayLabels-style heuristic scores are drawn centered above each per-decoder subsequence interval in the white gutter above each 1D posterior.
 
-    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar) and a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar). Step-by-step explainers (`*_spatial_subsequence_steps_epoch{i}.png`) are skipped unless `spatial_subseq_steps_epoch_start_ts` (preferred: absolute parent wall-clock starts, e.g. `[540.316]`) and/or legacy `spatial_subseq_steps_epoch_idxs` (e.g. `[3, 19, 150]`) is non-empty; starts are matched to parent PBE `start` within 0.01s. The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar).
+    When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar) and a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar). Step-by-step explainers (`*_spatial_subsequence_steps_epoch{i}.png`) are skipped unless this session has entries in `spatial_subseq_steps_epoch_start_t_dict` (preferred: `{session_key: start_t | [start_t, ...]}`, e.g. `{'kdiba_gor01_two_2006-6-12_16-53-46': 540.316}`), and/or global `spatial_subseq_steps_epoch_start_ts` / legacy `spatial_subseq_steps_epoch_idxs` is non-empty; starts are matched to parent PBE `start` within 0.01s. The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar).
 
     When `export_decoded_posteriors_h5=True` (default), the same parent-PBE 1D (+ Pseudo2D) decodes used for those CSVs are written beside them under ``self.collected_outputs_path`` as ``(decoded_posteriors)_tbin-…h5`` (epoch-browser compatible; wall-clock starts match CSV `parent_epoch_start`).
 
@@ -5991,14 +5991,59 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     subseq_heuristic_enable_debug_labels = bool(kwargs.pop('subseq_heuristic_enable_debug_labels', subseq_heuristic_enable_debug_labels)) if ('subseq_heuristic_enable_debug_labels' in kwargs) else bool(subseq_heuristic_enable_debug_labels)
     export_spatial_subsequences = bool(kwargs.pop('export_spatial_subsequences', export_spatial_subsequences)) if ('export_spatial_subsequences' in kwargs) else bool(export_spatial_subsequences)
     export_decoded_posteriors_h5 = bool(kwargs.pop('export_decoded_posteriors_h5', export_decoded_posteriors_h5)) if ('export_decoded_posteriors_h5' in kwargs) else bool(export_decoded_posteriors_h5)
+    if 'spatial_subseq_steps_epoch_start_t_dict' in kwargs:
+        spatial_subseq_steps_epoch_start_t_dict = kwargs.pop('spatial_subseq_steps_epoch_start_t_dict')
+    if spatial_subseq_steps_epoch_start_t_dict is None:
+        spatial_subseq_steps_epoch_start_t_dict = {}
+    else:
+        spatial_subseq_steps_epoch_start_t_dict = dict(spatial_subseq_steps_epoch_start_t_dict)
     if 'spatial_subseq_steps_epoch_start_ts' in kwargs:
         spatial_subseq_steps_epoch_start_ts = kwargs.pop('spatial_subseq_steps_epoch_start_ts')
+    ## Backward-compat: accidental dict passed as spatial_subseq_steps_epoch_start_ts → treat as session dict:
+    if isinstance(spatial_subseq_steps_epoch_start_ts, dict):
+        if len(spatial_subseq_steps_epoch_start_t_dict) < 1:
+            spatial_subseq_steps_epoch_start_t_dict = dict(spatial_subseq_steps_epoch_start_ts)
+        spatial_subseq_steps_epoch_start_ts = []
     if spatial_subseq_steps_epoch_start_ts is None:
         spatial_subseq_steps_epoch_start_ts = []
     elif isinstance(spatial_subseq_steps_epoch_start_ts, (int, float, np.integer, np.floating)):
         spatial_subseq_steps_epoch_start_ts = [float(spatial_subseq_steps_epoch_start_ts)]
     else:
         spatial_subseq_steps_epoch_start_ts = [float(x) for x in list(spatial_subseq_steps_epoch_start_ts)]
+    ## Resolve session-keyed starts for this session (preferred over global start_ts list):
+    def _subfn_normalize_start_ts_value(raw_val: Any) -> List[float]:
+        if raw_val is None:
+            return []
+        if isinstance(raw_val, (int, float, np.integer, np.floating)):
+            return [float(raw_val)]
+        return [float(x) for x in list(raw_val)]
+
+    _sess_ctx_for_steps = curr_active_pipeline.get_session_context()
+    _sess_key_underscore: str = str(_sess_ctx_for_steps.get_description(separator='_'))
+    _sess_key_dash: str = str(_sess_ctx_for_steps.get_description(separator='-'))
+    _sess_name_only: str = str(getattr(curr_active_pipeline, 'session_name', '') or '')
+    _sess_candidate_keys: List[str] = [k for k in [_sess_key_underscore, _sess_key_dash, _sess_name_only, str(curr_session_context)] if (k is not None) and (len(str(k)) > 0)]
+    _matched_dict_key: Optional[str] = None
+    for _cand_key in _sess_candidate_keys:
+        if _cand_key in spatial_subseq_steps_epoch_start_t_dict:
+            _matched_dict_key = str(_cand_key)
+            break
+    ## END for _cand_key in _sess_candidate_keys...
+
+    if _matched_dict_key is None:
+        ## Soft suffix / containment match (e.g. dict key uses underscore form while context string differs slightly):
+        for _dict_key in list(spatial_subseq_steps_epoch_start_t_dict.keys()):
+            _dk = str(_dict_key)
+            if any((_dk == _ck) or _ck.endswith(_dk) or _dk.endswith(_ck) for _ck in _sess_candidate_keys):
+                _matched_dict_key = _dk
+                break
+        ## END for _dict_key in list(spatial_subseq_steps_epoch_start_t_dict.keys())...
+
+    if _matched_dict_key is not None:
+        spatial_subseq_steps_epoch_start_ts = _subfn_normalize_start_ts_value(spatial_subseq_steps_epoch_start_t_dict[_matched_dict_key])
+        print(f'\tspatial_subseq_steps_epoch_start_t_dict matched key={_matched_dict_key!r} -> start_ts={spatial_subseq_steps_epoch_start_ts}', flush=True)
+    elif len(spatial_subseq_steps_epoch_start_t_dict) > 0:
+        print(f'\tspatial_subseq_steps_epoch_start_t_dict has {len(spatial_subseq_steps_epoch_start_t_dict)} entries but none matched this session (candidates={_sess_candidate_keys}); using global start_ts={spatial_subseq_steps_epoch_start_ts}', flush=True)
     if 'spatial_subseq_steps_epoch_idxs' in kwargs:
         spatial_subseq_steps_epoch_idxs = kwargs.pop('spatial_subseq_steps_epoch_idxs')
     # Legacy singular override → one-element list (no auto-pick when omitted)
@@ -6025,6 +6070,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'subseq_heuristic_enable_debug_labels': bool(subseq_heuristic_enable_debug_labels), 'n_subseq_heuristic_debug_label_entries': None,
         'export_spatial_subsequences': bool(export_spatial_subsequences), 'spatial_subsequences_csv_path': None, 'n_spatial_subsequence_rows': None,
         'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subsequences_steps_paths': None,
+        'spatial_subseq_steps_epoch_start_t_dict': dict(spatial_subseq_steps_epoch_start_t_dict), 'spatial_subseq_steps_epoch_start_t_dict_matched_key': _matched_dict_key,
         'spatial_subseq_steps_epoch_start_ts': list(spatial_subseq_steps_epoch_start_ts), 'spatial_subseq_steps_epoch_idxs': list(spatial_subseq_steps_epoch_idxs),
         'posterior_flow_trajectories_csv_path': None, 'n_posterior_flow_trajectory_rows': None, 'posterior_flow_trajectories_dual_cmap_path': None,
         'export_decoded_posteriors_h5': bool(export_decoded_posteriors_h5), 'decoded_posteriors_h5_path': None,
