@@ -8945,10 +8945,35 @@ class SpatialSubsequencePosthocExplorer:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['plot', 'spatial', 'overlay'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    def extract_epoch_pseudo2d_from_h5_dict(cls, out_dict: Dict[str, Any], target_start_t: float, epochs_name: str = 'ripple', pseudo2D_decoder_key: str = 'pseudo2D', start_tol_sec: float = 0.01) -> Optional[NDArray]:
+        """Stacked ``(4*n_x, n_t)`` raw Pseudo2D posterior (long_LR band at bottom) for the epoch matching ``target_start_t``, or None when the H5 has no Pseudo2D."""
+        dec_blob = out_dict.get(pseudo2D_decoder_key, {}).get(epochs_name, None) if (out_dict is not None) else None
+        ## H5 ``p_x_given_n`` is the context-summed x-marginal ``(n_x, T)``; the true ``(n_x, 4, T)`` pseudo2D is only in ``p_x_given_n_full``:
+        p_list = dec_blob.get('p_x_given_n_full', None) if (dec_blob is not None) else None
+        if (p_list is None) or (len(p_list) < 1):
+            return None
+        resolved_idx, _matched_start, _matched_dt = cls.resolve_h5_epoch_idx_by_start_t(out_dict, float(target_start_t), epochs_name=epochs_name, decoder_names=[pseudo2D_decoder_key], start_tol_sec=float(start_tol_sec))
+        if int(resolved_idx) >= len(p_list):
+            return None
+        arr = np.asarray(p_list[int(resolved_idx)], dtype=float)
+        if arr.ndim != 3:
+            return None
+        ## Prefer (n_x, n_ctx, T); fall back to (n_x, T, n_ctx):
+        if arr.shape[1] == 4:
+            return np.concatenate([arr[:, ci, :] for ci in range(4)], axis=0)
+        if arr.shape[2] == 4:
+            return np.concatenate([arr[:, :, ci] for ci in range(4)], axis=0)
+        return None
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['plot', 'spatial', 'overlay'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction._draw_pseudo2d_context_export_rows'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
     def plot_parent_pbe_with_overlays(cls, session_name: str, epoch_idx: int, spatial_df: pd.DataFrame, posterior_by_decoder: Dict[str, NDArray],
-    time_bin_edges: NDArray, x_edges_by_decoder: Optional[Dict[str, NDArray]] = None, decoder_names: Optional[List[str]] = None, ax=None, title: Optional[str] = None):
-        """4-row posterior imshow for one parent PBE with joint-subsequence window overlays from the CSV."""
+    time_bin_edges: NDArray, x_edges_by_decoder: Optional[Dict[str, NDArray]] = None, decoder_names: Optional[List[str]] = None, ax=None, title: Optional[str] = None, pseudo2d_mat: Optional[NDArray] = None, axes_height_scale: float = 0.25):
+        """4-row posterior imshow for one parent PBE with joint-subsequence window overlays from the CSV.
+
+        Optional ``pseudo2d_mat`` (stacked ``(4*n_x, n_t)``) adds a bottom row styled like the batch ``*_spatial_subsequences.png`` pseudo2D raw row.
+        """
         import matplotlib.pyplot as plt
 
         epoch_df = cls.epoch_rows(spatial_df, session_name=session_name, epoch_idx=epoch_idx)
@@ -8959,19 +8984,30 @@ class SpatialSubsequencePosthocExplorer:
             print(f'plot_parent_pbe_with_overlays: no posteriors for session={session_name} epoch_idx={epoch_idx}')
             return None, None
 
-        fig, axes = plt.subplots(len(names), 1, figsize=(11.0, 1.35 * len(names) + 1.2), sharex=True, constrained_layout=True)
-        axes_arr = np.atleast_1d(axes)
+        has_pseudo2d: bool = (pseudo2d_mat is not None) and (np.ndim(pseudo2d_mat) == 2) and (int(np.shape(pseudo2d_mat)[1]) > 0)
+        n_rows: int = len(names) + (1 if has_pseudo2d else 0)
+        ## Pseudo2D row ratio matches the batch export (1D posterior 2.2 : pseudo2D raw 2.6):
+        height_ratios = [1.0] * len(names) + ([2.6 / 2.2] if has_pseudo2d else [])
+        fig, axes = plt.subplots(n_rows, 1, figsize=(11.0, float(axes_height_scale) * (1.35 * len(names) + (1.6 if has_pseudo2d else 0.0)) + 1.2), sharex=True, constrained_layout=True, gridspec_kw=dict(height_ratios=height_ratios))
+        all_axes_arr = np.atleast_1d(axes)
+        axes_arr = all_axes_arr[:len(names)]
         cmap_tab = plt.get_cmap('tab10')
         joint_ids = sorted(pd.to_numeric(epoch_df['joint_subsequence_idx'], errors='coerce').dropna().unique().astype(int).tolist()) if ('joint_subsequence_idx' in epoch_df.columns) else []
         joint_color = {jid: cmap_tab(i % 10) for i, jid in enumerate(joint_ids)}
 
-        for ax_i, decoder_name in zip(axes_arr, names):
+        ## Top→bottom reversed so 1D rows match the pseudo2D bands (origin='lower', long_LR at bottom):
+        display_names_top_to_bottom: List[str] = list(reversed(names))
+        for ax_i, decoder_name in zip(axes_arr, display_names_top_to_bottom):
             mat = np.asarray(posterior_by_decoder.get(decoder_name, np.zeros((1, 0))), dtype=float)
             if mat.ndim != 2:
                 mat = np.zeros((1, 0), dtype=float)
             ax_i.imshow(mat, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0)
             ax_i.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(str(decoder_name), str(decoder_name)), fontsize=8, color=cls.DECODER_COLOR_DICT.get(str(decoder_name), 'black'), fontweight='bold')
             ax_i.tick_params(labelsize=7)
+            for edge_x in (np.arange(mat.shape[1] + 1, dtype=float) - 0.5):
+                ax_i.axvline(edge_x, color='grey', linestyle='--', linewidth=0.5, alpha=0.6, zorder=1)
+            ## END for edge_x in (np.arange(mat.shape[1] + 1, dtype=float) - 0.5)...
+
             dec_rows = epoch_df[epoch_df['decoder_name'].astype(str) == str(decoder_name)] if ('decoder_name' in epoch_df.columns) else epoch_df.iloc[0:0]
             for _, row in dec_rows.iterrows():
                 start_bin = int(row['start_bin']) if np.isfinite(row.get('start_bin', np.nan)) else None
@@ -8986,11 +9022,25 @@ class SpatialSubsequencePosthocExplorer:
                 ax_i.text(0.5 * (start_bin + end_bin), mat.shape[0] - 1, f'j{jid} d{direction:+d} n{n_joint}', color='black', fontsize=6, ha='center', va='top')
             ## END for _, row in dec_rows.iterrows()...
 
-        ## END for ax_i, decoder_name in zip(axes_arr, names)...
+        ## END for ax_i, decoder_name in zip(axes_arr, display_names_top_to_bottom)...
 
-        axes_arr[-1].set_xlabel('time bin index')
+        if has_pseudo2d:
+            from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+            ax_raw = all_axes_arr[-1]
+            raw_mat = np.asarray(pseudo2d_mat, dtype=float)
+            n_t: int = int(raw_mat.shape[1])
+            SpatialSubsequenceExtraction._draw_pseudo2d_context_export_rows(ax_raw, None, raw_mat, None, n_t, is_first_chunk=True, is_last_chunk=True, member_mask=None, pseudo2d_mode='viridis', pseudo2d_seam_color='white', pseudo2d_label_color='white')
+            ## Export draws on [0, n_t]; shift to the 1D rows' bin-centered [-0.5, n_t - 0.5] so the shared x stays aligned:
+            for an_img in ax_raw.get_images():
+                _x0, _x1, _y0, _y1 = an_img.get_extent()
+                an_img.set_extent((-0.5, float(n_t) - 0.5, _y0, _y1))
+            ## END for an_img in ax_raw.get_images()...
+
+            ax_raw.set_xlim(-0.5, float(n_t) - 0.5)
+            ax_raw.tick_params(axis='x', which='both', bottom=True, labelbottom=True, labelsize=7)
+        all_axes_arr[-1].set_xlabel('time bin index')
         fig.suptitle(title or f'{session_name} epoch_idx={int(epoch_idx)} ({len(epoch_df)} CSV rows, {len(joint_ids)} joint)')
-        return fig, axes_arr
+        return fig, all_axes_arr
 
 
     @classmethod
@@ -9124,7 +9174,7 @@ class SpatialSubsequencePosthocExplorer:
     def build_epoch_browser_widget(cls, spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None,
             t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, start_tol_sec: float = 0.01,
             session: Optional[str] = None, epoch_idx: Optional[int] = None, joint_subsequence_idx: Optional[int] = None,
-            display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df',
+            display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df', axes_height_scale: float = 0.25,
         ):
         """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``.
 
@@ -9205,9 +9255,25 @@ class SpatialSubsequencePosthocExplorer:
                     if xbin is not None:
                         x_edges_by_decoder = {k: np.asarray(xbin, dtype=float) for k in posterior_by_decoder.keys()}
                     overlay_df = epoch_df if (joint_dd.value is not None) else cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx)
-                    fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder)
+                    try:
+                        pseudo2d_mat = cls.extract_epoch_pseudo2d_from_h5_dict(out_dict, target_start_t=float(target_start_t), epochs_name='ripple', start_tol_sec=float(start_tol_sec))
+                    except Exception as p2_err:
+                        print(f'WARN: pseudo2D extraction failed ({p2_err}); plotting 1D rows only.')
+                        pseudo2d_mat = None
+                    if pseudo2d_mat is None:
+                        print('No pseudo2D `p_x_given_n_full` in this H5 for this epoch (needs save_full_object=True export); plotting 1D rows only.')
+                    state['last_pseudo2d_mat'] = pseudo2d_mat
+                    fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder, pseudo2d_mat=pseudo2d_mat, axes_height_scale=float(axes_height_scale))
                     if fig is not None:
-                        ipy_display(fig)
+                        ## Display as PNG bytes so it renders under non-inline backends (e.g. AGG) where ``ipy_display(fig)`` only prints the repr:
+                        import io
+                        import matplotlib.pyplot as plt
+                        from IPython.display import Image as IpyImage
+                        _buf = io.BytesIO()
+                        fig.savefig(_buf, format='png', dpi=110, facecolor='white', bbox_inches='tight')
+                        ipy_display(IpyImage(data=_buf.getvalue(), format='png'))
+                        state['last_fig'] = fig
+                        plt.close(fig)
                     if bool(show_steps_cb.value):
                         parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[0])
                         parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns and len(epoch_df) > 0) else float(time_bin_edges[-1])

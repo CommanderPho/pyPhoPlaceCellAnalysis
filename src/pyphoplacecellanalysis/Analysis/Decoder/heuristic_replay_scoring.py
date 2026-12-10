@@ -3252,7 +3252,7 @@ class SpatialSubsequenceExtraction:
     @classmethod
     def _draw_pseudo2d_context_export_rows(cls, ax_raw, ax_marg, raw_chunk: Optional[NDArray], marg_chunk: Optional[NDArray], n_cols: int,
     is_first_chunk: bool, is_last_chunk: bool, member_mask: Optional[NDArray] = None,
-    pseudo2d_mode: str = 'viridis', cmap_member: str = 'Blues', cmap_remainder: str = 'Reds') -> None:
+    pseudo2d_mode: str = 'viridis', cmap_member: str = 'Blues', cmap_remainder: str = 'Reds', pseudo2d_seam_color: str = 'black', pseudo2d_label_color: str = 'black') -> None:
         """Draw pseudo2D + 4-way context with the main-concat y contract: ``extent``/``ylim`` so band seams sit on edges.
 
         ``pseudo2d_mode='viridis'`` for cut-out exports; ``'dual'`` uses Blues/Reds via ``member_mask``. Context is always ``gray`` (readable next to Blues/Reds). Black band seams + bold arrow labels on both.
@@ -3272,7 +3272,7 @@ class SpatialSubsequenceExtraction:
                 else:
                     ax_raw.imshow(raw_chunk, origin='lower', aspect='auto', interpolation='nearest', cmap='viridis', vmin=0.0, extent=extent_raw)
                 for ci in range(1, 4):
-                    ax_raw.axhline(float(ci * n_x_ref), color='black', linewidth=0.7, alpha=0.85, zorder=8.0)
+                    ax_raw.axhline(float(ci * n_x_ref), color=str(pseudo2d_seam_color), linewidth=0.7, alpha=0.85, zorder=8.0)
                 ## END for ci in range(1, 4)...
 
                 ax_raw.set_ylim(0.0, y_top)
@@ -3282,10 +3282,10 @@ class SpatialSubsequenceExtraction:
                     try:
                         from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import PlottingHelpers
                         PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax_raw, y_bin_labels=ctx_labels, enable_draw_decoder_colored_lines=False, should_use_ax_fraction_positioning=True,
-                                                                                      additional_label_kwargs=dict(color='black', fontsize=7.5, fontweight='bold', alpha=1.0))
+                                                                                      additional_label_kwargs=dict(color=str(pseudo2d_label_color), fontsize=7.5, fontweight='bold', alpha=1.0))
                     except Exception:
                         for _yi, _lab in zip([0.5 * n_x_ref, 1.5 * n_x_ref, 2.5 * n_x_ref, 3.5 * n_x_ref], ctx_labels):
-                            ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color='black', fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
+                            ax_raw.annotate(_lab, (0.01, _yi), xycoords=('axes fraction', 'data'), color=str(pseudo2d_label_color), fontsize=7.5, fontweight='bold', va='center', ha='left', zorder=40.0)
                         ## END for _yi, _lab in zip(...)...
 
                 ax_raw.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
@@ -3622,7 +3622,7 @@ class SpatialSubsequenceExtraction:
                 row_i += 1
             ax_marg = axes_arr[row_i] if has_context else None
             marg_chunk = stitched_context[:, col0:min(col1, stitched_context.shape[1])] if has_context else None
-            cls._draw_pseudo2d_context_export_rows(ax_raw, ax_marg, raw_chunk, marg_chunk, n_show, is_first_chunk, is_last_chunk, member_mask=None, pseudo2d_mode='viridis')
+            cls._draw_pseudo2d_context_export_rows(ax_raw, ax_marg, raw_chunk, marg_chunk, n_show, is_first_chunk, is_last_chunk, member_mask=None, pseudo2d_mode='viridis', pseudo2d_seam_color='white', pseudo2d_label_color='white')
             axes_arr[-1].set_xlabel('kept time bins (non-subsequence bins removed)', labelpad=36)
             if is_first_chunk:
                 fig.text(0.01, 0.981, 'Spatial subsequences (non-member bins cut out)', ha='left', va='bottom', fontsize=10, fontweight='bold')
@@ -4115,7 +4115,12 @@ class SpatialSubsequenceExtraction:
             ax_out.tick_params(labelsize=6)
         ## Shared time axis for sections 1–4: identical xlim, numeric labels only under section 4.
         shared_time_axes = raw_axes + [ax_pli] + map_axes + cut_axes
+        time_bin_edge_x = np.arange(n_t + 1, dtype=float) - 0.5  # bin-index coords: bin k spans [k - 0.5, k + 0.5]
         for ax in shared_time_axes:
+            for edge_x in time_bin_edge_x:
+                ax.axvline(edge_x, color='grey', linestyle='--', linewidth=0.5, alpha=0.6, zorder=1)
+            ## END for edge_x in time_bin_edge_x...
+
             ax.set_xlim(0, x_max)
         ## END for ax in shared_time_axes...
 
