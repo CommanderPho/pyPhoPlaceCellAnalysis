@@ -14149,7 +14149,12 @@ class InteractiveTimeBinPainter:
         epoch_df = painter.to_epoch_df()
         # columns: start, stop, duration, label, ax_identity
 
+        # Per-axis time grids:
+        # painter = InteractiveTimeBinPainter(ax_dict, bin_edges={'long_LR': edges_a, 'short_LR': edges_b})
+
     """
+
+    _UNMAPPED_AX = object()  # sentinel: distinguishes untracked axes from a valid ax_identity of None
 
     @property
     def selected_bins_dict(self) -> Dict[Any, List[int]]:
@@ -14169,27 +14174,35 @@ class InteractiveTimeBinPainter:
         return self.selected_bins_dict
 
 
-    def __init__(self, axes: Union[Dict[Any, plt.Axes], List[plt.Axes], plt.Axes], bin_edges: Optional[NDArray] = None, selection_color: str = 'yellow', selection_alpha: float = 0.3, show_crosshair: bool = True, sync_selection_across_axes: bool = False):
+    @property
+    def bin_edges(self) -> Optional[NDArray]:
+        """Shared bin edges when every axes uses the same array; otherwise None (use `bin_edges_dict`)."""
+        unique_edges = {id(edges): edges for edges in self.bin_edges_dict.values() if edges is not None}
+        if len(unique_edges) == 1:
+            return next(iter(unique_edges.values()))
+        return None
+
+
+    def __init__(self, axes: Union[Dict[Any, plt.Axes], List[plt.Axes], plt.Axes], bin_edges: Optional[Union[NDArray, Dict[Any, NDArray]]] = None, selection_color: str = 'yellow', selection_alpha: float = 0.3, show_crosshair: bool = True, sync_selection_across_axes: bool = False):
         self.ax_dict: Dict[Any, plt.Axes] = self._normalize_axes(axes)
         assert len(self.ax_dict) > 0, "InteractiveTimeBinPainter requires at least one Axes"
         self.ax_to_id: Dict[plt.Axes, Any] = {ax: ax_id for ax_id, ax in self.ax_dict.items()}
         figures = {ax.figure for ax in self.ax_dict.values()}
         assert len(figures) == 1, "All axes must belong to the same Figure"
         self.fig = next(iter(figures))
-        self.bin_edges: Optional[NDArray] = None if bin_edges is None else np.asarray(bin_edges)
+        self.bin_edges_dict: Dict[Any, Optional[NDArray]] = self._normalize_bin_edges(bin_edges, list(self.ax_dict.keys()))
         self.selection_color = selection_color
         self.selection_alpha = selection_alpha
         self.show_crosshair = show_crosshair
         self.sync_selection_across_axes = sync_selection_across_axes
 
-        # ax_id -> {bin_index -> FancyBbox/axvspan artist}
-        self._selected_artists_dict: Dict[Any, Dict[int, Any]] = {ax_id: {} for ax_id in self.ax_dict.keys()}
-        # ax_id -> set[bin_index]
+        # ax_id -> set[bin_index]; overlays are rebuilt as contiguous range artists (not one per bin)
         self._selected_bins_dict: Dict[Any, set] = {ax_id: set() for ax_id in self.ax_dict.keys()}
+        self._range_artists_dict: Dict[Any, List[Any]] = {ax_id: [] for ax_id in self.ax_dict.keys()}
 
         self._is_painting: bool = False
         self._paint_mode: str = 'add'  # 'add' | 'remove'
-        self._active_ax_id: Optional[Any] = None
+        self._active_ax_id = self._UNMAPPED_AX
         self._last_painted_bin: Optional[int] = None
 
         self._crosshairs: Dict[Any, Any] = {}
@@ -14216,6 +14229,17 @@ class InteractiveTimeBinPainter:
 
 
     @classmethod
+    def _normalize_bin_edges(cls, bin_edges: Optional[Union[NDArray, Dict[Any, NDArray]]], ax_ids: List[Any]) -> Dict[Any, Optional[NDArray]]:
+        """Accept shared edges, per-axis edges dict, or None → ax_id → edges array."""
+        if bin_edges is None:
+            return {ax_id: None for ax_id in ax_ids}
+        if isinstance(bin_edges, dict):
+            return {ax_id: (None if bin_edges.get(ax_id, None) is None else np.asarray(bin_edges[ax_id])) for ax_id in ax_ids}
+        shared = np.asarray(bin_edges)
+        return {ax_id: shared for ax_id in ax_ids}
+
+
+    @classmethod
     def bins_to_contiguous_ranges(cls, selected_bins: Union[List[int], set, NDArray]) -> List[Tuple[int, int]]:
         """Merge discrete bin indices into contiguous half-open [start, stop) ranges."""
         if selected_bins is None or len(selected_bins) == 0:
@@ -14239,17 +14263,19 @@ class InteractiveTimeBinPainter:
 
 
     @classmethod
-    def selected_ranges_dict_to_epoch_df(cls, selected_ranges_dict: Dict[Any, List[Tuple[int, int]]], bin_edges: Optional[NDArray] = None) -> pd.DataFrame:
+    def selected_ranges_dict_to_epoch_df(cls, selected_ranges_dict: Dict[Any, List[Tuple[int, int]]], bin_edges: Optional[Union[NDArray, Dict[Any, NDArray]]] = None) -> pd.DataFrame:
         """Turn axes-identity → contiguous bin ranges into an epoch_df (`start`, `stop`, `duration`, `label`, `ax_identity`).
 
-        If `bin_edges` (len = n_bins+1) is provided, `start`/`stop` are in the same units as the edges; otherwise they are bin indices.
+        `bin_edges` may be a shared array (len = n_bins+1) or a dict of per-axis edge arrays. Without edges, start/stop are bin indices.
         """
+        ax_ids = list(selected_ranges_dict.keys())
+        edges_dict = cls._normalize_bin_edges(bin_edges, ax_ids) if bin_edges is not None else {ax_id: None for ax_id in ax_ids}
         rows = []
         for ax_id, ranges in selected_ranges_dict.items():
+            edges = edges_dict.get(ax_id, None)
             for range_idx, (bin_start, bin_stop) in enumerate(ranges):
-                if bin_edges is not None:
-                    edges = np.asarray(bin_edges)
-                    assert (bin_start >= 0) and (bin_stop <= (len(edges) - 1)), f"bin range [{bin_start}, {bin_stop}) outside bin_edges (len={len(edges)})"
+                if edges is not None:
+                    assert (bin_start >= 0) and (bin_stop <= (len(edges) - 1)), f"bin range [{bin_start}, {bin_stop}) outside bin_edges for ax_identity={ax_id!r} (len={len(edges)})"
                     start_t = float(edges[bin_start])
                     stop_t = float(edges[bin_stop])
                 else:
@@ -14274,21 +14300,54 @@ class InteractiveTimeBinPainter:
         return pd.DataFrame(rows)
 
 
-    def to_epoch_df(self, bin_edges: Optional[NDArray] = None) -> pd.DataFrame:
+    def to_epoch_df(self, bin_edges: Optional[Union[NDArray, Dict[Any, NDArray]]] = None) -> pd.DataFrame:
         """Convert the current painted selection into an epoch_df of contiguous subsequences."""
-        edges = self.bin_edges if bin_edges is None else np.asarray(bin_edges)
+        edges = self.bin_edges_dict if bin_edges is None else bin_edges
         return self.selected_ranges_dict_to_epoch_df(self.selected_ranges_dict, bin_edges=edges)
 
 
-    def _is_valid_bin_index(self, bin_index: int) -> bool:
-        """Reject negative bins and, when bin_edges is set, indices outside [0, n_bins)."""
+    def _bin_edges_for(self, ax_id: Any) -> Optional[NDArray]:
+        return self.bin_edges_dict[ax_id]
+
+
+    def _is_valid_bin_index(self, bin_index: int, ax_id: Any) -> bool:
+        """Reject negative bins and, when bin_edges is set for `ax_id`, indices outside [0, n_bins)."""
         if bin_index < 0:
             return False
-        if self.bin_edges is not None:
-            n_bins = len(self.bin_edges) - 1
+        edges = self._bin_edges_for(ax_id)
+        if edges is not None:
+            n_bins = len(edges) - 1
             if bin_index >= n_bins:
                 return False
         return True
+
+
+    def _xdata_to_bin_index(self, ax_id: Any, xdata: float) -> Optional[int]:
+        """Map a data-x value to a bin index; uses `bin_edges` when present (time-valued axes)."""
+        if not np.isfinite(xdata):
+            return None
+        edges = self._bin_edges_for(ax_id)
+        if edges is not None:
+            if (xdata < edges[0]) or (xdata >= edges[-1]):
+                return None
+            bin_index = int(np.searchsorted(edges, xdata, side='right') - 1)
+        else:
+            ax = self.ax_dict[ax_id]
+            x_min, x_max = sorted(ax.get_xlim())
+            if (xdata < x_min) or (xdata >= x_max):
+                return None
+            bin_index = int(np.floor(xdata))
+        if not self._is_valid_bin_index(bin_index, ax_id):
+            return None
+        return bin_index
+
+
+    def _bin_index_to_x_span(self, ax_id: Any, bin_start: int, bin_stop: int) -> Tuple[float, float]:
+        """Return the x-span for a half-open bin-index range, using edges when available."""
+        edges = self._bin_edges_for(ax_id)
+        if edges is not None:
+            return float(edges[bin_start]), float(edges[bin_stop])
+        return float(bin_start), float(bin_stop)
 
 
     def _bin_index_from_display(self, event, ax_id: Any) -> Optional[int]:
@@ -14300,15 +14359,7 @@ class InteractiveTimeBinPainter:
             xdata, _ydata = ax.transData.inverted().transform((event.x, event.y))
         except Exception:
             return None
-        if not np.isfinite(xdata):
-            return None
-        x_min, x_max = sorted(ax.get_xlim())
-        if (xdata < x_min) or (xdata >= x_max):
-            return None
-        bin_index = int(np.floor(xdata))
-        if not self._is_valid_bin_index(bin_index):
-            return None
-        return bin_index
+        return self._xdata_to_bin_index(ax_id, xdata)
 
 
     def _bin_index_from_event(self, event, ax_id: Optional[Any] = None) -> Optional[int]:
@@ -14317,21 +14368,37 @@ class InteractiveTimeBinPainter:
             return self._bin_index_from_display(event, ax_id)
         if (event is None) or (event.xdata is None):
             return None
-        bin_index = int(np.floor(event.xdata))
-        if not self._is_valid_bin_index(bin_index):
-            return None
-        return bin_index
+        # Without an axes identity, only integer-bin mode is safe
+        return self._xdata_to_bin_index(next(iter(self.ax_dict.keys())), float(event.xdata))
 
 
-    def _ax_id_from_event(self, event) -> Optional[Any]:
+    def _ax_id_from_event(self, event) -> Any:
+        """Return axes identity, or `_UNMAPPED_AX` when the event is outside tracked axes (allows `None` keys)."""
         if (event is None) or (event.inaxes is None):
-            return None
-        return self.ax_to_id.get(event.inaxes, None)
+            return self._UNMAPPED_AX
+        if event.inaxes not in self.ax_to_id:
+            return self._UNMAPPED_AX
+        return self.ax_to_id[event.inaxes]
+
+
+    def _rebuild_range_artists(self, ax_id: Any):
+        """Replace per-axis overlays with one axvspan per contiguous selected range."""
+        for artist in self._range_artists_dict[ax_id]:
+            artist.remove()
+        ## END for artist in self._range_artists_dict[ax_id]...
+
+        self._range_artists_dict[ax_id] = []
+        ax = self.ax_dict[ax_id]
+        for bin_start, bin_stop in self.bins_to_contiguous_ranges(self._selected_bins_dict[ax_id]):
+            x0, x1 = self._bin_index_to_x_span(ax_id, bin_start, bin_stop)
+            rect = ax.axvspan(x0, x1, color=self.selection_color, alpha=self.selection_alpha)
+            self._range_artists_dict[ax_id].append(rect)
+        ## END for bin_start, bin_stop in self.bins_to_contiguous_ranges(self._selected_bins_dict[ax_id])...
 
 
     def on_mouse_move(self, event):
         ax_id = self._ax_id_from_event(event)
-        if self.show_crosshair and (event.xdata is not None) and (ax_id is not None):
+        if self.show_crosshair and (event.xdata is not None) and (ax_id is not self._UNMAPPED_AX):
             for a_crosshair in self._crosshairs.values():
                 a_crosshair.set_xdata([event.xdata, event.xdata])
             ## END for a_crosshair in self._crosshairs.values()...
@@ -14339,10 +14406,10 @@ class InteractiveTimeBinPainter:
             self.fig.canvas.draw_idle()
         if self._is_painting:
             paint_ax_id = self._active_ax_id
-            if paint_ax_id is None:
+            if paint_ax_id is self._UNMAPPED_AX:
                 return
             # Map pointer through the active axes' transform so sibling shared-x axes keep working,
-            # while unrelated axes / padded margins outside the active xlim are ignored.
+            # while unrelated axes / padded margins outside the active data domain are ignored.
             bin_index = self._bin_index_from_display(event, paint_ax_id)
             if bin_index is None:
                 return
@@ -14351,7 +14418,7 @@ class InteractiveTimeBinPainter:
 
     def on_mouse_press(self, event):
         ax_id = self._ax_id_from_event(event)
-        if ax_id is None:
+        if ax_id is self._UNMAPPED_AX:
             return
         bin_index = self._bin_index_from_event(event, ax_id=ax_id)
         if bin_index is None:
@@ -14373,7 +14440,7 @@ class InteractiveTimeBinPainter:
         if not self._is_painting:
             return
         self._is_painting = False
-        self._active_ax_id = None
+        self._active_ax_id = self._UNMAPPED_AX
         self._last_painted_bin = None
         print(f"Selected ranges: {self.selected_ranges_dict}")
 
@@ -14387,52 +14454,46 @@ class InteractiveTimeBinPainter:
             hi = max(self._last_painted_bin, bin_index)
             bin_span = list(range(lo, hi + 1))
         target_ax_ids = list(self.ax_dict.keys()) if self.sync_selection_across_axes else [ax_id]
-        for a_bin in bin_span:
-            for a_ax_id in target_ax_ids:
-                if self._paint_mode == 'add':
-                    self.select_bin(a_ax_id, a_bin, redraw=False)
-                else:
-                    self.deselect_bin(a_ax_id, a_bin, redraw=False)
-            ## END for a_ax_id in target_ax_ids...
-
-        ## END for a_bin in bin_span...
+        for a_ax_id in target_ax_ids:
+            selected = self._selected_bins_dict[a_ax_id]
+            if self._paint_mode == 'add':
+                for a_bin in bin_span:
+                    if self._is_valid_bin_index(a_bin, a_ax_id):
+                        selected.add(a_bin)
+                ## END for a_bin in bin_span...
+            else:
+                for a_bin in bin_span:
+                    selected.discard(a_bin)
+                ## END for a_bin in bin_span...
+            self._rebuild_range_artists(a_ax_id)
+        ## END for a_ax_id in target_ax_ids...
 
         self._last_painted_bin = bin_index
         self.fig.canvas.draw_idle()
 
 
     def select_bin(self, ax_id: Any, bin_index: int, redraw: bool = True):
-        if not self._is_valid_bin_index(bin_index):
+        if not self._is_valid_bin_index(bin_index, ax_id):
             return
-        artists = self._selected_artists_dict[ax_id]
-        if bin_index in artists:
-            return
-        ax = self.ax_dict[ax_id]
-        rect = ax.axvspan((bin_index - 0.0), (bin_index + 1.0), color=self.selection_color, alpha=self.selection_alpha)
-        artists[bin_index] = rect
         self._selected_bins_dict[ax_id].add(bin_index)
+        self._rebuild_range_artists(ax_id)
         if redraw:
             self.fig.canvas.draw_idle()
 
 
     def deselect_bin(self, ax_id: Any, bin_index: int, redraw: bool = True):
-        artists = self._selected_artists_dict[ax_id]
-        rect = artists.pop(bin_index, None)
         self._selected_bins_dict[ax_id].discard(bin_index)
-        if rect is not None:
-            rect.remove()
-            if redraw:
-                self.fig.canvas.draw_idle()
+        self._rebuild_range_artists(ax_id)
+        if redraw:
+            self.fig.canvas.draw_idle()
 
 
     def clear_selection(self, ax_id: Optional[Any] = None):
         """Clear painted bins for one axes identity, or all axes when `ax_id` is None."""
         ax_ids = list(self.ax_dict.keys()) if ax_id is None else [ax_id]
         for a_ax_id in ax_ids:
-            for bin_index in list(self._selected_bins_dict[a_ax_id]):
-                self.deselect_bin(a_ax_id, bin_index, redraw=False)
-            ## END for bin_index in list(self._selected_bins_dict[a_ax_id])...
-
+            self._selected_bins_dict[a_ax_id].clear()
+            self._rebuild_range_artists(a_ax_id)
         ## END for a_ax_id in ax_ids...
 
         self.fig.canvas.draw_idle()
