@@ -5824,7 +5824,7 @@ class FigureS8:
     }
     # Aliases kept for older call sites / configs
     _PUB_FIG_SIZE_KEY_ALIASES: ClassVar[Dict[str, str]] = {'fig4': 'reduced_width', 's9': 'reduced_width', 's8': 'full_width'}
-    FULL_WIDTH_FIGURE_NAMES: ClassVar[Tuple[str, ...]] = ('Figure S3', 'Figure S4', 'Figure S8')
+    FULL_WIDTH_FIGURE_NAMES: ClassVar[Tuple[str, ...]] = ('Figure S3', 'Figure S4', 'Figure S8', 'Figure S8 spatial-trajectory')
     PUB_FIG_SIZE_INCHES: Dict = dict(width=5.3956, height=2.18)  # active final SVG/PDF page size (default reduced_width)
     PUB_FIG_SIZE: Dict = dict(width=792, height=320)  # active Plotly CSS px (default reduced_width)
     figures_parent_folder: Path = None
@@ -5841,8 +5841,14 @@ class FigureS8:
         'is_heuristic_passing': 'Heuristic-passing',
         'heuristic_passing': 'Heuristic-passing',
         'is_in_passing_heuristic_subsequence': 'Heuristic-subsequence',
+        'is_in_spatial_trajectory_subsequence': 'Spatial-trajectory',
         'is_not_novel_exposure': 'prior Short exposure',
     }
+    # Optional overlay predicates: skip panel (WARN) when missing from additional_filter_predicates instead of hard-failing.
+    OPTIONAL_OVERLAY_FILTER_PREDICATES: ClassVar[Tuple[str, ...]] = (
+        'is_in_passing_heuristic_subsequence',
+        'is_in_spatial_trajectory_subsequence',
+    )
     # Fixed summary-bar page sizes (matplotlib figsize inches) — same reduced/full layout rule as scatter presets.
     SUMMARY_BAR_FIGSIZE_PRESETS: ClassVar[Dict[str, Tuple[float, float]]] = {
         'reduced_width': (1.35, 2.18),  # Figure 4 / S9
@@ -6678,8 +6684,20 @@ class FigureS8:
                 # Resolve overlay panel specs for this epoch kind: (panel_id|None, predicate_key|None)
                 # `overlay_filter_panels` applies to all enabled epoch kinds (e.g. Figure S4 Laps+PBEs);
                 # `enable_heuristic_filtered_outputs` fallback stays PBEs-only (Figure S8 / S9).
+                # Optional interval-mask predicates (heuristic-subseq / spatial-trajectory) soft-skip when unavailable.
                 if overlay_filter_panels is not None:
-                    panel_specs = list(overlay_filter_panels)
+                    panel_specs = []
+                    for _panel_id, _pred_key in overlay_filter_panels:
+                        if (_pred_key is not None) and (_pred_key not in additional_filter_predicates):
+                            if str(_pred_key) in cls.OPTIONAL_OVERLAY_FILTER_PREDICATES:
+                                print(f'WARN: FigureS8 skipping overlay panel {_panel_id!r} — optional predicate {_pred_key!r} not in additional_filter_predicates')
+                                continue
+                            raise KeyError(f'overlay_filter_panels predicate {_pred_key!r} not in additional_filter_predicates keys: {list(additional_filter_predicates.keys())}')
+                        panel_specs.append((_panel_id, _pred_key))
+                    ## END for _panel_id, _pred_key in overlay_filter_panels...
+                    if len(panel_specs) < 1:
+                        print(f'WARN: FigureS8 no remaining overlay panels for {epoch_kind} after optional-predicate skips; skipping this epoch kind.')
+                        continue
                 elif enable_heuristic_filtered_outputs and epoch_kind.startswith('PBEs'):
                     panel_specs = [(None, 'is_heuristic_passing')]
                 else:
@@ -6888,9 +6906,22 @@ class FigureS8:
                     'enabled_granularities': ('_perTimeBin',),
                     'enabled_epoch_kinds': ('PBEs',),
                     'overlay_filter_panels': (
-                        ('F8a', 'sig_spearman_z'),
-                        ('F8b', 'is_heuristic_passing'),
+                        ('S8a', 'sig_spearman_z'),
+                        ('S8b', 'is_heuristic_passing'),
+                        ('S8c', 'is_in_passing_heuristic_subsequence'),
                     ),
+                    'pub_fig_size_key': 'full_width',
+                },
+                # Spatial-trajectory-only S8 (same overlay style; requires is_in_spatial_trajectory_subsequence mask+predicate):
+                'Figure S8 spatial-trajectory': {
+                    'figures_parent_folder': figures_root.joinpath(f'Figure S8 - Effect of Heuristic-filtering P_Short Scatter over Time - perTimeBin/Inputs/{figures_date}/spatial-trajectory').resolve(),
+                    'enable_heuristic_filtered_outputs': False,
+                    'enabled_granularities': ('_perTimeBin',),
+                    'enabled_epoch_kinds': ('PBEs',),
+                    'overlay_filter_panels': (
+                        ('S8d', 'is_in_spatial_trajectory_subsequence'),
+                    ),
+                    'pub_fig_size_key': 'full_width',
                 },
                 'Figure S9': {
                     'figures_parent_folder': figures_root.joinpath(f'Figure S9 - Effect of Heuristic-filtering P_Short Scatter over Time - PerEpoch/Inputs/{figures_date}').resolve(),
@@ -7035,8 +7066,10 @@ class FigureS8:
                                     if (not fig_include_pbes) or (f'{peer_base}_{group_name}' in results_dict):
                                         group_names.append(group_name)
                                 else:
-                                    # PBEs-only: pooled aliases preferred; skip animal/panel split keys that look like filter names
-                                    if group_name in ('F8a', 'F8b'):
+                                    # PBEs-only: pooled aliases preferred; skip overlay panel ids mistaken as split groups
+                                    _overlay_panel_ids = {str(pid) for pid, _pred in (fig_overlay_filter_panels or []) if pid is not None}
+                                    _overlay_panel_ids.update({'F8a', 'F8b', 'S8a', 'S8b', 'S8c', 'S8d', 'S4a', 'F4c'})
+                                    if group_name in _overlay_panel_ids:
                                         continue
                                     group_names.append(group_name)
                         ## END for k in results_dict.keys()...
