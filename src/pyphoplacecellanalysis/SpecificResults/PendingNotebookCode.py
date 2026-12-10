@@ -8688,8 +8688,11 @@ class SpatialSubsequencePosthocExplorer:
 
 
     @classmethod
-    def enrich_spatial_df(cls, spatial_df: pd.DataFrame) -> pd.DataFrame:
-        """Add derived columns used by notebook filters (`is_concurrent`, duration, animal/exper when session_name is present)."""
+    def enrich_spatial_df(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Add derived columns used by notebook filters (`is_concurrent`, duration, animal/exper when session_name is present).
+
+        When ``t_delta`` is available (column or ``t_delta_dict``), also adds figure-matching delta-relative times via ``add_delta_rel_time_columns``.
+        """
         out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
         if len(out_df) < 1:
             return out_df
@@ -8702,7 +8705,57 @@ class SpatialSubsequencePosthocExplorer:
             if session_parts.shape[1] >= 4:
                 out_df['animal'] = session_parts[1]
                 out_df['exper_name'] = session_parts[2]
+        out_df = cls.add_delta_rel_time_columns(out_df, t_delta_dict=t_delta_dict)
         return out_df
+
+
+    @classmethod
+    def add_delta_rel_time_columns(cls, spatial_df: pd.DataFrame, t_delta_dict: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Add ``delta_rel_start_t`` / ``delta_aligned_parent_start`` / ``delta_aligned_start_t`` (``start - t_delta``) to match PBE-concat underlabels.
+
+        ``delta_rel_start_t`` mirrors the figure label (``parent_epoch_start - t_delta``). ``delta_t_rel_start_t`` is kept as an alias of that column.
+        """
+        out_df = spatial_df.copy() if spatial_df is not None else pd.DataFrame()
+        if len(out_df) < 1:
+            return out_df
+        if ('t_delta' not in out_df.columns) and (t_delta_dict is not None) and ('session_name' in out_df.columns):
+            def _lookup_t_delta(sess_name: str) -> float:
+                entry = t_delta_dict.get(str(sess_name), None)
+                if isinstance(entry, dict):
+                    raw = entry.get('t_delta', np.nan)
+                    return float(raw) if (raw is not None and np.isfinite(float(raw))) else np.nan
+                if (entry is not None) and np.isfinite(float(entry)):
+                    return float(entry)
+                return np.nan
+            out_df['t_delta'] = out_df['session_name'].astype(str).map(_lookup_t_delta)
+        if 't_delta' not in out_df.columns:
+            return out_df
+        t_delta_vals = pd.to_numeric(out_df['t_delta'], errors='coerce')
+        if 'parent_epoch_start' in out_df.columns:
+            parent_delta = pd.to_numeric(out_df['parent_epoch_start'], errors='coerce') - t_delta_vals
+            out_df['delta_aligned_parent_start'] = parent_delta
+            out_df['delta_rel_start_t'] = parent_delta  # figure underlabel: start_t - t_delta
+            out_df['delta_t_rel_start_t'] = parent_delta  # alias requested by notebook / search
+        if 'start_t' in out_df.columns:
+            out_df['delta_aligned_start_t'] = pd.to_numeric(out_df['start_t'], errors='coerce') - t_delta_vals
+        if 'end_t' in out_df.columns:
+            out_df['delta_aligned_end_t'] = pd.to_numeric(out_df['end_t'], errors='coerce') - t_delta_vals
+        return out_df
+
+
+    @classmethod
+    def preview_epoch_df(cls, epoch_df: pd.DataFrame) -> pd.DataFrame:
+        """Reorder epoch preview so delta-relative times / identity cols appear first (figure underlabel matching)."""
+        if (epoch_df is None) or (len(epoch_df) < 1):
+            return epoch_df if epoch_df is not None else pd.DataFrame()
+        preferred = [
+            'epoch_idx', 'delta_rel_start_t', 'delta_t_rel_start_t', 'delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_aligned_end_t',
+            'parent_epoch_start', 'parent_epoch_stop', 't_delta', 'joint_subsequence_idx', 'decoder_name', 'direction',
+            'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_decoders_in_joint', 'total_distance_traveled', 'track_coverage_score',
+        ]
+        front = [c for c in preferred if c in epoch_df.columns]
+        rest = [c for c in epoch_df.columns if c not in front]
+        return epoch_df.loc[:, front + rest]
 
 
     @classmethod
@@ -9065,7 +9118,7 @@ class SpatialSubsequencePosthocExplorer:
     @classmethod
     @function_attributes(short_name=None, tags=['widget', 'spatial', 'epoch_browser', 'interactive'], input_requires=[], output_provides=[], uses=['PosteriorExporting.load_decoded_posteriors_from_HDF5'], used_by=[], creation_date='2026-12-09 10:30', related_items=[])
     def build_epoch_browser_widget(cls, spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None,
-    t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df'):
+    t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None, start_tol_sec: float = 0.01, display: bool = True, empty_message: str = 'Skip epoch browser: empty all_sessions_spatial_subsequences_df'):
         """Session → epoch_idx → optional joint browser; overlays CSV windows on matching ``(decoded_posteriors)`` H5 when available. Returns ``(ui, state)``."""
         import ipywidgets as widgets
         from IPython.display import display as ipy_display, clear_output
@@ -9076,7 +9129,7 @@ class SpatialSubsequencePosthocExplorer:
             print(empty_message)
             return None, state
 
-        _browser_df = spatial_df.copy()
+        _browser_df = cls.add_delta_rel_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
         state['browser_df'] = _browser_df
         _sessions = sorted(_browser_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _browser_df.columns) else []
         session_dd = widgets.Dropdown(options=_sessions, description='session')
@@ -9115,7 +9168,7 @@ class SpatialSubsequencePosthocExplorer:
                     return
                 epoch_idx = int(epoch_dd.value)
                 epoch_df = cls.epoch_rows(_browser_df, session_name=sess, epoch_idx=epoch_idx, joint_subsequence_idx=joint_dd.value)
-                ipy_display(epoch_df)
+                ipy_display(cls.preview_epoch_df(epoch_df))
                 h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=sess, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
                 if h5_path is None:
                     print(f'No matching (decoded_posteriors) H5 for session={sess}; table-only view.')
@@ -9129,7 +9182,7 @@ class SpatialSubsequencePosthocExplorer:
                     if (target_start_t is None) or (not np.isfinite(float(target_start_t))):
                         print(f'WARN: no resolvable wall-clock start_t for session={sess} csv epoch_idx={epoch_idx}; table-only view (refusing ordinal H5 fallback).')
                         return
-                    posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=epoch_idx, epochs_name='ripple', target_start_t=float(target_start_t), start_tol_sec=0.01)
+                    posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=epoch_idx, epochs_name='ripple', target_start_t=float(target_start_t), start_tol_sec=float(start_tol_sec))
                     if len(posterior_by_decoder) < 1:
                         print(f'H5 loaded but no ripple posteriors for csv epoch_idx={epoch_idx} (target_start_t={float(target_start_t):.6f})')
                         return
