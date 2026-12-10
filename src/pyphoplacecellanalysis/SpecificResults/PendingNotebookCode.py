@@ -9005,9 +9005,10 @@ class SpatialSubsequencePosthocExplorer:
 
         has_pseudo2d: bool = (pseudo2d_mat is not None) and (np.ndim(pseudo2d_mat) == 2) and (int(np.shape(pseudo2d_mat)[1]) > 0)
         n_rows: int = len(names) + (1 if has_pseudo2d else 0) + (1 if has_debug else 0)
-        ## Pseudo2D row ratio matches the batch export (1D posterior 2.2 : pseudo2D raw 2.6):
-        height_ratios = [1.0] * len(names) + ([2.6 / 2.2] if has_pseudo2d else [])
-        base_fig_h: float = float(axes_height_scale) * (1.35 * len(names) + (1.6 if has_pseudo2d else 0.0)) + 1.2
+        ## Pseudo2D row is 3.25x the height of each 1D posterior row:
+        pseudo2d_height_ratio: float = 3.25
+        height_ratios = [1.0] * len(names) + ([pseudo2d_height_ratio] if has_pseudo2d else [])
+        base_fig_h: float = float(axes_height_scale) * (1.35 * len(names) + ((1.35 * pseudo2d_height_ratio) if has_pseudo2d else 0.0)) + 1.2
         ## Debug legend + 7-line param strip needs a fixed ~2.4in; scale its ratio so the posterior rows keep their non-debug height:
         debug_info_height_in: float = 2.4 if has_debug else 0.0
         if has_debug:
