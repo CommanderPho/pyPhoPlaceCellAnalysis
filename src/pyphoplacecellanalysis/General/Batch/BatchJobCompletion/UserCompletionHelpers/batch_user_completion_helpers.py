@@ -5898,7 +5898,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
 
 @function_attributes(short_name=None, tags=['figure', 'batch', 'pbe', 'posterior', 'raster', 'four-decoder', 'pseudo2D', 'shuffle-significance', 'Agg', 'headless'], input_requires=['DirectionalLaps', 'DirectionalMergedDecoders', 'TrainTestSplit'], output_provides=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'],
-                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_format_subseq_heuristic_label', '_subfn_draw_subsequence_heuristic_labels', '_subfn_draw_pbe_epoch_underlabels', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df', 'SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.save_outcome_concat_png', 'SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png', 'SpatialSubsequenceExtraction.save_steps_png'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
+                      uses=['_subfn_format_publication_decoder_label', '_subfn_build_pbe_epochs_df', '_subfn_extract_time_bin_edges', '_subfn_prepare_decoder_sorted_spikes', '_subfn_resolve_shuffle_significance', '_subfn_stack_pseudo2d_raw', '_subfn_build_display_bin_axis', '_subfn_map_spikes_to_display_x', '_subfn_bin_subseq_mask_for_event', '_subfn_imshow_mat_with_dual_cmaps', '_subfn_resolve_track_boundary_positions', '_subfn_draw_track_endcap_overlay', '_subfn_draw_heuristic_subsequence_strip', '_subfn_format_subseq_heuristic_label', '_subfn_draw_subsequence_heuristic_labels', '_subfn_draw_pbe_epoch_underlabels', '_subfn_render_event_chunk_figure', 'HeuristicReplayScoring.compute_all_heuristic_scores', 'HeuristicsResult.build_ripple_subsequences_df', 'HeuristicsResult.build_PBE_epochs_from_subsequences_df', 'SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.save_outcome_concat_png', 'SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png', 'SpatialSubsequenceExtraction.save_steps_png', 'PosteriorExporting.perform_save_all_decoded_posteriors_to_HDF5'], used_by=[], creation_date='2026-12-04 02:30', related_items=['figures_export_continuous_4decoder_rasters_and_context_completion_function'])
 def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
                                                                       active_ripple_decoding_time_bin_size: float = 0.025, posterior_masking_value: float = 0.0,
                                                                       should_filter_inactive_bins_before_split: bool = False, train_test_full_lap: Optional[bool] = None,
@@ -5910,7 +5910,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
                                                                       min_num_time_bins_for_subsequence_pbe: Optional[int] = 3, subseq_len_ignoring_intrusions: Optional[int] = 5, subseq_track_coverage_score: Optional[float] = 0.15,
                                                                       keep_non_subsequence_PBEs_masked: bool = True, masked_pbe_cmap: str = 'gray',
                                                                       subseq_heuristic_enable_debug_labels: bool = False,
-                                                                      export_spatial_subsequences: bool = True, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
+                                                                      export_spatial_subsequences: bool = True, export_decoded_posteriors_h5: bool = True, spatial_subseq_steps_epoch_idxs: Optional[List[int]] = None,
                                                                       fail_on_exception_for_debugging: bool = False, debug_print: bool = False, **kwargs) -> dict:
     """Batch/SLURM headless Agg export: all session PBEs horizontally concatenated at fixed px/time-bin with 4×1D posteriors+CoM rasters, pseudo2D raw (n_x×4), 4-context marginals, running-cumulative 4-context marginal seconds (P(d|t)·dt; resets at Δt), running-cumulative joint soft occupancy in 4 decoder bands (seconds; P(x,d|t)·dt; resets at Δt), limegreen heuristic-shuffle-significance borders (|mseq_tcov/forwardicity/mseq_len/..._z| >= shuffle_z_threshold), and a full-height Δt bar (same style as continuous_4decoder_gt_boxed) at the pre/post-delta PBE boundary.
 
@@ -5921,6 +5921,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     When `subseq_heuristic_enable_debug_labels=True`, tiny OverlayLabels-style heuristic scores are drawn centered above each per-decoder subsequence interval in the white gutter above each 1D posterior.
 
     When `export_spatial_subsequences=True` (default), `SpatialSubsequenceExtraction.extract_from_decoded_results` runs on these parent-PBE 1D decodes and writes `(spatial_subsequences_df)_tbin-…csv` plus a cut-out 4-decoder concat (`_spatial_subsequences.png`; full-height Δt bar) and a full-timeline dual-cmap concat (`_spatial_subsequences_dual_cmap.png`; Blues=member, Reds=remainder; same Δt bar). Step-by-step explainers (`*_spatial_subsequence_steps_epoch{i}.png`) are skipped unless `spatial_subseq_steps_epoch_idxs` is a non-empty list (e.g. `[3, 19, 150]`). The same decodes also run `extract_flow_trajectories_from_decoded_results`, which writes a separate `(posterior_flow_trajectories_df)_tbin-…csv` and `_posterior_flow_trajectories_dual_cmap.png` (Blues=flow run on that decoder, Reds=remainder; also with Δt bar).
+
+    When `export_decoded_posteriors_h5=True` (default), the same parent-PBE 1D (+ Pseudo2D) decodes used for those CSVs are written beside them under ``self.collected_outputs_path`` as ``(decoded_posteriors)_tbin-…h5`` (epoch-browser compatible; wall-clock starts match CSV `parent_epoch_start`).
 
     Self-contained for `inspect.getsource` embedding on Great Lakes SLURM jobs (all imports local; all single-use helpers nested as `_subfn_*`).
     Display x is bin-index space (not wall-clock): each time bin → fixed `px_per_bin`; events separated by `event_gap_px`.
@@ -5987,6 +5989,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     masked_pbe_cmap = str(kwargs.pop('masked_pbe_cmap', masked_pbe_cmap)) if ('masked_pbe_cmap' in kwargs) else str(masked_pbe_cmap)
     subseq_heuristic_enable_debug_labels = bool(kwargs.pop('subseq_heuristic_enable_debug_labels', subseq_heuristic_enable_debug_labels)) if ('subseq_heuristic_enable_debug_labels' in kwargs) else bool(subseq_heuristic_enable_debug_labels)
     export_spatial_subsequences = bool(kwargs.pop('export_spatial_subsequences', export_spatial_subsequences)) if ('export_spatial_subsequences' in kwargs) else bool(export_spatial_subsequences)
+    export_decoded_posteriors_h5 = bool(kwargs.pop('export_decoded_posteriors_h5', export_decoded_posteriors_h5)) if ('export_decoded_posteriors_h5' in kwargs) else bool(export_decoded_posteriors_h5)
     if 'spatial_subseq_steps_epoch_idxs' in kwargs:
         spatial_subseq_steps_epoch_idxs = kwargs.pop('spatial_subseq_steps_epoch_idxs')
     # Legacy singular override → one-element list (no auto-pick when omitted)
@@ -6014,6 +6017,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'export_spatial_subsequences': bool(export_spatial_subsequences), 'spatial_subsequences_csv_path': None, 'n_spatial_subsequence_rows': None,
         'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subsequences_steps_paths': None, 'spatial_subseq_steps_epoch_idxs': list(spatial_subseq_steps_epoch_idxs),
         'posterior_flow_trajectories_csv_path': None, 'n_posterior_flow_trajectory_rows': None, 'posterior_flow_trajectories_dual_cmap_path': None,
+        'export_decoded_posteriors_h5': bool(export_decoded_posteriors_h5), 'decoded_posteriors_h5_path': None,
         'error': None,
     }
     across_session_results_extended_dict['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'] = callback_outputs
@@ -7319,6 +7323,35 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
         pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+
+        ## Parent-PBE `(decoded_posteriors)_tbin-*.h5` beside spatial/flow CSVs (same wall-clock starts for epoch browser):
+        if bool(export_decoded_posteriors_h5):
+            try:
+                from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+                ripple_dict_for_h5 = deepcopy(spatial_decoder_results_ref) if (spatial_decoder_results_ref is not None) else deepcopy(decoder_1d_results)
+                if (spatial_parent_epochs_ref is not None) and (spatial_decoder_results_ref is not None) and (spatial_decoder_results_ref is not decoder_1d_results):
+                    ## Replace-mode figure re-decoded subsequence epochs; re-decode parent Pseudo2D so H5 matches spatial CSV parents:
+                    parent_epochs_for_h5_df = spatial_parent_epochs_ref[['start', 'stop']].copy()
+                    parent_epochs_for_h5_df['label'] = np.arange(len(parent_epochs_for_h5_df), dtype=int)
+                    parent_filter_epochs_for_h5 = ensure_Epoch(parent_epochs_for_h5_df)
+                    pseudo2d_for_h5 = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(parent_filter_epochs_for_h5), decoding_time_bin_size=eff_tbin, debug_print=False)
+                else:
+                    pseudo2d_for_h5 = pseudo2d_result
+                posteriors_h5_path: Path = PosteriorExporting.build_custom_export_to_h5_path(curr_active_pipeline, output_date_str=str(self.BATCH_DATE_TO_USE), data_identifier_str='(decoded_posteriors)', a_tbin_size=float(eff_tbin), parent_output_path=self.collected_outputs_path.resolve())
+                _parent_save_context = curr_active_pipeline.build_display_context_for_session('save_decoded_posteriors_to_HDF5')
+                _shared_xbin = deepcopy(getattr(active_decoders_dict.get(decoder_names[0], None), 'xbin', None) if (len(decoder_names) > 0) else None)
+                if _shared_xbin is None:
+                    _shared_xbin = deepcopy(tmpl_decoders_dict[decoder_names[0]].xbin)
+                _shared_pos_df = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
+                PosteriorExporting.perform_save_all_decoded_posteriors_to_HDF5(decoder_laps_filter_epochs_decoder_result_dict=None, decoder_ripple_filter_epochs_decoder_result_dict=ripple_dict_for_h5, _save_context=_parent_save_context, save_path=posteriors_h5_path,
+                                                                              pseudo2D_ripple_filter_epochs_decoder_result=pseudo2d_for_h5, xbin=_shared_xbin, pos_df=_shared_pos_df)
+                callback_outputs['decoded_posteriors_h5_path'] = posteriors_h5_path
+                print(f'\texported decoded_posteriors H5 (parent-PBE aligned) -> {Path(posteriors_h5_path).resolve().as_uri()}', flush=True)
+            except Exception as h5_err:
+                print(f'WARN: decoded_posteriors H5 export failed ({h5_err}); continuing without H5.', flush=True)
+                if debug_print:
+                    traceback.print_exc()
+                callback_outputs['decoded_posteriors_h5_path'] = None
 
         context_marginal_containers = DirectionalPseudo2DDecodersResult.build_non_marginalized_raw_posteriors(pseudo2d_result)
 
