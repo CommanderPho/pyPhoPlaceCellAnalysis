@@ -130,6 +130,157 @@ from neuropy.utils.mixins.HDF5_representable import HDFMixin
 from pyphoplacecellanalysis.General.Model.ComputationResults import ComputedResult
 
 
+# ==================================================================================================================== #
+# Shared trajectory-shape rules: used by `SubsequencesPartitioningResult` (non-legacy mode) and `SpatialSubsequenceExtraction` v2  #
+# ==================================================================================================================== #
+
+def _fit_line_py(ts: List[float], xs: List[float]) -> Optional[Tuple[float, float]]:
+    """Least-squares ``(slope, intercept)`` of ``xs`` on ``ts`` in plain Python (inputs are a handful of points, where numpy call overhead dominates). None if ``ts`` has no spread."""
+    n = len(ts)
+    if n < 2:
+        return None
+    mt = sum(ts) / n
+    mx = sum(xs) / n
+    stt = sum((a - mt) * (a - mt) for a in ts)
+    if stt <= 0.0:
+        return None
+    slope = sum((a - mt) * (b - mx) for a, b in zip(ts, xs)) / stt
+    return slope, (mx - slope * mt)
+
+
+@function_attributes(short_name=None, tags=['intrusion', 'flicker', 'trajectory', 'shared'], input_requires=[], output_provides=[], uses=['_fit_line_py'], used_by=['SubsequencesPartitioningResult._partition_merge_and_enforce_fixed', 'SpatialSubsequenceExtraction._v2_runs_for_decoder'], creation_date='2026-12-10 18:00', related_items=['hysteresis_monotone_legs'])
+def detect_off_path_intrusions(x_vals: NDArray, t_vals: NDArray, same_thresh_cm: float, max_ignore_bins: int, n_flank_bins: int = 3) -> NDArray:
+    """Bool mask over finite positions ``x_vals`` (bin times ``t_vals``) marking short off-path excursions ("flickers").
+
+    A run of ``k <= max_ignore_bins`` interior bins is an intrusion when all of these hold:
+        1. A line through up to ``n_flank_bins`` non-intrusion bins on each side fits those flanks within ``same_thresh_cm``.
+        2. Every run bin lies farther than ``same_thresh_cm`` from that line, and from the straight line between its nearest flank neighbours.
+        3. No run bin lies within ``same_thresh_cm`` of the left flank's forward extrapolation or the right flank's backward extrapolation
+           (each side checked when it has >= 2 bins). This keeps real turnaround peaks and staircase steps, which continue one side's path.
+    Shorter runs are tested first, left to right. Flagged bins are excluded from later flanks, so several intrusions in one trajectory are all found.
+    The first and last bin are never intrusions (edges are left to the jump and direction rules).
+
+    detect_off_path_intrusions(np.array([50., 62, 73, 85, 175, 96, 108, 119]), np.arange(8.), same_thresh_cm=10.7, max_ignore_bins=2)  # flags only 175
+    """
+    x = [float(v) for v in np.asarray(x_vals, dtype=float).reshape(-1)]
+    t = [float(v) for v in np.asarray(t_vals, dtype=float).reshape(-1)]
+    n = int(len(x))
+    is_intr = np.zeros((n,), dtype=bool)
+    if (n < 3) or (len(t) != n):
+        return is_intr
+    thresh = float(same_thresh_cm)
+    n_flank = int(max(1, n_flank_bins))
+    for run_len in range(1, int(max_ignore_bins) + 1):
+        for a in range(1, n - run_len):
+            b = int(a + run_len - 1)
+            if bool(np.any(is_intr[a:b + 1])):
+                continue
+            left = [k for k in range(a - 1, -1, -1) if not is_intr[k]][:n_flank]
+            right = [k for k in range(b + 1, n) if not is_intr[k]][:n_flank]
+            if (len(left) < 1) or (len(right) < 1):
+                continue
+            run_t = t[a:b + 1]
+            run_x = x[a:b + 1]
+            ## (2b) cheap pre-check: off the straight line between the nearest flank neighbours
+            l0, r0 = left[0], right[0]
+            dt_lr = t[r0] - t[l0]
+            if dt_lr <= 0.0:
+                continue
+            if any(abs(xv - (x[l0] + (x[r0] - x[l0]) * (tv - t[l0]) / dt_lr)) <= thresh for tv, xv in zip(run_t, run_x)):
+                continue
+            ## (1) the flanks share one line
+            flank = sorted(left + right)
+            fit = _fit_line_py([t[k] for k in flank], [x[k] for k in flank])
+            if fit is None:
+                continue
+            slope, icpt = fit
+            if max(abs(x[k] - (slope * t[k] + icpt)) for k in flank) > thresh:
+                continue
+            ## (2) every run bin is off that line
+            if min(abs(xv - (slope * tv + icpt)) for tv, xv in zip(run_t, run_x)) <= thresh:
+                continue
+            ## (3) not a continuation of either side's own path
+            continues_a_side = False
+            for side in (left, right):
+                if len(side) < 2:
+                    continue
+                side_sorted = sorted(side)
+                side_fit = _fit_line_py([t[k] for k in side_sorted], [x[k] for k in side_sorted])
+                if (side_fit is not None) and any(abs(xv - (side_fit[0] * tv + side_fit[1])) <= thresh for tv, xv in zip(run_t, run_x)):
+                    continues_a_side = True
+                    break
+            if continues_a_side:
+                continue
+            is_intr[a:b + 1] = True
+        ## END for a in range(1, n - run_len)...
+    ## END for run_len in range(1, int(max_ignore_bins) + 1)...
+
+    return is_intr
+
+
+@function_attributes(short_name=None, tags=['direction', 'hysteresis', 'zigzag', 'trajectory', 'shared'], input_requires=[], output_provides=[], uses=[], used_by=['SubsequencesPartitioningResult._partition_merge_and_enforce_fixed', 'SpatialSubsequenceExtraction._v2_runs_for_decoder'], creation_date='2026-12-10 18:00', related_items=['detect_off_path_intrusions'])
+def hysteresis_monotone_legs(x_vals: NDArray, same_thresh_cm: float) -> List[Tuple[int, int, int, int]]:
+    """Split finite positions into monotone legs by hysteresis on the running extremum ("zig-zag" turning points).
+
+    Returns ``(start, run_start, stop, direction)`` per leg (``stop`` exclusive); the legs tile ``range(len(x_vals))`` in order.
+        - Direction is undecided until the position range since the leg start exceeds ``same_thresh_cm``. For every leg after the first, that range
+          includes the previous turning point, so a clear reversal sets the new direction immediately.
+        - ``run_start`` is the opposite extremum (its earliest bin, on ties) when the direction is set (``start:run_start`` never moved more than ``same_thresh_cm``).
+        - The turning-point bin belongs to the leg that reached it; the next leg starts on the following bin.
+        - A leg ends at its running extremum once the path retreats more than ``same_thresh_cm`` from it; the next leg starts on the following bin.
+          Retreats are accumulated, so slow reversals made of steps smaller than ``same_thresh_cm`` still split (unlike a per-step sign test).
+        - ``direction`` is 0 (with ``run_start == stop``) only for a final leg that never moved.
+
+    hysteresis_monotone_legs([50., 57, 64, 71, 78, 85, 90, 83, 76, 69, 62], same_thresh_cm=10.7)  # [(0, 0, 7, 1), (7, 7, 11, -1)]
+    """
+    x = [float(v) for v in np.asarray(x_vals, dtype=float).reshape(-1)]
+    n = int(len(x))
+    thresh = float(same_thresh_cm)
+    legs: List[Tuple[int, int, int, int]] = []
+    start = 0
+    anchor: Optional[float] = None
+    while start < n:
+        direction = 0
+        if anchor is None:
+            lo_v, lo_i, hi_v, hi_i = x[start], start, x[start], start
+        else:
+            lo_v, lo_i, hi_v, hi_i = anchor, (start - 1), anchor, (start - 1) ## the previous turning point sits just before this leg
+        run_start = int(start)
+        ext_k = int(start)
+        next_start = int(n)
+        for k in range(start, n):
+            xv = x[k]
+            if direction == 0:
+                ## strict: ties keep the EARLIEST bin at the extremum, so a run that leaves a plateau starts at the plateau's first bin (its end keeps the plateau's last bin, below)
+                if xv > hi_v:
+                    hi_v, hi_i = xv, k
+                if xv < lo_v:
+                    lo_v, lo_i = xv, k
+                if (hi_v - lo_v) > thresh:
+                    direction = 1 if (hi_i == k) else -1
+                    opp_i = lo_i if (direction > 0) else hi_i
+                    run_start = int(opp_i) if (opp_i >= start) else int(start)
+                    ext_k = int(k)
+                continue
+            if direction * (xv - x[ext_k]) >= 0.0:
+                ext_k = int(k)
+            elif direction * (x[ext_k] - xv) > thresh:
+                next_start = int(ext_k + 1)
+                break
+        ## END for k in range(start, n)...
+
+        if direction == 0:
+            legs.append((int(start), int(n), int(n), 0))
+            break
+        stop = int(ext_k + 1) if (next_start < n) else int(n)
+        legs.append((int(start), int(run_start), stop, int(direction)))
+        anchor = x[ext_k]
+        start = int(next_start)
+    ## END while start < n...
+
+    return legs
+
+
 @define(slots=False)
 class SubsequencesPartitioningResult(ComputedResult):
     """ Performs partitioning and re-grouping (merging) of a sequence of position values into multiple subsequences, performing heuristically-inspired operations like "bridging" over missing bins and recognizing the main sequence.
@@ -153,7 +304,11 @@ class SubsequencesPartitioningResult(ComputedResult):
 
     """
     _VersionedResultMixin_version: str = "2024.12.16_0" # to be updated in your IMPLEMENTOR to indicate its version
-    
+
+    ## 2026-12-10 partition fixes (see `_partition_merge_and_enforce_fixed`; docs/2026-12-10-spatial-subsequence-extraction-evaluation.md F6/F8-F11).
+    ## Set to True (or pass `use_legacy_partition=True` to `init_from_positions_list` / `compute_shuffle_scalar_scores`) to reproduce pre-2026-12-10 raw heuristic outputs.
+    use_legacy_partition_by_default: ClassVar[bool] = False
+
     flat_positions: NDArray = serialized_field(metadata={'desc': "the list of most-likely positions (in [cm]) for each time bin in a decoded posterior"})
     first_order_diff_lst: List = non_serialized_field() # the original list
 
@@ -522,16 +677,19 @@ class SubsequencesPartitioningResult(ComputedResult):
 
     @function_attributes(short_name=None, tags=['sequence'], input_requires=[], output_provides=[], uses=['partition_subsequences_ignoring_repeated_similar_positions', 'partition_subsequences', 'merge_intrusions', 'rebuild_sequence_info_df'], used_by=['bin_wise_continuous_sequence_sort_score_fn'], creation_date='2024-11-27 11:12', related_items=[])
     @classmethod
-    def init_from_positions_list(cls, a_most_likely_positions_list: NDArray, pos_bin_edges: NDArray, max_ignore_bins: int = 2, same_thresh: float = 4, max_jump_distance_cm: Optional[float]=None, flat_time_window_centers=None, flat_time_window_edges=None, decoder_track_length: Optional[float]=None, debug_print:bool=False, enable_debug_step_logging: bool=True) -> "SubsequencesPartitioningResult":
-        """ main initializer """
-        
+    def init_from_positions_list(cls, a_most_likely_positions_list: NDArray, pos_bin_edges: NDArray, max_ignore_bins: int = 2, same_thresh: float = 4, max_jump_distance_cm: Optional[float]=None, flat_time_window_centers=None, flat_time_window_edges=None, decoder_track_length: Optional[float]=None, debug_print:bool=False, enable_debug_step_logging: bool=True,
+                                 use_legacy_partition: Optional[bool]=None) -> "SubsequencesPartitioningResult":
+        """ main initializer. ``use_legacy_partition`` (default ``cls.use_legacy_partition_by_default``) selects the pre-2026-12-10 partition/merge/intrusion rules. """
+
         if isinstance(a_most_likely_positions_list, list):
             a_most_likely_positions_list = np.array(a_most_likely_positions_list)
-        
+
         partition_result = cls(flat_positions=deepcopy(a_most_likely_positions_list), pos_bin_edges=deepcopy(pos_bin_edges), max_ignore_bins=max_ignore_bins, same_thresh=same_thresh, max_jump_distance_cm=max_jump_distance_cm, decoder_track_length=decoder_track_length, flat_time_window_centers=flat_time_window_centers, flat_time_window_edges=flat_time_window_edges,
                                first_order_diff_lst=None, diff_split_indicies=None, split_indicies=None, low_magnitude_change_indicies=None, defer_initial_df_build=True,
                             )
-        
+        if use_legacy_partition is not None:
+            partition_result._use_legacy_partition = bool(use_legacy_partition) ## plain instance attribute (not an attrs field), so older pickles still load
+
         ## 2024-05-09 Smarter method that can handle relatively constant decoded positions with jitter:
         partition_result.compute(debug_print=debug_print, enable_debug_step_logging=enable_debug_step_logging)
 
@@ -1219,8 +1377,138 @@ class SubsequencesPartitioningResult(ComputedResult):
         #     return 'none'
         
 
+    def _is_legacy_partition(self) -> bool:
+        """True when this instance uses the pre-2026-12-10 rules (per-instance ``_use_legacy_partition``, else ``use_legacy_partition_by_default``)."""
+        flag = getattr(self, '_use_legacy_partition', None)
+        return bool(type(self).use_legacy_partition_by_default) if (flag is None) else bool(flag)
+
+
+    def _intrusion_flat_mask(self) -> Optional[NDArray]:
+        """Per-bin ``is_intrusion`` mask (length ``n_flat_position_bins``), or None before partitioning.
+
+        Non-legacy: off-path flickers plus bins of short pieces that were actually bridged (stored by ``_partition_merge_and_enforce_fixed``).
+        Legacy (or objects computed before 2026-12-10): every pre-merge piece of ``<= max_ignore_bins`` bins, bridged or not.
+        """
+        stored = getattr(self, '_intrusion_flat_mask_arr', None)
+        if (not self._is_legacy_partition()) and (stored is not None) and (len(stored) == self.n_flat_position_bins):
+            return np.asarray(stored, dtype=bool)
+        if self.split_positions_arrays is None:
+            return None
+        split_lengths = np.array([len(v) for v in self.split_positions_arrays], dtype=np.int64)
+        return np.repeat(split_lengths <= int(self.max_ignore_bins), split_lengths)
+
+
+    def _partition_merge_and_enforce_fixed(self, debug_print=False, enable_debug_step_logging: bool=True):
+        """Non-legacy partition/merge/jump enforcement. Fixes F6 and F8-F11 of the 2026-12-10 evaluation; uses only ``same_thresh``, ``max_ignore_bins``, ``max_jump_distance_cm``.
+
+        1. Off-path flickers (``detect_off_path_intrusions``, <= ``max_ignore_bins`` bins) are intrusions and do not take part in direction splitting (F8).
+        2. Direction splits come from ``hysteresis_monotone_legs`` on the remaining finite positions: a reversal splits once the path retreats more
+           than ``same_thresh`` from its running extremum, even in small steps (F6, F7). Split = first bin after the extremum.
+        3. Short pieces (<= ``max_ignore_bins`` bins) between two same-direction flanks are bridged, repeated until nothing changes (F9). Only bridged
+           pieces and flickers are intrusions (F10). The bridge jump is measured between the flanks' nearest non-intrusion bins.
+        4. Every merged subsequence is split wherever consecutive non-intrusion positions jump more than ``max_jump_distance_cm`` (F11).
+        Sets the same attributes as the legacy path, plus ``_intrusion_flat_mask_arr``.
+        """
+        if enable_debug_step_logging:
+            self._debug_steps_split_positions_arrays['initial'] = deepcopy([self.flat_positions])
+        pos = np.asarray(self.flat_positions, dtype=float)
+        n_flat = int(len(pos))
+        same_thresh = float(self.same_thresh)
+        max_ignore = int(self.max_ignore_bins)
+        ## first-order diffs vs the last finite position (same convention as the legacy partition):
+        first_order_diff_lst = np.full((n_flat,), np.nan, dtype=float)
+        finite_idx = np.flatnonzero(np.isfinite(pos))
+        if len(finite_idx) > 0:
+            first_order_diff_lst[finite_idx[0]] = 0.0
+            first_order_diff_lst[finite_idx[1:]] = np.diff(pos[finite_idx])
+
+        ## times for the line fits (bin centers when known; otherwise uniform bins):
+        t_all = np.asarray(self.flat_time_window_centers, dtype=float) if ((self.flat_time_window_centers is not None) and (len(self.flat_time_window_centers) == n_flat)) else np.arange(n_flat, dtype=float)
+        is_intr = np.zeros((n_flat,), dtype=bool)
+        if len(finite_idx) >= 3:
+            is_intr[finite_idx[detect_off_path_intrusions(pos[finite_idx], t_all[finite_idx], same_thresh_cm=same_thresh, max_ignore_bins=max_ignore)]] = True
+
+        ## 2. hysteresis direction splits on finite, non-flicker bins:
+        clean_idx = np.flatnonzero(np.isfinite(pos) & (~is_intr))
+        split_indicies: List[int] = []
+        low_mag: List[int] = []
+        if len(clean_idx) > 0:
+            legs = hysteresis_monotone_legs(pos[clean_idx], same_thresh_cm=same_thresh)
+            for (leg_start, _run_start, leg_stop, leg_dir) in legs:
+                if leg_start > 0:
+                    split_indicies.append(int(clean_idx[leg_start - 1]) + 1)
+                if leg_dir != 0:
+                    leg_steps = np.diff(pos[clean_idx[leg_start:leg_stop]])
+                    low_mag.extend([int(clean_idx[leg_start + 1 + k]) for k in np.flatnonzero(np.sign(leg_steps) == -leg_dir)])
+            ## END for (leg_start, _run_start, leg_stop, leg_dir) in legs...
+        split_indicies_arr = np.array(sorted(set(split_indicies)), dtype=int)
+        self.__dict__.update(dict(first_order_diff_lst=first_order_diff_lst, diff_split_indicies=deepcopy(split_indicies_arr), split_indicies=split_indicies_arr, low_magnitude_change_indicies=np.array(sorted(low_mag), dtype=int)))
+        self.split_positions_arrays = [x for x in NumpyHelpers.split(pos, split_indicies_arr) if len(x) > 0]
+        self.split_position_flatindicies_arrays = NumpyHelpers.split(self.flat_position_indicies, split_indicies_arr)
+        if enable_debug_step_logging:
+            self._debug_steps_split_positions_arrays['partition_ignoring_repeated'] = deepcopy(self.split_positions_arrays)
+
+        ## 3. iterative bridging of short pieces between same-direction flanks:
+        bounds = [0, *split_indicies_arr.tolist(), n_flat]
+        pieces: List[List[int]] = [[int(bounds[i]), int(bounds[i + 1])] for i in range(len(bounds) - 1) if bounds[i + 1] > bounds[i]]
+
+        def _subfn_clean_vals(a_piece: List[int]) -> NDArray:
+            sl = slice(a_piece[0], a_piece[1])
+            vals = pos[sl]
+            return vals[np.isfinite(vals) & (~is_intr[sl])]
+
+        bridged_values: List[NDArray] = []
+        did_merge = True
+        while did_merge:
+            did_merge = False
+            for j in range(1, len(pieces) - 1):
+                a0, a1 = pieces[j]
+                len_intr = int(a1 - a0)
+                if len_intr > max_ignore:
+                    continue
+                left, right = pieces[j - 1], pieces[j + 1]
+                if ((left[1] - left[0]) <= len_intr) and ((right[1] - right[0]) <= len_intr):
+                    continue
+                lv, rv = _subfn_clean_vals(left), _subfn_clean_vals(right)
+                if (len(lv) < 2) or (len(rv) < 2):
+                    continue
+                l_dir, r_dir = int(np.sign(lv[-1] - lv[0])), int(np.sign(rv[-1] - rv[0]))
+                if (l_dir == 0) or (l_dir != r_dir):
+                    continue
+                if (self.max_jump_distance_cm is not None) and (abs(float(rv[0]) - float(lv[-1])) > float(self.max_jump_distance_cm)):
+                    continue
+                bridged_values.append(deepcopy(pos[a0:a1]))
+                is_intr[a0:a1] = True
+                pieces[j - 1:j + 2] = [[int(left[0]), int(right[1])]]
+                did_merge = True
+                break
+            ## END for j in range(1, len(pieces) - 1)...
+        ## END while did_merge...
+
+        ## 4. split every merged subsequence at jumps between consecutive non-intrusion positions:
+        final_bounds: List[int] = []
+        for (p0, p1) in pieces:
+            final_bounds.append(int(p0))
+            if self.max_jump_distance_cm is None:
+                continue
+            p_clean = np.arange(p0, p1)[np.isfinite(pos[p0:p1]) & (~is_intr[p0:p1])]
+            if len(p_clean) > 1:
+                jump_k = np.flatnonzero(np.abs(np.diff(pos[p_clean])) > float(self.max_jump_distance_cm))
+                final_bounds.extend([int(p_clean[k + 1]) for k in jump_k])
+        ## END for (p0, p1) in pieces...
+        merged_split_at = np.array(sorted(set(b for b in final_bounds if 0 < b < n_flat)), dtype=int)
+        self.merged_split_positions_arrays = [x for x in NumpyHelpers.split(pos, merged_split_at) if len(x) > 0]
+        self.merged_split_position_flatindicies_arrays = NumpyHelpers.split(self.flat_position_indicies, self.merged_split_indicies)
+        self._intrusion_flat_mask_arr = is_intr.copy()
+        self.bridged_intrusion_bin_indicies = bridged_values ## same content as the legacy path (positions of bridged pieces)
+        if enable_debug_step_logging:
+            self._debug_steps_split_positions_arrays['merged'] = deepcopy(self.merged_split_positions_arrays)
+
+
     def _partition_merge_and_enforce(self, debug_print=False, enable_debug_step_logging: bool=True):
         """Partition, merge ignored-intrusions, and enforce max jump distance. Does not build info DataFrames."""
+        if not self._is_legacy_partition():
+            return self._partition_merge_and_enforce_fixed(debug_print=debug_print, enable_debug_step_logging=enable_debug_step_logging)
         if enable_debug_step_logging:
             self._debug_steps_split_positions_arrays['initial'] = deepcopy([self.flat_positions]) ## list with just flat positions in it
         
@@ -1283,8 +1571,8 @@ class SubsequencesPartitioningResult(ComputedResult):
 
 
     @classmethod
-    def compute_shuffle_scalar_scores(cls, positions, pos_bin_edges, max_ignore_bins: int = 2, same_thresh: float = 6.0, max_jump_distance_cm: Optional[float] = 60.0, decoder_track_length: Optional[float] = None) -> Tuple[Dict[str, float], NDArray]:
-        """Shuffle-only partition scalars and main-sequence positions; never builds info DataFrames."""
+    def compute_shuffle_scalar_scores(cls, positions, pos_bin_edges, max_ignore_bins: int = 2, same_thresh: float = 6.0, max_jump_distance_cm: Optional[float] = 60.0, decoder_track_length: Optional[float] = None, use_legacy_partition: Optional[bool] = None) -> Tuple[Dict[str, float], NDArray]:
+        """Shuffle-only partition scalars and main-sequence positions; never builds info DataFrames. Uses the same partition rules as ``init_from_positions_list`` (see ``use_legacy_partition``)."""
         def _subfn_rank_merged_subsequences(merged_split_positions_arrays: List[NDArray], is_intrusion_flat: NDArray) -> Tuple[int, Dict[str, NDArray], NDArray]:
             """Rank merged subsequences with the same descending lexsort keys as `post_compute_subsequence_properties`, without pandas.
             Captures: partition_result, cls
@@ -1341,9 +1629,7 @@ class SubsequencesPartitioningResult(ComputedResult):
             """Rank, jump-split the main subsequence, and extract scalars without building info DataFrames.
             Captures: partition_result, _subfn_rank_merged_subsequences
             """
-            orig_split_lengths = np.array([len(v) for v in partition_result.split_positions_arrays], dtype=np.int64)
-            is_intrusion_per_orig = orig_split_lengths <= int(partition_result.max_ignore_bins)
-            is_intrusion_flat = np.repeat(is_intrusion_per_orig, orig_split_lengths)
+            is_intrusion_flat = partition_result._intrusion_flat_mask() ## same rule as `rebuild_sequence_info_df` (legacy or non-legacy)
 
             main_idx, col_arrays, merged_lengths = _subfn_rank_merged_subsequences(partition_result.merged_split_positions_arrays, is_intrusion_flat)
 
@@ -1399,6 +1685,8 @@ class SubsequencesPartitioningResult(ComputedResult):
 
         positions = np.asarray(positions, dtype=float).copy() ## copy so the caller's MAP array is not aliased
         partition_result = cls(flat_positions=positions, pos_bin_edges=pos_bin_edges, max_ignore_bins=max_ignore_bins, same_thresh=same_thresh, max_jump_distance_cm=max_jump_distance_cm, decoder_track_length=decoder_track_length, defer_initial_df_build=True)
+        if use_legacy_partition is not None:
+            partition_result._use_legacy_partition = bool(use_legacy_partition)
         partition_result._partition_merge_and_enforce(debug_print=False, enable_debug_step_logging=False)
         return _subfn_main_rank_jump_split_scalars()
 
@@ -1631,9 +1919,8 @@ class SubsequencesPartitioningResult(ComputedResult):
         if self.split_positions_arrays is not None:
             split_lengths = np.array([len(v) for v in self.split_positions_arrays], dtype=np.int64)
             orig_subsequence_idx = np.repeat(np.arange(len(self.split_positions_arrays), dtype=np.int64), split_lengths)
-            is_intrusion_per_subseq = np.array([len(v) <= self.max_ignore_bins for v in self.split_positions_arrays], dtype=bool)
             columns['orig_subsequence_idx'] = orig_subsequence_idx
-            columns['is_intrusion'] = np.repeat(is_intrusion_per_subseq, split_lengths)
+            columns['is_intrusion'] = self._intrusion_flat_mask() ## legacy: any short pre-merge piece; non-legacy: flickers + bridged pieces only
 
         # Assign merged subsequence indices
         if self.merged_split_positions_arrays is not None:
@@ -2600,16 +2887,22 @@ class SpatialSubsequenceExtraction:
     DEFAULT_SUBSEQUENCE_PARAMS: ClassVar[Dict[str, Any]] = dict(w_sharpness=0.4, w_locality=0.6, position_like_score_cutoff=0.55, sigma_tolerated_track_length_percent=0.20, noise_threshold_percent=0.02,
         same_thresh_cm=10.7, max_jump_distance_cm=60.0, max_ignore_bins=2, max_stationary_bins=4, min_moving_bins=3, max_bridge_bins=2)
     ## Per-bin reason codes recorded in `debug['reason_by_decoder']` (first failure wins):
-    BIN_REASON_DESCRIPTIONS: ClassVar[Dict[str, str]] = {'pli': 'PLI score below gate (or empty column)', 'stat': 'stationary run > max_stationary_bins (v1) / longer than max_stationary_duration_s (v2)', 'short': 'run shorter than min_moving_bins', 'trv': 'run travel <= same_thresh_cm', 'intr': 'bridged hole/intrusion inside kept run', 'kept': 'member of a kept run',
-        'spk': 'too few spikes / active cells in bin (v2)', 'mass': 'decoder mass share of the pseudo2D posterior below min_mass_share (v2)', 'flick': 'short intrusion off the local path, outside any kept run (v2)', 'dur': 'run shorter than min_duration_s (v2)', 'disp': 'run net displacement < min_displacement_cm (v2)', 'fit': 'run |linear-fit R| < min_abs_linear_fit_r (v2)'}
+    BIN_REASON_DESCRIPTIONS: ClassVar[Dict[str, str]] = {'pli': 'PLI score below gate (or empty column)', 'stat': 'stationary: stays within same_thresh_cm for more than max_stationary_bins bins', 'short': 'run shorter than min_moving_bins', 'trv': 'run travel <= same_thresh_cm (v1: path length; v2: span)', 'intr': 'bridged hole/intrusion inside kept run', 'kept': 'member of a kept run',
+        'spk': 'too few spikes / active cells in bin (v2, optional gate)', 'mass': 'decoder share of the pseudo2D posterior below min_mass_share (v2, optional gate)', 'flick': 'short off-path excursion outside any kept run (v2)', 'dur': 'run shorter than min_duration_s (v2, optional gate)', 'disp': 'run net displacement < min_displacement_cm (v2, optional gate)', 'fit': 'run |linear-fit R| < min_abs_linear_fit_r (v2, optional gate)'}
     ## `algorithm='v2'` output adds these columns after the v1 ones:
-    SPATIAL_SUBSEQUENCE_COLUMNS_V2: ClassVar[List[str]] = SPATIAL_SUBSEQUENCE_COLUMNS + ['displacement_cm', 'duration_s', 'linear_fit_r', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant', 'algorithm']
-    ## `algorithm='v2'` defaults (v1 keys kept so shared controls work; `max_stationary_bins` is unused by v2, which uses `max_stationary_duration_s`):
+    SPATIAL_SUBSEQUENCE_COLUMNS_V2: ClassVar[List[str]] = SPATIAL_SUBSEQUENCE_COLUMNS + ['displacement_cm', 'span_cm', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant', 'redundant_with', 'algorithm']
+    ## `algorithm='v2'` defaults. v2 uses the same eleven parameters as v1 (with the same meanings); every v2-only key below is optional and OFF (None) by default:
+    ##   max_stationary_duration_s: None -> max_stationary_bins * bin width (so it equals v1's bin count at any bin size)
+    ##   min_spikes_per_bin / min_active_cells_per_bin / min_mass_share: optional evidence gates (spike counts / pseudo2D mass are still REPORTED per run)
+    ##   max_speed_cm_per_s: optional speed limit added to the max_jump_distance_cm break
+    ##   min_displacement_cm / min_duration_s / min_abs_linear_fit_r: optional extra run gates (the values are still REPORTED per run)
+    ##   min_joint_overlap_frac: optional; joint members must also overlap by this fraction of the shorter run (default: overlap or gap <= max_bridge_bins, as in v1)
     DEFAULT_SUBSEQUENCE_PARAMS_V2: ClassVar[Dict[str, Any]] = dict(DEFAULT_SUBSEQUENCE_PARAMS,
-        min_spikes_per_bin=2, min_active_cells_per_bin=2, min_mass_share=0.2,
-        max_speed_cm_per_s=2400.0, max_stationary_duration_s=0.1,
-        min_displacement_cm=25.0, min_duration_s=0.06, min_abs_linear_fit_r=0.5,
-        min_joint_overlap_frac=0.5, redundant_map_corr=0.8)
+        max_stationary_duration_s=None,
+        min_spikes_per_bin=None, min_active_cells_per_bin=None, min_mass_share=None,
+        max_speed_cm_per_s=None,
+        min_displacement_cm=None, min_duration_s=None, min_abs_linear_fit_r=None,
+        min_joint_overlap_frac=None)
 
 
     @classmethod
@@ -2757,7 +3050,8 @@ class SpatialSubsequenceExtraction:
             if int(np.sum(np.isfinite(seg_pos))) < int(min_moving_bins):
                 continue
             try:
-                partition = SubsequencesPartitioningResult.init_from_positions_list(seg_pos, pos_bin_edges=x_edges_arr, max_ignore_bins=int(max_ignore_bins), same_thresh=float(same_thresh_cm), max_jump_distance_cm=float(max_jump_distance_cm), flat_time_window_centers=np.asarray(time_centers[seg_start:seg_end], dtype=float).copy(), flat_time_window_edges=np.asarray(time_edges[seg_start:seg_end + 1], dtype=float).copy(), decoder_track_length=decoder_track_length, debug_print=False, enable_debug_step_logging=False)
+                ## v1 is the frozen reference: it keeps the pre-2026-12-10 partition rules so existing `(spatial_subsequences_df)` CSVs stay reproducible (v2 has its own pass).
+                partition = SubsequencesPartitioningResult.init_from_positions_list(seg_pos, pos_bin_edges=x_edges_arr, max_ignore_bins=int(max_ignore_bins), same_thresh=float(same_thresh_cm), max_jump_distance_cm=float(max_jump_distance_cm), flat_time_window_centers=np.asarray(time_centers[seg_start:seg_end], dtype=float).copy(), flat_time_window_edges=np.asarray(time_edges[seg_start:seg_end + 1], dtype=float).copy(), decoder_track_length=decoder_track_length, debug_print=False, enable_debug_step_logging=False, use_legacy_partition=True)
             except Exception:
                 continue
             sub_df = partition.subsequences_df
@@ -2845,10 +3139,10 @@ class SpatialSubsequenceExtraction:
     # ==================================================================================================================================================================================================================================================================================== #
 
     @classmethod
-    def _v2_evidence_gate(cls, n_t: int, spike_counts: Optional[NDArray], mass_share: Optional[NDArray], min_spikes_per_bin: float, min_active_cells_per_bin: float, min_mass_share: float) -> Tuple[NDArray, NDArray, Dict[str, NDArray]]:
-        """Per-bin ``(passes_spike_gate, passes_mass_gate, evidence)``.
+    def _v2_evidence_gate(cls, n_t: int, spike_counts: Optional[NDArray], mass_share: Optional[NDArray], min_spikes_per_bin: Optional[float] = None, min_active_cells_per_bin: Optional[float] = None, min_mass_share: Optional[float] = None) -> Tuple[NDArray, NDArray, Dict[str, NDArray]]:
+        """Per-bin ``(passes_spike_gate, passes_mass_gate, evidence)``. ``evidence`` (total spikes, active cells, mass share) is always filled when the inputs exist.
 
-        ``spike_counts`` is ``(n_neurons, n_t)``; ``mass_share`` is ``(n_t,)``. A missing or mis-shaped input (clusterless decoders, no pseudo2D) passes its gate, as does a NaN bin.
+        ``spike_counts`` is ``(n_neurons, n_t)``; ``mass_share`` is ``(n_t,)``. A gate whose threshold is None is off. A missing or mis-shaped input (clusterless decoders, no pseudo2D) passes its gate, as does a NaN bin.
         """
         total_spikes = np.full((int(n_t),), np.nan, dtype=float)
         active_cells = np.full((int(n_t),), np.nan, dtype=float)
@@ -2865,57 +3159,36 @@ class SpatialSubsequenceExtraction:
             share_arr = np.asarray(mass_share, dtype=float).reshape(-1)
             if int(len(share_arr)) == int(n_t):
                 share = share_arr
-        fails_spk = np.isfinite(total_spikes) & ((total_spikes < float(min_spikes_per_bin)) | (active_cells < float(min_active_cells_per_bin)))
-        fails_mass = np.isfinite(share) & (share < float(min_mass_share))
+        fails_spk = np.zeros((int(n_t),), dtype=bool)
+        if min_spikes_per_bin is not None:
+            fails_spk |= np.isfinite(total_spikes) & (total_spikes < float(min_spikes_per_bin))
+        if min_active_cells_per_bin is not None:
+            fails_spk |= np.isfinite(active_cells) & (active_cells < float(min_active_cells_per_bin))
+        fails_mass = (np.isfinite(share) & (share < float(min_mass_share))) if (min_mass_share is not None) else np.zeros((int(n_t),), dtype=bool)
         return (~fails_spk), (~fails_mass), {'total_spikes': total_spikes, 'active_cells': active_cells, 'mass_share': share}
 
 
     @classmethod
     def _v2_find_intrusions(cls, x_vals: NDArray, t_vals: NDArray, same_thresh_cm: float, max_ignore_bins: int, n_flank_bins: int = 3) -> NDArray:
-        """Bool mask over the finite bins of one bridged segment.
-
-        An interior run of ``<= max_ignore_bins`` bins is an intrusion when a line fit to up to ``n_flank_bins`` clean bins on each side fits those flanks within ``same_thresh_cm``
-        while every run bin sits farther than ``same_thresh_cm`` from it. Segment-edge bins are never intrusions (jump/monotone splits handle them).
-        """
-        x_vals = np.asarray(x_vals, dtype=float)
-        t_vals = np.asarray(t_vals, dtype=float)
-        n = int(len(x_vals))
-        is_intr = np.zeros((n,), dtype=bool)
-        thresh = float(same_thresh_cm)
-        for run_len in range(1, int(max_ignore_bins) + 1):
-            for a in range(1, n - run_len):
-                b = int(a + run_len - 1)
-                if np.any(is_intr[a:b + 1]):
-                    continue
-                left = [k for k in range(a - 1, -1, -1) if not is_intr[k]][:int(n_flank_bins)]
-                right = [k for k in range(b + 1, n) if not is_intr[k]][:int(n_flank_bins)]
-                if (len(left) < 1) or (len(right) < 1):
-                    continue
-                flank = np.asarray(sorted(left + right), dtype=int)
-                slope, intercept = np.polyfit(t_vals[flank], x_vals[flank], 1)
-                flank_resid = np.abs(x_vals[flank] - (slope * t_vals[flank] + intercept))
-                run_resid = np.abs(x_vals[a:b + 1] - (slope * t_vals[a:b + 1] + intercept))
-                if (float(np.max(flank_resid)) <= thresh) and (float(np.min(run_resid)) > thresh):
-                    is_intr[a:b + 1] = True
-            ## END for a in range(1, n - run_len)...
-
-        ## END for run_len in range(1, int(max_ignore_bins) + 1)...
-
-        return is_intr
+        """Bool mask over the finite bins of one bridged segment: short off-path excursions ("flickers"). See ``detect_off_path_intrusions`` (shared with the raw partition)."""
+        return detect_off_path_intrusions(x_vals, t_vals, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), n_flank_bins=int(n_flank_bins))
 
 
     @classmethod
-    def _v2_split_on_jumps(cls, idx: NDArray, x_vals: NDArray, t_vals: NDArray, max_jump_distance_cm: float, max_speed_cm_per_s: float, jump_splits_out: Optional[List[Tuple[int, float]]] = None) -> List[NDArray]:
-        """Split absolute bin indices ``idx`` wherever the step to the next finite bin exceeds ``max_jump_distance_cm`` or implies a speed above ``max_speed_cm_per_s`` (``t_vals`` in seconds, so bridged holes use their real ``dt``)."""
+    def _v2_split_on_jumps(cls, idx: NDArray, x_vals: NDArray, t_vals: NDArray, max_jump_distance_cm: float, max_speed_cm_per_s: Optional[float] = None, jump_splits_out: Optional[List[Tuple[int, float]]] = None) -> List[NDArray]:
+        """Split absolute bin indices ``idx`` wherever the step to the next finite bin exceeds ``max_jump_distance_cm``, or (when ``max_speed_cm_per_s`` is set) implies a higher speed (``t_vals`` in seconds, so bridged holes use their real ``dt``)."""
         idx = np.asarray(idx, dtype=int)
         n = int(len(idx))
         if n < 2:
-            return [idx]
+            return [idx] if (n > 0) else []
         dx = np.diff(np.asarray(x_vals, dtype=float))
-        dt = np.diff(np.asarray(t_vals, dtype=float))
-        with np.errstate(divide='ignore', invalid='ignore'):
-            speed = np.where(dt > 0.0, np.abs(dx) / np.where(dt > 0.0, dt, 1.0), np.inf)
-        break_k = np.flatnonzero((np.abs(dx) > float(max_jump_distance_cm)) | (speed > float(max_speed_cm_per_s)))
+        is_break = (np.abs(dx) > float(max_jump_distance_cm))
+        if max_speed_cm_per_s is not None:
+            dt = np.diff(np.asarray(t_vals, dtype=float))
+            with np.errstate(divide='ignore', invalid='ignore'):
+                speed = np.where(dt > 0.0, np.abs(dx) / np.where(dt > 0.0, dt, 1.0), np.inf)
+            is_break |= (speed > float(max_speed_cm_per_s))
+        break_k = np.flatnonzero(is_break)
         if jump_splits_out is not None:
             for k in break_k:
                 jump_splits_out.append((int(idx[k + 1]), float(dx[k])))
@@ -2925,46 +3198,17 @@ class SpatialSubsequenceExtraction:
 
     @classmethod
     def _v2_split_monotone(cls, x_vals: NDArray, same_thresh_cm: float) -> List[Tuple[NDArray, int]]:
-        """Hysteresis direction split. Returns ``(local_indices, direction)`` pieces covering ``x_vals`` in order.
+        """Hysteresis direction split (``hysteresis_monotone_legs``). Returns ``(local_indices, direction)`` pieces tiling ``x_vals`` in order.
 
-        Direction is undecided until the range from the piece start exceeds ``same_thresh_cm``; the run then starts at the opposite extremum (earlier bins become a direction-0 piece).
-        The run ends at its running extremum once the path retreats more than ``same_thresh_cm`` from it. Direction-0 pieces never moved more than ``same_thresh_cm``.
+        Bins before a leg's opposite extremum (never moved more than ``same_thresh_cm``) come out as a direction-0 piece, as does a final remainder that never moved.
         """
-        x_vals = np.asarray(x_vals, dtype=float)
-        n = int(len(x_vals))
-        thresh = float(same_thresh_cm)
         pieces: List[Tuple[NDArray, int]] = []
-        start = 0
-        while start < n:
-            direction = 0
-            run_start = int(start)
-            ext_k = int(start)
-            next_start = int(n)
-            for k in range(start + 1, n):
-                if direction == 0:
-                    seg = x_vals[start:k + 1]
-                    if (float(np.max(seg)) - float(np.min(seg))) <= thresh:
-                        continue
-                    direction = 1 if (float(x_vals[k]) >= float(np.max(seg))) else -1
-                    run_start = int(start + (int(np.argmin(seg)) if direction > 0 else int(np.argmax(seg))))
-                    ext_k = int(k)
-                    continue
-                if direction * (float(x_vals[k]) - float(x_vals[ext_k])) >= 0.0:
-                    ext_k = int(k)
-                elif direction * (float(x_vals[ext_k]) - float(x_vals[k])) > thresh:
-                    next_start = int(ext_k + 1)
-                    break
-            ## END for k in range(start + 1, n)...
-
-            if direction == 0:
-                pieces.append((np.arange(start, n), 0))
-                break
+        for (start, run_start, stop, direction) in hysteresis_monotone_legs(x_vals, same_thresh_cm=float(same_thresh_cm)):
             if run_start > start:
-                pieces.append((np.arange(start, run_start), 0))
-            stop = int(ext_k + 1) if (next_start < n) else int(n)
-            pieces.append((np.arange(run_start, stop), int(direction)))
-            start = int(next_start)
-        ## END while start < n...
+                pieces.append((np.arange(start, min(run_start, stop)), 0))
+            if (direction != 0) and (stop > run_start):
+                pieces.append((np.arange(run_start, stop), int(direction)))
+        ## END for (start, run_start, stop, direction) in hysteresis_monotone_legs(...)...
 
         return pieces
 
@@ -2973,12 +3217,15 @@ class SpatialSubsequenceExtraction:
     def _v2_stationary_mask(cls, x_vals: NDArray, bin_start_t: NDArray, bin_stop_t: NDArray, same_thresh_cm: float, max_stationary_duration_s: float) -> NDArray:
         """Bool mask of maximal stretches whose position range stays ``<= same_thresh_cm`` for longer than ``max_stationary_duration_s``.
 
-        Duration is measured on bin edges, so bridged holes inside the stretch count toward it (0.1 s at 25 ms bins matches v1's ``max_stationary_bins=4``).
+        Duration runs from the first bin's start edge to the last bin's stop edge, so bridged holes inside a stretch count toward it (fixes v1's F4).
+        With the default ``max_stationary_duration_s = max_stationary_bins * bin width`` this is v1's ``> max_stationary_bins`` rule at any bin size.
         """
         x_vals = np.asarray(x_vals, dtype=float)
         n = int(len(x_vals))
         mask = np.zeros((n,), dtype=bool)
         thresh = float(same_thresh_cm)
+        max_dur = float(max_stationary_duration_s)
+        tol = 1e-9 + (1e-6 * abs(max_dur))
         i = 0
         while i < n:
             lo = hi = float(x_vals[i])
@@ -2991,7 +3238,7 @@ class SpatialSubsequenceExtraction:
                 lo, hi, j = lo_next, hi_next, int(j + 1)
             ## END while (j + 1) < n...
 
-            if (float(bin_stop_t[j]) - float(bin_start_t[i])) > (float(max_stationary_duration_s) + 1e-9):
+            if (float(bin_stop_t[j]) - float(bin_start_t[i])) > (max_dur + tol):
                 mask[i:j + 1] = True
                 i = int(j + 1)
             else:
@@ -3002,12 +3249,29 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    def _v2_runs_for_decoder(cls, decoder_name: str, gated_map: NDArray, x_edges: NDArray, time_edges: NDArray, time_centers: NDArray, parent_epoch_stop: float, params: Dict[str, Any], decoder_track_length: Optional[float], evidence: Dict[str, NDArray],
-        reason_out: Optional[NDArray] = None, jump_splits_out: Optional[List[Tuple[int, float]]] = None) -> Tuple[List[Dict[str, Any]], NDArray, NDArray, NDArray]:
-        """v2 per-decoder pass on an evidence-gated MAP: bridge holes -> intrusions -> jump/speed breaks -> monotone split -> stationary trim -> run gates.
+    def _v2_resolve_max_stationary_duration_s(cls, params: Dict[str, Any], time_edges: NDArray) -> float:
+        """``params['max_stationary_duration_s']`` when set, else ``max_stationary_bins`` times the median bin width (bin-index edges give a width of 1)."""
+        explicit = params.get('max_stationary_duration_s', None)
+        if explicit is not None:
+            return float(explicit)
+        widths = np.diff(np.asarray(time_edges, dtype=float).reshape(-1))
+        widths = widths[np.isfinite(widths) & (widths > 0.0)]
+        bin_width = float(np.median(widths)) if (len(widths) > 0) else 1.0
+        return float(params['max_stationary_bins']) * bin_width
 
-        Returns ``(runs, intrusion, stationary, flick)`` with bool masks of length ``n_t``: ``intrusion`` is True on holes and intrusions inside kept runs (same meaning as v1),
-        ``stationary`` on trimmed dwell bins, ``flick`` on detected intrusions outside any kept run. ``reason_out`` gets ``'short'``/``'stat'``/``'dur'``/``'disp'``/``'fit'``/``'flick'``/``'intr'``/``'kept'``.
+
+    @classmethod
+    def _v2_runs_for_decoder(cls, decoder_name: str, gated_map: NDArray, x_edges: NDArray, time_edges: NDArray, time_centers: NDArray, parent_epoch_stop: float, params: Dict[str, Any], decoder_track_length: Optional[float], evidence: Dict[str, NDArray],
+        reason_out: Optional[NDArray] = None, jump_splits_out: Optional[List[Tuple[int, float]]] = None, pli_score: Optional[NDArray] = None) -> Tuple[List[Dict[str, Any]], NDArray, NDArray, NDArray]:
+        """v2 per-decoder pass on an evidence-gated MAP (NaN where gated out). Steps, in order:
+            1. Bridge NaN holes of ``<= max_bridge_bins`` bins (``_finite_segments``, as v1).
+            2. Off-path flickers of ``<= max_ignore_bins`` bins (``detect_off_path_intrusions``) are removed from the path -> ``'flick'``.
+            3. Break between consecutive remaining bins where ``|dx| > max_jump_distance_cm`` (optionally also above ``max_speed_cm_per_s``).
+            4. Remove stationary stretches: range ``<= same_thresh_cm`` for more than ``max_stationary_bins`` bins (holes count) -> ``'stat'``; splits the piece.
+            5. Split into monotone legs by hysteresis on the running extremum (``hysteresis_monotone_legs``).
+            6. Keep a leg with ``>= min_moving_bins`` bins (``'short'``) whose span exceeds ``same_thresh_cm`` (``'trv'``), then the optional gates (``'dur'``/``'disp'``/``'fit'``).
+        Returns ``(runs, intrusion, stationary, flick)`` with bool masks of length ``n_t``: ``intrusion`` is True on holes and flickers inside kept runs (as v1),
+        ``stationary`` on removed dwell bins, ``flick`` on flickers outside any kept run. ``reason_out`` gets the codes above plus ``'intr'``/``'kept'``.
         """
         gated_map = np.asarray(gated_map, dtype=float)
         n_t = int(len(gated_map))
@@ -3016,12 +3280,18 @@ class SpatialSubsequenceExtraction:
         flick = np.zeros((n_t,), dtype=bool)
         runs: List[Dict[str, Any]] = []
         thresh = float(params['same_thresh_cm'])
+        min_bins = int(params['min_moving_bins'])
         x_edges_arr = np.asarray(x_edges, dtype=float).reshape(-1)
         if (decoder_track_length is not None) and np.isfinite(float(decoder_track_length)) and (float(decoder_track_length) > 0.0):
             track_len = float(decoder_track_length)
         else:
             track_len = float(x_edges_arr[-1] - x_edges_arr[0]) if (len(x_edges_arr) >= 2) else np.nan
         stop_clip = float(parent_epoch_stop) if np.isfinite(parent_epoch_stop) else np.inf
+        max_stat_dur = cls._v2_resolve_max_stationary_duration_s(params, time_edges)
+        min_duration_s = params.get('min_duration_s', None)
+        min_displacement_cm = params.get('min_displacement_cm', None)
+        min_abs_linear_fit_r = params.get('min_abs_linear_fit_r', None)
+        score_arr = np.asarray(pli_score, dtype=float).reshape(-1) if (pli_score is not None) else np.full((n_t,), np.nan, dtype=float)
 
         def _subfn_set_reason(abs_bins: NDArray, code: str):
             if (reason_out is not None) and (len(abs_bins) > 0):
@@ -3037,26 +3307,31 @@ class SpatialSubsequenceExtraction:
             start_bin, end_bin = int(run_idx[0]), int(run_idx[-1])
             start_t = float(time_edges[start_bin])
             end_t = float(min(float(time_edges[end_bin + 1]), stop_clip))
+            if end_t <= start_t:
+                end_t = float(time_edges[end_bin + 1]) ## parent stop before this bin's start (bad parent bounds): keep the bin edge
             duration = float(end_t - start_t)
+            span = float(np.max(x) - np.min(x))
             displacement = float(abs(float(x[-1]) - float(x[0])))
-            linear_fit_r = 0.0
-            if (len(x) >= 2) and (float(np.std(x)) > 0.0) and (float(np.std(t)) > 0.0):
+            linear_fit_r = np.nan
+            if (len(x) >= 3) and (float(np.std(x)) > 0.0) and (float(np.std(t)) > 0.0):
                 linear_fit_r = float(np.corrcoef(t, x)[0, 1])
-            if len(run_idx) < int(params['min_moving_bins']):
+            if len(run_idx) < min_bins:
                 code = 'short'
-            elif duration < (float(params['min_duration_s']) - 1e-9):
+            elif span <= thresh:
+                code = 'trv'
+            elif (min_duration_s is not None) and (duration < (float(min_duration_s) - 1e-9)):
                 code = 'dur'
-            elif displacement < float(params['min_displacement_cm']):
+            elif (min_displacement_cm is not None) and (displacement < float(min_displacement_cm)):
                 code = 'disp'
-            elif abs(linear_fit_r) < float(params['min_abs_linear_fit_r']):
+            elif (min_abs_linear_fit_r is not None) and (not (np.isfinite(linear_fit_r) and (abs(linear_fit_r) >= float(min_abs_linear_fit_r)))):
                 code = 'fit'
             else:
                 code = 'kept'
             if code != 'kept':
                 _subfn_set_reason(run_idx, code)
                 return
-            span = np.arange(start_bin, end_bin + 1)
-            non_member = span[~np.isin(span, run_idx)]
+            span_bins = np.arange(start_bin, end_bin + 1)
+            non_member = span_bins[~np.isin(span_bins, run_idx)]
             intrusion[non_member] = True
             flick[non_member] = False
             _subfn_set_reason(non_member, 'intr')
@@ -3073,12 +3348,17 @@ class SpatialSubsequenceExtraction:
                 'n_member_bins': int(len(run_idx)),
                 'n_intrusion_bins': int(len(non_member)),
                 'total_distance_traveled': float(np.sum(np.abs(np.diff(x)))),
-                'track_coverage_score': (float(np.max(x) - np.min(x)) / track_len) if (np.isfinite(track_len) and (track_len > 0.0)) else np.nan,
+                'track_coverage_score': (span / track_len) if (np.isfinite(track_len) and (track_len > 0.0)) else np.nan,
                 'displacement_cm': displacement,
+                'span_cm': span,
                 'duration_s': duration,
+                'speed_cm_per_s': (displacement / duration) if (duration > 0.0) else np.nan,
                 'linear_fit_r': linear_fit_r,
+                'max_step_cm': float(np.max(np.abs(np.diff(x)))) if (len(x) >= 2) else np.nan,
+                'mean_pli_score': _subfn_nanmean(score_arr[run_idx]),
                 'mean_mass_share': _subfn_nanmean(evidence['mass_share'][run_idx]),
                 'mean_active_cells': _subfn_nanmean(evidence['active_cells'][run_idx]),
+                'redundant_with': '',
                 '_member_bins': np.asarray(run_idx, dtype=int),
                 '_member_x': np.asarray(x, dtype=float),
             })
@@ -3089,63 +3369,67 @@ class SpatialSubsequenceExtraction:
                 continue
             ## Finite bins default to 'short' until a step or gate claims them:
             _subfn_set_reason(seg_idx, 'short')
-            is_intr = cls._v2_find_intrusions(gated_map[seg_idx], time_centers[seg_idx], same_thresh_cm=thresh, max_ignore_bins=int(params['max_ignore_bins']))
-            flick[seg_idx[is_intr]] = True
-            _subfn_set_reason(seg_idx[is_intr], 'flick')
-            clean_idx = seg_idx[~is_intr]
-            for jump_piece in cls._v2_split_on_jumps(clean_idx, gated_map[clean_idx], time_centers[clean_idx], max_jump_distance_cm=float(params['max_jump_distance_cm']), max_speed_cm_per_s=float(params['max_speed_cm_per_s']), jump_splits_out=jump_splits_out):
-                for mono_local, direction in cls._v2_split_monotone(gated_map[jump_piece], same_thresh_cm=thresh):
-                    mono_idx = jump_piece[mono_local]
-                    if len(mono_idx) < 1:
-                        continue
-                    is_stat = cls._v2_stationary_mask(gated_map[mono_idx], time_edges[mono_idx], time_edges[mono_idx + 1], same_thresh_cm=thresh, max_stationary_duration_s=float(params['max_stationary_duration_s']))
-                    stationary[mono_idx[is_stat]] = True
-                    _subfn_set_reason(mono_idx[is_stat], 'stat')
-                    keep_local = np.flatnonzero(~is_stat)
-                    if len(keep_local) < 1:
-                        continue
-                    for run_local in np.split(keep_local, np.flatnonzero(np.diff(keep_local) > 1) + 1):
-                        _subfn_evaluate_run(mono_idx[run_local], int(direction))
-                    ## END for run_local in np.split(...)...
-
-                ## END for mono_local, direction in cls._v2_split_monotone(...)...
-
+            is_flick = cls._v2_find_intrusions(gated_map[seg_idx], time_centers[seg_idx], same_thresh_cm=thresh, max_ignore_bins=int(params['max_ignore_bins']))
+            flick[seg_idx[is_flick]] = True
+            _subfn_set_reason(seg_idx[is_flick], 'flick')
+            clean_idx = seg_idx[~is_flick]
+            for jump_piece in cls._v2_split_on_jumps(clean_idx, gated_map[clean_idx], time_centers[clean_idx], max_jump_distance_cm=float(params['max_jump_distance_cm']), max_speed_cm_per_s=params.get('max_speed_cm_per_s', None), jump_splits_out=jump_splits_out):
+                is_stat = cls._v2_stationary_mask(gated_map[jump_piece], time_edges[jump_piece], time_edges[jump_piece + 1], same_thresh_cm=thresh, max_stationary_duration_s=max_stat_dur)
+                stationary[jump_piece[is_stat]] = True
+                _subfn_set_reason(jump_piece[is_stat], 'stat')
+                keep_local = np.flatnonzero(~is_stat)
+                if len(keep_local) < 1:
+                    continue
+                for sub_local in np.split(keep_local, np.flatnonzero(np.diff(keep_local) > 1) + 1):
+                    sub_idx = jump_piece[sub_local]
+                    for mono_local, direction in cls._v2_split_monotone(gated_map[sub_idx], same_thresh_cm=thresh):
+                        if len(mono_local) > 0:
+                            _subfn_evaluate_run(sub_idx[mono_local], int(direction))
+                    ## END for mono_local, direction in cls._v2_split_monotone(...)...
+                ## END for sub_local in np.split(...)...
             ## END for jump_piece in cls._v2_split_on_jumps(...)...
-
         ## END for seg_start, seg_end in cls._finite_segments(...)...
 
         return runs, intrusion, stationary, flick
 
 
     @classmethod
-    def _v2_joint_group_runs(cls, runs: List[Dict[str, Any]], min_joint_overlap_frac: float, redundant_map_corr: float) -> List[Tuple[List[Dict[str, Any]], int]]:
-        """Greedy cliques, longest run first: a run joins a group only if its decoder is new to the group and it overlaps every member by ``>= min_joint_overlap_frac`` of the longer duration.
+    def _v2_joint_group_runs(cls, runs: List[Dict[str, Any]], max_bridge_bins: int, same_thresh_cm: float, min_moving_bins: int, min_joint_overlap_frac: Optional[float] = None) -> List[Tuple[List[Dict[str, Any]], int]]:
+        """Group runs of different decoders that are concurrent with EVERY other member (cliques, so no single-linkage chaining; fixes v1's F14-F16).
 
-        Returns ``(members sorted by start, n_nonredundant)`` per group, groups in chronological order. A member is redundant when its MAP over member bins shared with an
-        already-counted member correlates ``>= redundant_map_corr`` (same content decoded by decoders that share cells).
+        Two runs are concurrent when their bin intervals overlap or are separated by ``<= max_bridge_bins`` bins (v1's joining rule), and, when
+        ``min_joint_overlap_frac`` is set, also overlap by at least that fraction of the shorter run. A group holds at most one run per decoder,
+        so no decoder ever contributes two directions to one joint. Greedy and deterministic: seeds and candidates go by decreasing run length
+        (ties: earlier start, then decoder name). Every run lands in exactly one group.
+
+        Redundancy (same content decoded twice, e.g. by LR and RL decoders that share cells): a member is redundant when its MAP is on average within
+        ``same_thresh_cm`` of an already-counted member's MAP over ``>= min_moving_bins`` shared member bins. Sets ``run['redundant_with']``.
+        Returns ``(members sorted by start_bin, n_nonredundant)`` per group, in chronological order.
         """
         if len(runs) < 1:
             return []
+        bridge = int(max_bridge_bins)
+        min_shared = int(max(1, min_moving_bins))
 
-        def _subfn_duration(r: Dict[str, Any]) -> float:
-            return float(r['end_t']) - float(r['start_t'])
+        def _subfn_n_bins(r: Dict[str, Any]) -> int:
+            return int(r['end_bin']) - int(r['start_bin']) + 1
 
-        def _subfn_overlaps(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
-            overlap = min(float(a['end_t']), float(b['end_t'])) - max(float(a['start_t']), float(b['start_t']))
-            longer = max(_subfn_duration(a), _subfn_duration(b))
-            return (longer > 0.0) and (overlap >= ((float(min_joint_overlap_frac) * longer) - 1e-12))
+        def _subfn_concurrent(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+            gap = max(int(a['start_bin']), int(b['start_bin'])) - min(int(a['end_bin']), int(b['end_bin'])) - 1
+            if gap > bridge:
+                return False
+            if min_joint_overlap_frac is not None:
+                overlap = min(int(a['end_bin']), int(b['end_bin'])) - max(int(a['start_bin']), int(b['start_bin'])) + 1
+                return overlap >= ((float(min_joint_overlap_frac) * min(_subfn_n_bins(a), _subfn_n_bins(b))) - 1e-9)
+            return True
 
-        def _subfn_is_redundant(a: Dict[str, Any], b: Dict[str, Any]) -> bool:
+        def _subfn_mean_map_distance(a: Dict[str, Any], b: Dict[str, Any]) -> float:
             shared, a_i, b_i = np.intersect1d(a['_member_bins'], b['_member_bins'], return_indices=True)
-            if len(shared) < 3:
-                return False
-            xa = np.asarray(a['_member_x'], dtype=float)[a_i]
-            xb = np.asarray(b['_member_x'], dtype=float)[b_i]
-            if (float(np.std(xa)) <= 0.0) or (float(np.std(xb)) <= 0.0):
-                return False
-            return bool(float(np.corrcoef(xa, xb)[0, 1]) >= float(redundant_map_corr))
+            if len(shared) < min_shared:
+                return np.inf
+            return float(np.mean(np.abs(np.asarray(a['_member_x'], dtype=float)[a_i] - np.asarray(b['_member_x'], dtype=float)[b_i])))
 
-        ordered = sorted(range(len(runs)), key=lambda i: (-_subfn_duration(runs[i]), float(runs[i]['start_t']), str(runs[i]['decoder_name'])))
+        ordered = sorted(range(len(runs)), key=lambda i: (-_subfn_n_bins(runs[i]), int(runs[i]['start_bin']), str(runs[i]['decoder_name'])))
         assigned = np.zeros((len(runs),), dtype=bool)
         groups: List[Tuple[List[Dict[str, Any]], int]] = []
         for seed_i in ordered:
@@ -3159,14 +3443,18 @@ class SpatialSubsequenceExtraction:
                 cand = runs[cand_i]
                 if any(str(runs[m]['decoder_name']) == str(cand['decoder_name']) for m in members):
                     continue
-                if all(_subfn_overlaps(runs[m], cand) for m in members):
+                if all(_subfn_concurrent(runs[m], cand) for m in members):
                     members.append(int(cand_i))
                     assigned[cand_i] = True
             ## END for cand_i in ordered...
 
             counted: List[int] = []
-            for m in members:
-                if not any(_subfn_is_redundant(runs[m], runs[c]) for c in counted):
+            for m in members: ## longest first, so the longer run is the one counted
+                dists = [(c, _subfn_mean_map_distance(runs[m], runs[c])) for c in counted]
+                close = [c for c, d in dists if d <= float(same_thresh_cm)]
+                if len(close) > 0:
+                    runs[m]['redundant_with'] = str(runs[close[0]]['decoder_name'])
+                else:
                     counted.append(int(m))
             ## END for m in members...
 
@@ -3174,7 +3462,7 @@ class SpatialSubsequenceExtraction:
             groups.append((member_runs, int(len(counted))))
         ## END for seed_i in ordered...
 
-        groups.sort(key=lambda g: (min(float(r['start_t']) for r in g[0]), min(int(r['start_bin']) for r in g[0])))
+        groups.sort(key=lambda g: (min(int(r['start_bin']) for r in g[0]), min(float(r['start_t']) for r in g[0])))
         return groups
 
 
@@ -3195,6 +3483,7 @@ class SpatialSubsequenceExtraction:
         reason_by_decoder: Dict[str, NDArray] = {}
         jump_splits_by_decoder: Dict[str, List[Tuple[int, float]]] = {}
         evidence_by_decoder: Dict[str, Dict[str, NDArray]] = {}
+        flick_by_decoder: Dict[str, NDArray] = {}
         runs: List[Dict[str, Any]] = []
         for decoder_name in decoder_names:
             posterior = np.asarray(posterior_by_decoder[decoder_name], dtype=float)
@@ -3205,7 +3494,7 @@ class SpatialSubsequenceExtraction:
             is_pl = np.isfinite(score) & np.isfinite(raw_map) & (score >= float(position_like_score_cutoff))
             spk = spike_count_by_decoder.get(decoder_name, None) if (spike_count_by_decoder is not None) else None
             mass = mass_share_by_decoder.get(decoder_name, None) if (mass_share_by_decoder is not None) else None
-            passes_spk, passes_mass, evidence = cls._v2_evidence_gate(n_t, spk, mass, min_spikes_per_bin=float(params['min_spikes_per_bin']), min_active_cells_per_bin=float(params['min_active_cells_per_bin']), min_mass_share=float(params['min_mass_share']))
+            passes_spk, passes_mass, evidence = cls._v2_evidence_gate(n_t, spk, mass, min_spikes_per_bin=params.get('min_spikes_per_bin', None), min_active_cells_per_bin=params.get('min_active_cells_per_bin', None), min_mass_share=params.get('min_mass_share', None))
             reason = np.full((n_t,), 'pli', dtype=object)
             reason[is_pl & (~passes_spk)] = 'spk'
             reason[is_pl & passes_spk & (~passes_mass)] = 'mass'
@@ -3215,7 +3504,7 @@ class SpatialSubsequenceExtraction:
             if (decoder_track_length_by_decoder is not None) and (decoder_name in decoder_track_length_by_decoder):
                 track_len = decoder_track_length_by_decoder[decoder_name]
             jump_splits: List[Tuple[int, float]] = []
-            dec_runs, intrusion, stationary, flick = cls._v2_runs_for_decoder(decoder_name, gated, x_edges, edges, centers, parent_epoch_stop=float(parent_epoch_stop), params=params, decoder_track_length=track_len, evidence=evidence, reason_out=reason, jump_splits_out=jump_splits)
+            dec_runs, intrusion, stationary, flick = cls._v2_runs_for_decoder(decoder_name, gated, x_edges, edges, centers, parent_epoch_stop=float(parent_epoch_stop), params=params, decoder_track_length=track_len, evidence=evidence, reason_out=reason, jump_splits_out=jump_splits, pli_score=score)
             gated_debug = gated.copy()
             gated_debug[stationary | flick | intrusion] = np.nan
             score_by_decoder[decoder_name] = score
@@ -3228,38 +3517,28 @@ class SpatialSubsequenceExtraction:
             reason_by_decoder[decoder_name] = reason
             jump_splits_by_decoder[decoder_name] = jump_splits
             evidence_by_decoder[decoder_name] = evidence
+            flick_by_decoder[decoder_name] = flick
             runs.extend(dec_runs)
         ## END for decoder_name in decoder_names...
 
-        groups = cls._v2_joint_group_runs(runs, min_joint_overlap_frac=float(params['min_joint_overlap_frac']), redundant_map_corr=float(params['redundant_map_corr']))
+        min_joint_overlap_frac = params.get('min_joint_overlap_frac', None)
+        groups = cls._v2_joint_group_runs(runs, max_bridge_bins=int(params['max_bridge_bins']), same_thresh_cm=float(params['same_thresh_cm']), min_moving_bins=int(params['min_moving_bins']),
+            min_joint_overlap_frac=(float(min_joint_overlap_frac) if (min_joint_overlap_frac is not None) else None))
         rows: List[Dict[str, Any]] = []
         for joint_idx, (group, n_nonredundant) in enumerate(groups):
             n_decoders = int(len({str(member['decoder_name']) for member in group}))
             for member in group:
-                rows.append({
+                row = {
                     'epoch_idx': int(epoch_idx),
                     'parent_epoch_start': float(parent_epoch_start),
                     'parent_epoch_stop': float(parent_epoch_stop),
                     'joint_subsequence_idx': int(joint_idx),
-                    'decoder_name': str(member['decoder_name']),
-                    'direction': int(member['direction']),
-                    'start_t': float(member['start_t']),
-                    'end_t': float(member['end_t']),
-                    'start_bin': int(member['start_bin']),
-                    'end_bin': int(member['end_bin']),
-                    'n_member_bins': int(member['n_member_bins']),
-                    'n_intrusion_bins': int(member['n_intrusion_bins']),
-                    'total_distance_traveled': float(member['total_distance_traveled']),
-                    'track_coverage_score': float(member['track_coverage_score']),
                     'n_decoders_in_joint': n_decoders,
-                    'displacement_cm': float(member['displacement_cm']),
-                    'duration_s': float(member['duration_s']),
-                    'linear_fit_r': float(member['linear_fit_r']),
-                    'mean_mass_share': float(member['mean_mass_share']),
-                    'mean_active_cells': float(member['mean_active_cells']),
                     'n_decoders_in_joint_nonredundant': int(n_nonredundant),
                     'algorithm': 'v2',
-                })
+                }
+                row.update({k: v for k, v in member.items() if (not str(k).startswith('_'))})
+                rows.append(row)
             ## END for member in group...
 
         ## END for joint_idx, (group, n_nonredundant) in enumerate(groups)...
@@ -3285,7 +3564,9 @@ class SpatialSubsequenceExtraction:
                 'decoder_names': decoder_names,
                 'epoch_idx': int(epoch_idx),
                 'algorithm': 'v2',
-                'params': dict(params, position_like_score_cutoff=float(position_like_score_cutoff)),
+                'flick_by_decoder': flick_by_decoder,
+                'runs': [{k: v for k, v in r.items()} for r in runs],
+                'params': dict(params, position_like_score_cutoff=float(position_like_score_cutoff), resolved_max_stationary_duration_s=cls._v2_resolve_max_stationary_duration_s(params, edges)),
             }
         return out_df, debug
 
@@ -4792,6 +5073,9 @@ class SpatialSubsequenceExtraction:
                 ax.scatter(t_idx[stationary], raw_map[stationary], s=12, c='0.6', marker='o', linewidths=0, zorder=2, label='stationary')
             if np.any(intrusion):
                 ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=18, c='crimson', marker='x', linewidths=0.7, zorder=3, label='intrusion')
+            flick = np.asarray(debug.get('flick_by_decoder', {}).get(name, np.zeros((n_t,), dtype=bool)), dtype=bool)
+            if np.any(flick):
+                ax.scatter(t_idx[flick], raw_map[flick], s=16, c='#e377c2', marker='D', linewidths=0, zorder=3, label='flicker (outside runs)')
             if np.any(kept):
                 ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color=cls.DECODER_COLOR_DICT.get(name, 'C0'), linewidth=1.4, marker='o', markersize=3.0, markeredgewidth=0, zorder=4, label='kept MAP')
             ax.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(name, name), fontsize=7, color=cls.DECODER_COLOR_DICT.get(name, 'black'))
@@ -4801,7 +5085,7 @@ class SpatialSubsequenceExtraction:
         ## END for ax, name in zip(map_axes, names)...
 
         if is_v2:
-            map_axes[0].set_title('3. MAP after PLI + spike/mass-share gates, flicker and jump removal (gray = stationary > max_stationary_duration_s, red x = hole/intrusion in kept run)')
+            map_axes[0].set_title('3. MAP after the PLI gate (+ optional evidence gates) with flickers removed (gray = stationary, red x = hole/flicker inside a kept run, pink = flicker outside runs)')
         else:
             map_axes[0].set_title('3. MAP after the position-like gate (gray = long stationary, red x = intrusion)')
         ## Legend outside the first MAP axes so it does not steal row height / compress the trace.
@@ -5221,6 +5505,8 @@ class SequenceScoringComputations:
             float: The computed score, or np.nan if an error occurs.
         """
         final_args = []
+        fn_kwargs = dict(fn_kwargs)
+        fn_kwargs.setdefault('a_decoder_track_length', a_decoder_track_length) ## 2026-12-10 fix: was dropped, so `track_coverage_score` fell back to the long-grid range for Short decoders
         a_most_likely_positions_list = a_result.most_likely_positions_list[an_epoch_idx]
         positions = deepcopy(a_most_likely_positions_list)  # actual x positions
         final_args.append(positions)
@@ -5938,8 +6224,9 @@ class HeuristicReplayScoring:
             _positions_times_fns = []
             
         ## Wrap them:
-        positions_fns_dict = {fn.__name__:(lambda *args, **kwargs: SequenceScoringComputations._META_bin_wise_wrapper_score_fn(fn, *args, needs_times=False, **kwargs)) for fn in _positions_fns}
-        positions_times_fns_dict = {fn.__name__:(lambda *args, **kwargs: SequenceScoringComputations._META_bin_wise_wrapper_score_fn(fn, *args, needs_times=True, **kwargs)) for fn in _positions_times_fns}
+        ## `_fn=fn` binds each function at definition time (2026-12-10 fix: a plain closure made every key call the last function, so `total_distance_traveled` returned track coverage):
+        positions_fns_dict = {fn.__name__:(lambda *args, _fn=fn, **kwargs: SequenceScoringComputations._META_bin_wise_wrapper_score_fn(_fn, *args, needs_times=False, **kwargs)) for fn in _positions_fns}
+        positions_times_fns_dict = {fn.__name__:(lambda *args, _fn=fn, **kwargs: SequenceScoringComputations._META_bin_wise_wrapper_score_fn(_fn, *args, needs_times=True, **kwargs)) for fn in _positions_times_fns}
         all_bin_wise_computation_fn_dict = get_dict_subset(a_dict=cls.build_all_bin_wise_computation_fn_dict()) # , subset_excludelist=['continuous_seq_sort']
         # all_bin_wise_computation_fn_dict = get_dict_subset(a_dict=SubsequencesPartitioningResultScoringComputations.build_all_bin_wise_subseq_partitioning_computation_fn_dict())
         all_score_computations_fn_dict = {**all_bin_wise_computation_fn_dict, **positions_fns_dict, **positions_times_fns_dict} # a_result, an_epoch_idx, a_decoder_track_length  - 'travel': cls.bin_wise_position_difference, 'coverage': cls.bin_wise_track_coverage_score_fn, 'jump': cls.bin_wise_jump_distance_score, 'max_jump': cls.bin_wise_max_position_jump_distance, 
@@ -6105,12 +6392,14 @@ class HeuristicReplayScoring:
             if debug_print:
                 print(f'max_total_change_quantity: {max_total_change_quantity}')
 
-            ## a bin's direction is said to be "congruent" if it's consistent with the general trend in direction across the entire epoch duration:
-            is_non_congruent_direction_bin = (a_first_order_diff_sign != epoch_change_direction)
+            ## a bin's direction is said to be "congruent" if it's consistent with the general trend in direction across the entire epoch duration.
+            ## 2026-12-10 fix: skip index 0 (the synthetic zero step from `prepend`), so the ratio over the n-1 real steps cannot exceed 1:
+            real_diffs = a_first_order_diff[1:]
+            is_non_congruent_direction_bin = (a_first_order_diff_sign[1:] != epoch_change_direction)
             is_congruent_direction_bins = np.logical_not(is_non_congruent_direction_bin)
 
-            congruent_bin_diffs = a_first_order_diff[is_congruent_direction_bins]
-            incongruent_bin_diffs = a_first_order_diff[is_non_congruent_direction_bin]
+            congruent_bin_diffs = real_diffs[is_congruent_direction_bins]
+            incongruent_bin_diffs = real_diffs[is_non_congruent_direction_bin]
 
             congruent_dir_bins_ratio: float = float(len(congruent_bin_diffs)) / float(n_time_bins - 1) # the ratio of the number of tbins where the velocity is moving in the general direction of the trajectory across the whole event. Not a great metric because minor variations around a constant position can dramatically drop score despite not looking bad.
             if debug_print:

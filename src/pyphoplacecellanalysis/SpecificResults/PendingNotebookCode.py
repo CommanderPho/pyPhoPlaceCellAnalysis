@@ -8701,7 +8701,8 @@ class SpatialSubsequencePosthocExplorer:
         'min_moving_bins': 'runs with fewer non-intrusion bins are dropped (short)',
         'max_bridge_bins': 'max NaN hole kept inside a segment, and max gap that still joins decoders into one joint',
     }
-    BIN_REASON_COLOR_DICT = {'pli': '#9467bd', 'stat': '#ff7f0e', 'short': '#17becf', 'trv': '#bcbd22', 'intr': 'red'}
+    BIN_REASON_COLOR_DICT = {'pli': '#9467bd', 'stat': '#ff7f0e', 'short': '#17becf', 'trv': '#bcbd22', 'intr': 'red',
+        'flick': '#e377c2', 'spk': '#8c564b', 'mass': '#7f7f7f', 'dur': '#2ca02c', 'disp': '#1f77b4', 'fit': '#d62728'} ## last six: v2-only codes (see SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS)
 
 
     @classmethod
@@ -9146,6 +9147,9 @@ class SpatialSubsequencePosthocExplorer:
             if k in p:
                 lines.append(f'{k} = {p[k]}  —  {cls.SUBSEQUENCE_PARAM_DESCRIPTIONS.get(k, "")}')
         ## END for k in [...]...
+        v2_on = {k: v for k, v in p.items() if (k in ('max_stationary_duration_s', 'min_spikes_per_bin', 'min_active_cells_per_bin', 'min_mass_share', 'max_speed_cm_per_s', 'min_displacement_cm', 'min_duration_s', 'min_abs_linear_fit_r', 'min_joint_overlap_frac')) and (v is not None)}
+        if len(v2_on) > 0:
+            lines.append('v2 optional gates ON: ' + ', '.join(f'{k} = {v}' for k, v in v2_on.items()))
         return lines
 
 
@@ -9157,7 +9161,13 @@ class SpatialSubsequencePosthocExplorer:
         from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
 
         ax.axis('off')
-        handles = [Patch(facecolor=cls.BIN_REASON_COLOR_DICT[k], alpha=0.15 * 2.0, edgecolor='none', label=f'{k}: {SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS.get(k, k)}') for k in ['pli', 'stat', 'short', 'trv', 'intr']]
+        legend_codes = ['pli', 'stat', 'short', 'trv', 'intr']
+        if str(subsequence_debug.get('algorithm', 'v1')) == 'v2': ## v2: add the extra codes that occur in this epoch
+            present = set()
+            for reason_arr in subsequence_debug.get('reason_by_decoder', {}).values():
+                present.update(str(v) for v in np.asarray(reason_arr, dtype=object).reshape(-1))
+            legend_codes += [k for k in ['flick', 'spk', 'mass', 'dur', 'disp', 'fit'] if k in present]
+        handles = [Patch(facecolor=cls.BIN_REASON_COLOR_DICT.get(k, 'red'), alpha=0.15 * 2.0, edgecolor='none', label=f'{k}: {SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS.get(k, k)}') for k in legend_codes]
         handles.append(Patch(facecolor=(0.12, 0.47, 0.71, 0.22), edgecolor='black', linewidth=1.6, label='kept run (joint j#, direction d±, n decoders)'))
         handles.append(Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='step > max_jump_distance_cm (Δcm)'))
         handles.append(Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'))
@@ -9319,6 +9329,9 @@ class SpatialSubsequencePosthocExplorer:
             return None, state
         _default_params: Dict[str, Any] = dict(SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS)
         state['subsequence_params'] = _default_params | dict(subsequence_params or {})
+        ## A v2 table (`load_spatial_subsequences_csvs(..., algorithm='v2')`) is recomputed with v2 unless `subsequence_params` names an algorithm; v2-only keys may also go in `subsequence_params`:
+        if ('algorithm' not in state['subsequence_params']) and ('algorithm' in spatial_df.columns) and (spatial_df['algorithm'].astype(str) == 'v2').all():
+            state['subsequence_params']['algorithm'] = 'v2'
         should_recompute: bool = bool(show_subsequence_param_controls) or bool(debug_subsequence_params)
 
         _browser_df = cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict)
