@@ -261,6 +261,7 @@ class DecodedEpochScoreShuffle(ComputedResult):
     
     enable_saving_entire_decoded_shuffle_result: bool = serialized_attribute_field(default=False, is_computable=False, repr=True)
     enable_heuristic_shuffle_scoring: bool = serialized_attribute_field(default=True, is_computable=False, repr=True)
+    enable_spatial_v2_shuffle_scoring: bool = serialized_attribute_field(default=True, is_computable=False, repr=True) # SpatialSubsequenceExtraction algorithm='v2' `ss2_*` metrics, alongside the heuristic ones
     enable_radon_shuffle_scoring: bool = serialized_attribute_field(default=True, is_computable=False, repr=True)
     enable_shuffle_component_timing: bool = serialized_attribute_field(default=True, is_computable=False, repr=True)
     last_shuffle_component_timings: Optional[Dict[str, Any]] = non_serialized_field(default=None, repr=False)
@@ -785,6 +786,13 @@ class DecodedEpochScoreShuffle(ComputedResult):
             from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring
             heuristic_arrays = HeuristicReplayScoring.compute_shuffle_heuristic_score_arrays(track_templates=self.track_templates, a_decoded_filter_epochs_decoder_result_dict=self.real_decoder_ripple_filter_epochs_decoder_result_dict, decoder_names=decoder_names)
             self.real_score_arrays.update(heuristic_arrays)
+        if getattr(self, 'enable_spatial_v2_shuffle_scoring', True) and (self.track_templates is not None) and ('ss2_max_span_cm' not in self.real_score_arrays):
+            from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+            try:
+                spatial_v2_arrays = SpatialSubsequenceExtraction.compute_shuffle_v2_score_arrays(track_templates=self.track_templates, a_decoded_filter_epochs_decoder_result_dict=self.real_decoder_ripple_filter_epochs_decoder_result_dict, decoder_names=decoder_names)
+                self.real_score_arrays.update(spatial_v2_arrays)
+            except Exception as e:
+                print(f'WARN: _ensure_real_score_arrays failed to compute spatial subsequence v2 scores: {e}')
         if self.enable_radon_shuffle_scoring and (self.track_templates is not None) and ('radon_score' not in self.real_score_arrays):
             radon_arrays = self.compute_shuffle_radon_score_arrays(decoder_ripple_filter_epochs_decoder_result_dict=self.real_decoder_ripple_filter_epochs_decoder_result_dict, track_templates=self.track_templates, decoder_names=decoder_names)
             self.real_score_arrays.update(radon_arrays)
@@ -1138,7 +1146,7 @@ class DecodedEpochScoreShuffle(ComputedResult):
         totals_s: Dict[str, float] = dict(timing_summary.get('totals_s', {}))
         mean_per_shuffle_s: Dict[str, float] = dict(timing_summary.get('mean_per_shuffle_s', {}))
         print(f'[SHUFFLE TIMING] n_shuffles={n_shuffles} batch_total={batch_total_s:.3f}s')
-        component_order: List[str] = ['shuffle_setup', 'decode', 'wcorr', 'spearman_pearsonr', 'heuristics', 'radon', 'shuffle_total']
+        component_order: List[str] = ['shuffle_setup', 'decode', 'wcorr', 'spearman_pearsonr', 'heuristics', 'spatial_v2', 'radon', 'shuffle_total']
         for component_name in component_order:
             if component_name not in totals_s:
                 continue
@@ -1154,7 +1162,7 @@ class DecodedEpochScoreShuffle(ComputedResult):
     @classmethod
     def _shuffle_and_decode_scores(cls, curr_active_pipeline, track_templates: TrackTemplates, alt_directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, all_templates_decode_kwargs: Dict, num_shuffles: int = 2, spikes_df: Optional[pd.DataFrame]=None,
             enable_heuristic_shuffle_scoring: bool=True, enable_radon_shuffle_scoring: bool=True, enable_saving_entire_decoded_shuffle_result: bool=False, force_disable_laps_decoding: bool = True,
-            enable_shuffle_component_timing: bool=True,
+            enable_shuffle_component_timing: bool=True, enable_spatial_v2_shuffle_scoring: bool=True,
         ):
         """Shuffle cell identities, decode ripples, extract enabled score metrics.
 
@@ -1164,13 +1172,13 @@ class DecodedEpochScoreShuffle(ComputedResult):
         Returns:
             wcorr_df_dicts, score_arrays_list, optional_full_decoded_list, timing_summary (or None if timing disabled)
         """
-        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring, SpatialSubsequenceExtraction
 
         decoder_names: List[str] = deepcopy(track_templates.get_decoder_names())
         _updated_output_extracted_result_wcorrs_list = []
         _updated_output_extracted_score_arrays_list: List[Dict[str, NDArray]] = []
         _updated_output_extracted_full_decoded_results_list = []
-        timing_component_keys: List[str] = ['shuffle_setup', 'decode', 'wcorr', 'spearman_pearsonr', 'heuristics', 'radon', 'shuffle_total']
+        timing_component_keys: List[str] = ['shuffle_setup', 'decode', 'wcorr', 'spearman_pearsonr', 'heuristics', 'spatial_v2', 'radon', 'shuffle_total']
         totals_s: Dict[str, float] = {k: 0.0 for k in timing_component_keys}
 
         shuffled_aclus, shuffle_IDXs = build_shuffled_ids(alt_directional_merged_decoders_result.all_directional_pf1D_Decoder.neuron_IDs, num_shuffles=num_shuffles, seed=None)
@@ -1238,6 +1246,14 @@ class DecodedEpochScoreShuffle(ComputedResult):
                 heuristic_arrays = HeuristicReplayScoring.compute_shuffle_heuristic_score_arrays(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=decoder_ripple_filter_epochs_decoder_result_dict, decoder_names=decoder_names) # 2026-10-27 - Extremely slow, ~minutes
                 a_shuffle_score_arrays.update(heuristic_arrays)
                 totals_s['heuristics'] += (time.perf_counter() - heuristics_t0)
+            if enable_spatial_v2_shuffle_scoring:
+                spatial_v2_t0 = time.perf_counter()
+                try:
+                    spatial_v2_arrays = SpatialSubsequenceExtraction.compute_shuffle_v2_score_arrays(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=decoder_ripple_filter_epochs_decoder_result_dict, decoder_names=decoder_names)
+                    a_shuffle_score_arrays.update(spatial_v2_arrays)
+                except Exception as e:
+                    print(f'WARN: shuffle {i}: spatial subsequence v2 scoring failed: {e}')
+                totals_s['spatial_v2'] += (time.perf_counter() - spatial_v2_t0)
             if enable_radon_shuffle_scoring:
                 radon_t0 = time.perf_counter()
                 radon_arrays = cls.compute_shuffle_radon_score_arrays(decoder_ripple_filter_epochs_decoder_result_dict=decoder_ripple_filter_epochs_decoder_result_dict, track_templates=track_templates, decoder_names=decoder_names)
@@ -1263,11 +1279,11 @@ class DecodedEpochScoreShuffle(ComputedResult):
     @classmethod
     def _shuffle_and_decode_wcorrs(cls, curr_active_pipeline, track_templates: TrackTemplates, alt_directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, all_templates_decode_kwargs: Dict, num_shuffles: int = 2):
         """Compat wrapper around `_shuffle_and_decode_scores` that returns the historical 2-tuple."""
-        wcorrs_list, _score_arrays_list, full_decoded_list, _timing_summary = cls._shuffle_and_decode_scores(curr_active_pipeline=curr_active_pipeline, track_templates=track_templates, alt_directional_merged_decoders_result=alt_directional_merged_decoders_result, all_templates_decode_kwargs=all_templates_decode_kwargs, num_shuffles=num_shuffles, enable_heuristic_shuffle_scoring=False, enable_radon_shuffle_scoring=False, enable_saving_entire_decoded_shuffle_result=True)
+        wcorrs_list, _score_arrays_list, full_decoded_list, _timing_summary = cls._shuffle_and_decode_scores(curr_active_pipeline=curr_active_pipeline, track_templates=track_templates, alt_directional_merged_decoders_result=alt_directional_merged_decoders_result, all_templates_decode_kwargs=all_templates_decode_kwargs, num_shuffles=num_shuffles, enable_heuristic_shuffle_scoring=False, enable_radon_shuffle_scoring=False, enable_saving_entire_decoded_shuffle_result=True, enable_spatial_v2_shuffle_scoring=False)
         return wcorrs_list, full_decoded_list
 
 
-    def compute_shuffles(self, num_shuffles: int=100, curr_active_pipeline=None, track_templates=None, enable_heuristic_shuffle_scoring: Optional[bool]=None, enable_radon_shuffle_scoring: Optional[bool]=None, enable_shuffle_component_timing: Optional[bool]=None) -> List:
+    def compute_shuffles(self, num_shuffles: int=100, curr_active_pipeline=None, track_templates=None, enable_heuristic_shuffle_scoring: Optional[bool]=None, enable_radon_shuffle_scoring: Optional[bool]=None, enable_shuffle_component_timing: Optional[bool]=None, enable_spatial_v2_shuffle_scoring: Optional[bool]=None) -> List:
         """ Computes new shuffles and adds them to `self.output_extracted_result_wcorrs_list` / `self.output_extracted_score_arrays_list`
         """
         if (self.curr_active_pipeline is None):
@@ -1312,6 +1328,8 @@ class DecodedEpochScoreShuffle(ComputedResult):
             self.enable_radon_shuffle_scoring = enable_radon_shuffle_scoring
         if enable_shuffle_component_timing is not None:
             self.enable_shuffle_component_timing = enable_shuffle_component_timing
+        if enable_spatial_v2_shuffle_scoring is not None:
+            self.enable_spatial_v2_shuffle_scoring = enable_spatial_v2_shuffle_scoring
 
         ensure_real_scores_t0 = time.perf_counter()
         self._ensure_real_score_arrays(decoder_names=deepcopy(self.track_templates.get_decoder_names()))
@@ -1325,7 +1343,8 @@ class DecodedEpochScoreShuffle(ComputedResult):
                                                                                   enable_heuristic_shuffle_scoring=self.enable_heuristic_shuffle_scoring,
                                                                                   enable_radon_shuffle_scoring=self.enable_radon_shuffle_scoring,
                                                                                   enable_saving_entire_decoded_shuffle_result=self.enable_saving_entire_decoded_shuffle_result,
-                                                                                  enable_shuffle_component_timing=self.enable_shuffle_component_timing)
+                                                                                  enable_shuffle_component_timing=self.enable_shuffle_component_timing,
+                                                                                  enable_spatial_v2_shuffle_scoring=self.enable_spatial_v2_shuffle_scoring)
 
         if timing_summary is not None:
             timing_summary = dict(timing_summary)
@@ -1990,6 +2009,8 @@ class DecodedEpochScoreShuffle(ComputedResult):
                 state['output_extracted_score_arrays_list'] = []
         if 'enable_heuristic_shuffle_scoring' not in state:
             state['enable_heuristic_shuffle_scoring'] = True
+        if 'enable_spatial_v2_shuffle_scoring' not in state:
+            state['enable_spatial_v2_shuffle_scoring'] = True
         if 'enable_radon_shuffle_scoring' not in state:
             state['enable_radon_shuffle_scoring'] = False
         if 'enable_saving_entire_decoded_shuffle_result' not in state:
@@ -2227,8 +2248,8 @@ class SequenceBasedComputationsGlobalComputationFunctions(AllFunctionEnumerating
                         input_requires=['DirectionalLaps', 'RankOrder', 'global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz', 'global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values'], output_provides=['SequenceBased'], uses=['SequenceBasedComputationsContainer', 'DecodedEpochScoreShuffle'], used_by=[], creation_date='2024-05-27 14:31', related_items=[],
         requires_global_keys=['DirectionalLaps', 'DirectionalMergedDecoders', 'RankOrder', 'DirectionalDecodersEpochsEvaluations'], provides_global_keys=['SequenceBased'],
         validate_computation_test=validate_has_sequence_based_results, is_global=True)
-    def perform_epoch_score_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, num_shuffles:int=1024, drop_previous_result_and_compute_fresh:bool=False, enable_heuristic_shuffle_scoring: bool=True, enable_radon_shuffle_scoring: bool=True):
-        """Performs cell-identity shuffles and scores decoded ripple epochs (wcorr, spearman, pearsonr, heuristics, optional radon; shuffle radon uses n_jobs=1 / nlines=1024).
+    def perform_epoch_score_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, num_shuffles:int=1024, drop_previous_result_and_compute_fresh:bool=False, enable_heuristic_shuffle_scoring: bool=True, enable_radon_shuffle_scoring: bool=True, enable_spatial_v2_shuffle_scoring: bool=True):
+        """Performs cell-identity shuffles and scores decoded ripple epochs (wcorr, spearman, pearsonr, heuristics, SpatialSubsequenceExtraction v2 `ss2_*`, optional radon; shuffle radon uses n_jobs=1 / nlines=1024).
 
         Requires:
             ['sess']
@@ -2242,7 +2263,7 @@ class SequenceBasedComputationsGlobalComputationFunctions(AllFunctionEnumerating
         if include_includelist is not None:
             print(f'WARN: perform_epoch_score_shuffle_analysis(...): include_includelist: {include_includelist} is specified but include_includelist is currently ignored! Continuing with defaults.')
 
-        print(f'perform_epoch_score_shuffle_analysis(..., num_shuffles={num_shuffles}, enable_heuristic_shuffle_scoring={enable_heuristic_shuffle_scoring}, enable_radon_shuffle_scoring={enable_radon_shuffle_scoring})')
+        print(f'perform_epoch_score_shuffle_analysis(..., num_shuffles={num_shuffles}, enable_heuristic_shuffle_scoring={enable_heuristic_shuffle_scoring}, enable_radon_shuffle_scoring={enable_radon_shuffle_scoring}, enable_spatial_v2_shuffle_scoring={enable_spatial_v2_shuffle_scoring})')
 
         # Needs to store the parameters
         # num_shuffles:int=1000
@@ -2265,12 +2286,14 @@ class SequenceBasedComputationsGlobalComputationFunctions(AllFunctionEnumerating
             wcorr_tool: DecodedEpochScoreShuffle = DecodedEpochScoreShuffle.init_from_templates(curr_active_pipeline=owning_pipeline_reference, enable_saving_entire_decoded_shuffle_result=False)
             wcorr_tool.enable_heuristic_shuffle_scoring = enable_heuristic_shuffle_scoring
             wcorr_tool.enable_radon_shuffle_scoring = enable_radon_shuffle_scoring
+            wcorr_tool.enable_spatial_v2_shuffle_scoring = enable_spatial_v2_shuffle_scoring
             global_computation_results.computed_data['SequenceBased'].wcorr_ripple_shuffle = wcorr_tool
         else:
             ## get the existing one:
             wcorr_tool = global_computation_results.computed_data['SequenceBased'].wcorr_ripple_shuffle
             wcorr_tool.enable_heuristic_shuffle_scoring = enable_heuristic_shuffle_scoring
             wcorr_tool.enable_radon_shuffle_scoring = enable_radon_shuffle_scoring
+            wcorr_tool.enable_spatial_v2_shuffle_scoring = enable_spatial_v2_shuffle_scoring
         
 
         n_completed_shuffles: int = wcorr_tool.n_completed_shuffles
@@ -2281,7 +2304,7 @@ class SequenceBasedComputationsGlobalComputationFunctions(AllFunctionEnumerating
             desired_new_num_shuffles: int = max((num_shuffles - wcorr_tool.n_completed_shuffles), 0)
             print(f'need desired_new_num_shuffles: {desired_new_num_shuffles} more shuffles.')
             ## add some more shuffles to it:
-            wcorr_tool.compute_shuffles(num_shuffles=desired_new_num_shuffles, curr_active_pipeline=owning_pipeline_reference, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring)
+            wcorr_tool.compute_shuffles(num_shuffles=desired_new_num_shuffles, curr_active_pipeline=owning_pipeline_reference, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring, enable_spatial_v2_shuffle_scoring=enable_spatial_v2_shuffle_scoring)
 
         # (_out_p, _out_p_dict), (_out_shuffle_wcorr_ZScore_LONG, _out_shuffle_wcorr_ZScore_SHORT), (total_n_shuffles_more_extreme_than_real_df, total_n_shuffles_more_extreme_than_real_dict) = wcorr_tool.post_compute(debug_print=False)
         # wcorr_tool.save_data(filepath='temp100.pkl')
@@ -2308,9 +2331,9 @@ class SequenceBasedComputationsGlobalComputationFunctions(AllFunctionEnumerating
                         input_requires=['DirectionalLaps', 'RankOrder', 'global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz', 'global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values'], output_provides=['SequenceBased'], uses=['SequenceBasedComputationsContainer', 'DecodedEpochScoreShuffle'], used_by=[], creation_date='2024-05-27 14:31', related_items=[],
         requires_global_keys=['DirectionalLaps', 'DirectionalMergedDecoders', 'RankOrder', 'DirectionalDecodersEpochsEvaluations'], provides_global_keys=['SequenceBased'],
         validate_computation_test=validate_has_sequence_based_results, is_global=True)
-    def perform_wcorr_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, num_shuffles:int=1024, drop_previous_result_and_compute_fresh:bool=False, enable_heuristic_shuffle_scoring: bool=True, enable_radon_shuffle_scoring: bool=True):
+    def perform_wcorr_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, num_shuffles:int=1024, drop_previous_result_and_compute_fresh:bool=False, enable_heuristic_shuffle_scoring: bool=True, enable_radon_shuffle_scoring: bool=True, enable_spatial_v2_shuffle_scoring: bool=True):
         """Compat wrapper for `perform_epoch_score_shuffle_analysis`."""
-        return SequenceBasedComputationsGlobalComputationFunctions.perform_epoch_score_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=include_includelist, debug_print=debug_print, num_shuffles=num_shuffles, drop_previous_result_and_compute_fresh=drop_previous_result_and_compute_fresh, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring)
+        return SequenceBasedComputationsGlobalComputationFunctions.perform_epoch_score_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=include_includelist, debug_print=debug_print, num_shuffles=num_shuffles, drop_previous_result_and_compute_fresh=drop_previous_result_and_compute_fresh, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring, enable_spatial_v2_shuffle_scoring=enable_spatial_v2_shuffle_scoring)
 
 
     @function_attributes(short_name='temporal_sequentiality_measures', tags=['NOT-FINISHED', 'NOT-TESTED'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-12-24 12:34', related_items=[])

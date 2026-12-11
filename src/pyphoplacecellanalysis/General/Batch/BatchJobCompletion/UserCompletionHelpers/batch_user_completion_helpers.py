@@ -1555,9 +1555,9 @@ def figures_rank_order_results_completion_function(self, global_data_root_parent
 @function_attributes(short_name=None, tags=['epoch_score', 'shuffle', 'export', 'mat', 'pkl', 'csv', 'heuristic'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-01-01 00:00', related_items=[])
 def compute_and_export_session_epoch_score_shuffles_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict,
         should_skip_previous_saved_shuffles:bool=False, should_purge_existing_shuffled_result: bool = False, with_data_name: Optional[str]=None, num_shuffles: Optional[int]=None,
-        enable_heuristic_shuffle_scoring: Optional[bool]=True, enable_radon_shuffle_scoring: Optional[bool]=False, enable_saving_entire_decoded_shuffle_result: bool=False,
+        enable_heuristic_shuffle_scoring: Optional[bool]=True, enable_radon_shuffle_scoring: Optional[bool]=False, enable_saving_entire_decoded_shuffle_result: bool=False, enable_spatial_v2_shuffle_scoring: Optional[bool]=True,
     ) -> dict:
-    """  Computes shuffled decoded-epoch scores (wcorr, heuristics, optional radon) and export them to several formats: .mat, .pkl, and .csv
+    """  Computes shuffled decoded-epoch scores (wcorr, heuristics, SpatialSubsequenceExtraction v2 `ss2_*`, optional radon) and export them to several formats: .mat, .pkl, and .csv
 
     `should_skip_previous_saved_shuffles`: skip loading compatible shuffle pkls from the session output directory.
     `should_purge_existing_shuffled_result`: discard in-memory `SequenceBased.ripple_score_shuffle` and start from `init_from_templates` (also skips disk load).
@@ -1638,7 +1638,7 @@ def compute_and_export_session_epoch_score_shuffles_completion_function(self, gl
     full_custom_suffix: str = epoch_score_shuffles.build_full_custom_suffix(curr_active_pipeline=curr_active_pipeline)
     print(f'full_custom_suffix: "{full_custom_suffix}"')
 
-    epoch_score_shuffles.compute_shuffles(num_shuffles=2, curr_active_pipeline=curr_active_pipeline, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring) # do one more shuffle
+    epoch_score_shuffles.compute_shuffles(num_shuffles=2, curr_active_pipeline=curr_active_pipeline, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring, enable_spatial_v2_shuffle_scoring=enable_spatial_v2_shuffle_scoring) # do one more shuffle
     
     if (not should_skip_previous_saved_shuffles) and (not should_purge_existing_shuffled_result):
         # try load previous compatible shuffles: _____________________________________________________________________________ #
@@ -1652,7 +1652,7 @@ def compute_and_export_session_epoch_score_shuffles_completion_function(self, gl
         desired_new_num_shuffles: int = max((desired_total_num_shuffles - n_completed_shuffles), 0)
         print(f'need desired_new_num_shuffles: {desired_new_num_shuffles} more shuffles.')
         ## add some more shuffles to it:
-        epoch_score_shuffles.compute_shuffles(num_shuffles=desired_new_num_shuffles, curr_active_pipeline=curr_active_pipeline, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring)
+        epoch_score_shuffles.compute_shuffles(num_shuffles=desired_new_num_shuffles, curr_active_pipeline=curr_active_pipeline, enable_heuristic_shuffle_scoring=enable_heuristic_shuffle_scoring, enable_radon_shuffle_scoring=enable_radon_shuffle_scoring, enable_spatial_v2_shuffle_scoring=enable_spatial_v2_shuffle_scoring)
         n_completed_shuffles = epoch_score_shuffles.n_completed_shuffles
 
     if (minimum_required_unique_num_shuffles is not None) and (n_completed_shuffles < minimum_required_unique_num_shuffles):
@@ -6297,15 +6297,16 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     def _subfn_resolve_shuffle_significance(pipeline_obj, pbe_starts: NDArray, shuffle_z_thresh: float, decoder_names_list: List[str]) -> Tuple[NDArray, bool]:
         """Join PBE starts to SequenceBased EpochScoreShuffle **heuristic** z-columns; return boolean significance mask.
 
-        Uses shuffled heuristic metrics (not wcorr): mseq_tcov / forwardicity / mseq_len* / mseq_dtrav / travel / coverage.
+        Uses shuffled heuristic metrics (not wcorr): mseq_tcov / forwardicity / mseq_len* / mseq_dtrav / travel / coverage, plus the SpatialSubsequenceExtraction v2 `ss2_*` metrics (`SHUFFLE_V2_METRIC_NAMES`) when present.
         An event is significant if any available `|heuristic_z| >= shuffle_z_thresh` (same abs-z rule as paper `sig_*_z`).
         """
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
         n_ev: int = int(len(pbe_starts))
         is_sig = np.zeros((n_ev,), dtype=bool)
         if n_ev == 0:
             return is_sig, False
         ## Heuristic shuffle metrics from EpochScoreShuffle (exclude wcorr / spearman / pearsonr / radon):
-        heuristic_metric_names: List[str] = ['mseq_tcov', 'forwardicity', 'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_dtrav', 'travel', 'coverage']
+        heuristic_metric_names: List[str] = ['mseq_tcov', 'forwardicity', 'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_dtrav', 'travel', 'coverage'] + list(SpatialSubsequenceExtraction.SHUFFLE_V2_METRIC_NAMES)
         try:
             seq_results = pipeline_obj.global_computation_results.computed_data.get('SequenceBased', None)
             shuffle_obj = getattr(seq_results, 'ripple_score_shuffle', None) if (seq_results is not None) else None
@@ -6324,7 +6325,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
             z_cols_present: List[str] = [c for c in z_col_candidates if c in shuffle_df.columns]
             if len(z_cols_present) == 0:
-                print(f'WARN: no heuristic *_z columns found in shuffle DF (looked for mseq_tcov/forwardicity/mseq_len/...; cols sample={list(shuffle_df.columns)[:30]}); skipping significance borders.', flush=True)
+                print(f'WARN: no heuristic *_z columns found in shuffle DF (looked for mseq_tcov/forwardicity/mseq_len/.../ss2_* v2; cols sample={list(shuffle_df.columns)[:30]}); skipping significance borders.', flush=True)
                 return is_sig, False
             ## na_value=np.nan required for pandas nullable/Arrow dtypes that still contain pd.NA after to_numeric:
             shuf_starts = pd.to_numeric(shuffle_df['start'], errors='coerce').to_numpy(dtype=float, na_value=np.nan)

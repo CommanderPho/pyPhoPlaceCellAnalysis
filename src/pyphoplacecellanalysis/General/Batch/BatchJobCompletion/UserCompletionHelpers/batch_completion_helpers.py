@@ -283,7 +283,7 @@ class BatchCompletionHelpers:
 			curr_active_pipeline.reload_default_computation_functions()
 		
 			## epoch score shuffle:
-			curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['epoch_score_shuffle_analysis'], computation_kwargs_list=[{'num_shuffles': num_wcorr_shuffles, 'drop_previous_result_and_compute_fresh': drop_previous_result_and_compute_fresh, 'enable_heuristic_shuffle_scoring': True, 'enable_radon_shuffle_scoring': False}], enabled_filter_names=None, fail_on_exception=fail_on_exception, debug_print=False)
+			curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['epoch_score_shuffle_analysis'], computation_kwargs_list=[{'num_shuffles': num_wcorr_shuffles, 'drop_previous_result_and_compute_fresh': drop_previous_result_and_compute_fresh, 'enable_heuristic_shuffle_scoring': True, 'enable_radon_shuffle_scoring': False, 'enable_spatial_v2_shuffle_scoring': True}], enabled_filter_names=None, fail_on_exception=fail_on_exception, debug_print=False)
 
 		else:
 			print(f'replay epochs changed!')
@@ -374,7 +374,7 @@ class BatchCompletionHelpers:
 			# custom_save_filepaths = helper_perform_pickle_pipeline(curr_active_pipeline=curr_active_pipeline, custom_save_filepaths=custom_save_filepaths)
 
 			## epoch score shuffle:
-			curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['epoch_score_shuffle_analysis'], computation_kwargs_list=[{'num_shuffles': num_wcorr_shuffles, 'drop_previous_result_and_compute_fresh': drop_previous_result_and_compute_fresh, 'enable_heuristic_shuffle_scoring': True, 'enable_radon_shuffle_scoring': False}], enabled_filter_names=None, fail_on_exception=fail_on_exception, debug_print=False)
+			curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['epoch_score_shuffle_analysis'], computation_kwargs_list=[{'num_shuffles': num_wcorr_shuffles, 'drop_previous_result_and_compute_fresh': drop_previous_result_and_compute_fresh, 'enable_heuristic_shuffle_scoring': True, 'enable_radon_shuffle_scoring': False, 'enable_spatial_v2_shuffle_scoring': True}], enabled_filter_names=None, fail_on_exception=fail_on_exception, debug_print=False)
 
 			## Pickle again after recomputing:
 			custom_save_filepaths = helper_perform_pickle_pipeline(a_curr_active_pipeline=curr_active_pipeline, custom_save_filenames=custom_save_filenames, custom_save_filepaths_dict=custom_save_filepaths,

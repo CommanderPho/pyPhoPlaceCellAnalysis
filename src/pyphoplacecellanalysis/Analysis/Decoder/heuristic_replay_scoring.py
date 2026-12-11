@@ -2903,6 +2903,8 @@ class SpatialSubsequenceExtraction:
         max_speed_cm_per_s=None,
         min_displacement_cm=None, min_duration_s=None, min_abs_linear_fit_r=None,
         min_joint_overlap_frac=None)
+    ## Per-(epoch, decoder) v2 scalars scored on every shuffle by `compute_shuffle_v2_score_arrays` (z-scored as `{name}_z_{decoder}` / `best_overall_{name}_z`):
+    SHUFFLE_V2_METRIC_NAMES: ClassVar[List[str]] = ['ss2_n_runs', 'ss2_member_frac', 'ss2_max_span_cm', 'ss2_max_abs_displacement_cm', 'ss2_max_coverage', 'ss2_max_abs_linear_fit_r']
 
 
     @classmethod
@@ -3788,6 +3790,73 @@ class SpatialSubsequenceExtraction:
         if len(pieces) < 1:
             return cls._empty_spatial_df(algorithm=algorithm)
         return pd.concat(pieces, axis='index', ignore_index=True)
+
+
+    @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'shuffle', 'v2', 'computation'], input_requires=[], output_provides=[], uses=['cls.extract_from_decoded_results'], used_by=['DecodedEpochScoreShuffle._shuffle_and_decode_scores', 'DecodedEpochScoreShuffle._ensure_real_score_arrays'], creation_date='2026-12-11 10:00', related_items=['HeuristicReplayScoring.compute_shuffle_heuristic_score_arrays'])
+    def compute_shuffle_v2_score_arrays(cls, track_templates, a_decoded_filter_epochs_decoder_result_dict: Dict[str, Any], decoder_names: Optional[List[str]] = None, v2_params: Optional[Dict[str, Any]] = None) -> Dict[str, NDArray]:
+        """``algorithm='v2'`` spatial-subsequence scalars for shuffle nulls, one ``(n_epochs, n_decoders)`` array per ``SHUFFLE_V2_METRIC_NAMES`` entry.
+
+        Runs ``extract_from_decoded_results(algorithm='v2')`` with ``DEFAULT_SUBSEQUENCE_PARAMS`` (no pseudo2D mass share, so the optional mass gate stays off) and reduces each decoder's kept runs per epoch.
+        Epoch x decoder cells with no kept runs are 0 (not NaN) so shuffles without runs still count in the null; NaN only where the epoch has no decoded posterior.
+        """
+        if decoder_names is None:
+            decoder_names = list(a_decoded_filter_epochs_decoder_result_dict.keys())
+        decoder_names = [str(v) for v in decoder_names]
+        n_decoders: int = len(decoder_names)
+        first_result = a_decoded_filter_epochs_decoder_result_dict[decoder_names[0]]
+        n_epochs: int = int(first_result.num_filter_epochs)
+        metric_arrays: Dict[str, NDArray] = {metric_name: np.full((n_epochs, n_decoders), np.nan, dtype=float) for metric_name in cls.SHUFFLE_V2_METRIC_NAMES}
+        if (n_epochs < 1) or (n_decoders < 1):
+            return metric_arrays
+
+        parent_epochs_df = first_result.filter_epochs
+        if not isinstance(parent_epochs_df, pd.DataFrame):
+            parent_epochs_df = parent_epochs_df.to_dataframe()
+        parent_epochs_df = parent_epochs_df[['start', 'stop']].reset_index(drop=True)
+        decoders_dict = track_templates.get_decoders_dict()
+        x_edges_by_decoder: Dict[str, NDArray] = {a_name: np.asarray(decoders_dict[a_name].xbin, dtype=float) for a_name in decoder_names if a_name in decoders_dict}
+        decoder_track_length_by_decoder: Dict[str, float] = track_templates.get_track_length_dict()
+        params: Dict[str, Any] = dict(cls.DEFAULT_SUBSEQUENCE_PARAMS)
+
+        ## Number of time bins per epoch (0 -> not decoded, stays NaN):
+        n_t_per_epoch = np.zeros((n_epochs,), dtype=int)
+        for epoch_idx in range(n_epochs):
+            mat = cls._posterior_matrix(first_result, epoch_idx)
+            n_t_per_epoch[epoch_idx] = int(mat.shape[1]) if (mat.ndim == 2) else 0
+        ## END for epoch_idx in range(n_epochs)...
+
+        is_decoded = (n_t_per_epoch > 0)
+        for metric_name in cls.SHUFFLE_V2_METRIC_NAMES:
+            metric_arrays[metric_name][is_decoded, :] = 0.0
+        ## END for metric_name in cls.SHUFFLE_V2_METRIC_NAMES...
+
+        spatial_df = cls.extract_from_decoded_results(decoder_results=a_decoded_filter_epochs_decoder_result_dict, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df,
+            same_thresh_cm=float(params['same_thresh_cm']), max_ignore_bins=int(params['max_ignore_bins']), max_jump_distance_cm=float(params['max_jump_distance_cm']), max_stationary_bins=int(params['max_stationary_bins']), min_moving_bins=int(params['min_moving_bins']), max_bridge_bins=int(params['max_bridge_bins']),
+            decoder_track_length_by_decoder=decoder_track_length_by_decoder, position_like_score_cutoff=float(params['position_like_score_cutoff']), algorithm='v2', pseudo2d_result=None, v2_params=v2_params)
+        if (spatial_df is None) or (len(spatial_df) < 1):
+            return metric_arrays
+
+        decoder_idx_map: Dict[str, int] = {a_name: i for i, a_name in enumerate(decoder_names)}
+        for (epoch_idx, a_name), runs_df in spatial_df.groupby(['epoch_idx', 'decoder_name'], sort=False):
+            epoch_idx = int(epoch_idx)
+            decoder_idx = decoder_idx_map.get(str(a_name), None)
+            if (decoder_idx is None) or (epoch_idx < 0) or (epoch_idx >= n_epochs) or (not is_decoded[epoch_idx]):
+                continue
+            n_member_bins = pd.to_numeric(runs_df['n_member_bins'], errors='coerce').to_numpy(dtype=float)
+            span_cm = pd.to_numeric(runs_df['span_cm'], errors='coerce').to_numpy(dtype=float)
+            abs_disp_cm = np.abs(pd.to_numeric(runs_df['displacement_cm'], errors='coerce').to_numpy(dtype=float))
+            coverage = pd.to_numeric(runs_df['track_coverage_score'], errors='coerce').to_numpy(dtype=float)
+            abs_fit_r = np.abs(pd.to_numeric(runs_df['linear_fit_r'], errors='coerce').to_numpy(dtype=float))
+            metric_arrays['ss2_n_runs'][epoch_idx, decoder_idx] = float(len(runs_df))
+            metric_arrays['ss2_member_frac'][epoch_idx, decoder_idx] = float(np.nansum(n_member_bins)) / float(n_t_per_epoch[epoch_idx])
+            metric_arrays['ss2_max_span_cm'][epoch_idx, decoder_idx] = float(np.nanmax(span_cm)) if np.any(np.isfinite(span_cm)) else 0.0
+            metric_arrays['ss2_max_abs_displacement_cm'][epoch_idx, decoder_idx] = float(np.nanmax(abs_disp_cm)) if np.any(np.isfinite(abs_disp_cm)) else 0.0
+            metric_arrays['ss2_max_coverage'][epoch_idx, decoder_idx] = float(np.nanmax(coverage)) if np.any(np.isfinite(coverage)) else 0.0
+            metric_arrays['ss2_max_abs_linear_fit_r'][epoch_idx, decoder_idx] = float(np.nanmax(abs_fit_r)) if np.any(np.isfinite(abs_fit_r)) else 0.0
+        ## END for (epoch_idx, a_name), runs_df in spatial_df.groupby(['epoch_idx', 'decoder_name'], sort=False)...
+
+        return metric_arrays
 
 
     @classmethod
