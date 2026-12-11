@@ -1919,10 +1919,11 @@ class GreatlakesTurboToScratchHelpers:
         if skip_if_dest_newer_or_equal and dest_file.exists() and dest_file.is_file() and (not dest_file.is_symlink()):
             dest_stat = dest_file.stat()
             src_stat = src_file.stat()
-            if dest_stat.st_mtime > src_stat.st_mtime:
-                dest_mtime_str: str = datetime.fromtimestamp(dest_stat.st_mtime).isoformat(sep=' ', timespec='seconds')
-                src_mtime_str: str = datetime.fromtimestamp(src_stat.st_mtime).isoformat(sep=' ', timespec='seconds')
-                print(f'  WARN: dest mtime newer than source; skipping copy (size ignored) dest={dest_file} dest_mtime={dest_mtime_str} dest_size={dest_stat.st_size} src={src_file} src_mtime={src_mtime_str} src_size={src_stat.st_size}')
+            if dest_stat.st_mtime >= src_stat.st_mtime:
+                if dest_stat.st_mtime > src_stat.st_mtime:
+                    dest_mtime_str: str = datetime.fromtimestamp(dest_stat.st_mtime).isoformat(sep=' ', timespec='seconds')
+                    src_mtime_str: str = datetime.fromtimestamp(src_stat.st_mtime).isoformat(sep=' ', timespec='seconds')
+                    print(f'  WARN: dest mtime newer than source; skipping copy (size ignored) dest={dest_file} dest_mtime={dest_mtime_str} dest_size={dest_stat.st_size} src={src_file} src_mtime={src_mtime_str} src_size={src_stat.st_size}')
                 return 'skipped_newer'
         shutil.copy2(src_file, dest_file)
         return 'copied'
@@ -1968,7 +1969,7 @@ class GreatlakesTurboToScratchHelpers:
                     all_copied[load_src] = load_dest
                     print(f'  copied local:  {load_src} -> {load_dest}')
                 else:
-                    print(f'  skipped local: {load_dest} (dest mtime newer)')
+                    print(f'  skipped local: {load_dest} (dest mtime newer or equal)')
 
             write_src = turbo_basedir.joinpath(writable_relpath)
             write_dest = scratch_basedir.joinpath(writable_relpath)
@@ -1980,7 +1981,7 @@ class GreatlakesTurboToScratchHelpers:
                     all_copied[write_src] = write_dest
                     print(f'  copied global: {write_src} -> {write_dest}')
                 else:
-                    print(f'  skipped global: {write_dest} (dest mtime newer)')
+                    print(f'  skipped global: {write_dest} (dest mtime newer or equal)')
 
             ## Format-specific tiny read-only sidecars (KDIBA `.mat` / clean_run sources; Bapun `.xml` / `.npy`):
             session_name: str = turbo_basedir.name  # matches on-disk folder stem (KDIBA session name or Bapun Day* folder)
@@ -2019,7 +2020,7 @@ class GreatlakesTurboToScratchHelpers:
                     n_sidecars_skipped += 1
             ## END for a_sidecar_name in sidecar_names...
 
-            print(f'  sidecars: copied {n_sidecars_copied}, skipped {n_sidecars_skipped} (dest mtime newer), missing {len(missing_sidecar_names)}' + (f': {missing_sidecar_names}' if len(missing_sidecar_names) > 0 else ''))
+            print(f'  sidecars: copied {n_sidecars_copied}, skipped {n_sidecars_skipped} (dest mtime newer or equal), missing {len(missing_sidecar_names)}' + (f': {missing_sidecar_names}' if len(missing_sidecar_names) > 0 else ''))
 
             scratch_session_folders.append(ConcreteSessionFolder(a_folder.context, scratch_basedir))
             scratch_basedirs[a_folder.context] = scratch_basedir
