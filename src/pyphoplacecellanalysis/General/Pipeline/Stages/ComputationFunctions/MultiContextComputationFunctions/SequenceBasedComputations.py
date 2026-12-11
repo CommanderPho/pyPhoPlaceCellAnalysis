@@ -786,7 +786,7 @@ class DecodedEpochScoreShuffle(ComputedResult):
             from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring
             heuristic_arrays = HeuristicReplayScoring.compute_shuffle_heuristic_score_arrays(track_templates=self.track_templates, a_decoded_filter_epochs_decoder_result_dict=self.real_decoder_ripple_filter_epochs_decoder_result_dict, decoder_names=decoder_names)
             self.real_score_arrays.update(heuristic_arrays)
-        if getattr(self, 'enable_spatial_v2_shuffle_scoring', True) and (self.track_templates is not None) and ('ss2_max_span_cm' not in self.real_score_arrays):
+        if getattr(self, 'enable_spatial_v2_shuffle_scoring', True) and (self.track_templates is not None) and ('ss2_mseq_len' not in self.real_score_arrays):
             from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
             try:
                 spatial_v2_arrays = SpatialSubsequenceExtraction.compute_shuffle_v2_score_arrays(track_templates=self.track_templates, a_decoded_filter_epochs_decoder_result_dict=self.real_decoder_ripple_filter_epochs_decoder_result_dict, decoder_names=decoder_names)
