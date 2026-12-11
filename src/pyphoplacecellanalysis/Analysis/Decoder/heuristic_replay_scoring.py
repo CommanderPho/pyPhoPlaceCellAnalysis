@@ -2683,26 +2683,29 @@ class SubsequencesPartitioningResult(ComputedResult):
 
 @define(slots=False, repr=False)
 class SpatialSubsequencesResult(ComputedResult):
-    """V1 and V2 spatial-subsequence tables from the in-sample ripple decodes.
+    """V1 and V2 spatial-subsequence tables and posterior-flow trajectories from the in-sample ripple decodes.
 
     from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequencesResult
     spatial_result: SpatialSubsequencesResult = curr_active_pipeline.global_computation_results.computed_data.get('SpatialSubsequences', None)
     """
-    _VersionedResultMixin_version: str = "2026.12.11_0"
+    _VersionedResultMixin_version: str = "2026.12.11_1"
 
     spatial_subsequences_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "algorithm='v1' joint spatial subsequences on the in-sample ripple decodes"})
     spatial_subsequences_v2_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "algorithm='v2' joint spatial subsequences on the in-sample ripple decodes"})
-    CSV_FRAME_IDENTIFIERS: ClassVar[List[Tuple[str, str]]] = [('spatial_subsequences_df', '(spatial_subsequences_df)'), ('spatial_subsequences_v2_df', '(spatial_subsequences_v2_df)')]
+    posterior_flow_trajectories_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': 'posterior-flow trajectories on the in-sample ripple decodes'})
+    CSV_FRAME_IDENTIFIERS: ClassVar[List[Tuple[str, str]]] = [('spatial_subsequences_df', '(spatial_subsequences_df)'), ('spatial_subsequences_v2_df', '(spatial_subsequences_v2_df)'), ('posterior_flow_trajectories_df', '(posterior_flow_trajectories_df)')]
 
 
     @classmethod
     def _is_complete(cls, spatial_result) -> bool:
-        """True when both stored frames are DataFrames (empty frames count)."""
+        """True when the stored spatial and flow frames are DataFrames (empty frames count)."""
         if not isinstance(spatial_result, cls):
             return False
         if not isinstance(getattr(spatial_result, 'spatial_subsequences_df', None), pd.DataFrame):
             return False
         if not isinstance(getattr(spatial_result, 'spatial_subsequences_v2_df', None), pd.DataFrame):
+            return False
+        if not isinstance(getattr(spatial_result, 'posterior_flow_trajectories_df', None), pd.DataFrame):
             return False
         return True
 
@@ -2726,9 +2729,9 @@ class SpatialSubsequencesResult(ComputedResult):
 
 
     @classmethod
-    def export_csvs(cls, spatial_result, curr_active_pipeline, ripple_decoding_time_bin_size: float, parent_output_path, output_date_str: str, include_v1: bool = True, include_v2: bool = True, register_fn: Optional[Callable] = None) -> Dict[str, str]:
-        """Write `(spatial_subsequences_df)_tbin-…` and `(spatial_subsequences_v2_df)_tbin-…`. A missing frame is skipped; an empty frame is written."""
-        include_by_attr: Dict[str, bool] = {'spatial_subsequences_df': bool(include_v1), 'spatial_subsequences_v2_df': bool(include_v2)}
+    def export_csvs(cls, spatial_result, curr_active_pipeline, ripple_decoding_time_bin_size: float, parent_output_path, output_date_str: str, include_v1: bool = True, include_v2: bool = True, include_flow: bool = True, register_fn: Optional[Callable] = None) -> Dict[str, str]:
+        """Write `(spatial_subsequences_df)_tbin-…`, `(spatial_subsequences_v2_df)_tbin-…`, and `(posterior_flow_trajectories_df)_tbin-…`. A missing frame is skipped; an empty frame is written."""
+        include_by_attr: Dict[str, bool] = {'spatial_subsequences_df': bool(include_v1), 'spatial_subsequences_v2_df': bool(include_v2), 'posterior_flow_trajectories_df': bool(include_flow)}
         tbin_str: str = f"{round(float(ripple_decoding_time_bin_size), ndigits=5)}"
         written: Dict[str, str] = {}
         for attr_name, identifier in cls.CSV_FRAME_IDENTIFIERS:
@@ -4072,7 +4075,7 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['flow', 'trajectory', 'batch', '1D'], input_requires=[], output_provides=[], uses=['detect_posterior_flow_trajectories'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 21:32', related_items=['detect_posterior_flow_trajectories'])
+    @function_attributes(short_name=None, tags=['flow', 'trajectory', 'batch', '1D'], input_requires=[], output_provides=[], uses=['detect_posterior_flow_trajectories'], used_by=['_extract_spatial_subsequences_on_ripple_decodes'], creation_date='2026-12-08 21:32', related_items=['detect_posterior_flow_trajectories'])
     def extract_flow_trajectories_from_decoded_results(cls, decoder_results: Dict[str, Any], decoder_names: List[str], x_edges_by_decoder: Dict[str, NDArray], parent_epochs_df: pd.DataFrame,
     coherence_min: float = 0.35, max_abs_delta_v_cm: float = 25.0, min_bins: int = 3, max_lag_cm: float = 80.0) -> pd.DataFrame:
         """Run ``detect_posterior_flow_trajectories`` per decoder and parent epoch. Does not joint-merge across decoders."""

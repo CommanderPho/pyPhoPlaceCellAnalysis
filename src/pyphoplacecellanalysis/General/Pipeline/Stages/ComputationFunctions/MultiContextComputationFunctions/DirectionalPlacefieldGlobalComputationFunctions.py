@@ -5154,7 +5154,7 @@ def _workaround_validate_has_directional_decoded_epochs_heuristic_scoring(curr_a
 
 
 def _workaround_validate_has_spatial_subsequence_extraction(curr_active_pipeline, computation_filter_name='maze') -> bool:
-    """True when both spatial-subsequence frames are stored (empty frames count; a missing attribute does not)."""
+    """True when the spatial-subsequence and posterior-flow frames are stored (empty frames count; a missing attribute does not)."""
     from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequencesResult
 
     spatial_result = curr_active_pipeline.global_computation_results.computed_data.get('SpatialSubsequences', None)
@@ -5163,6 +5163,8 @@ def _workaround_validate_has_spatial_subsequence_extraction(curr_active_pipeline
     if not isinstance(getattr(spatial_result, 'spatial_subsequences_df', None), pd.DataFrame):
         return False
     if not isinstance(getattr(spatial_result, 'spatial_subsequences_v2_df', None), pd.DataFrame):
+        return False
+    if not isinstance(getattr(spatial_result, 'posterior_flow_trajectories_df', None), pd.DataFrame):
         return False
     return True
 
@@ -9541,13 +9543,13 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         return global_computation_results
 
 
-    @function_attributes(short_name='spatial_subsequence_extraction', tags=['spatial', 'subsequence', 'v1', 'v2', 'global_computation'],
-                        input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.extract_from_decoded_results'], used_by=['compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_function'], creation_date='2026-12-11 00:00', related_items=['_decoded_epochs_heuristic_scoring'],
+    @function_attributes(short_name='spatial_subsequence_extraction', tags=['spatial', 'subsequence', 'v1', 'v2', 'flow', 'global_computation'],
+                        input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results'], used_by=['compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_function'], creation_date='2026-12-11 00:00', related_items=['_decoded_epochs_heuristic_scoring'],
         requires_global_keys=['Heuristics', 'DirectionalDecodersEpochsEvaluations', 'DirectionalMergedDecoders', 'DirectionalLaps'], provides_global_keys=['SpatialSubsequences'],
         validate_computation_test=_workaround_validate_has_spatial_subsequence_extraction,
                         is_global=True, computation_precidence=1002.25)
     def _extract_spatial_subsequences_on_ripple_decodes(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False):
-        """Extract V1 and V2 spatial subsequences on the in-sample ripple decodes and store both frames. The pseudo2D decode used for the V2 mass share is not stored."""
+        """Extract V1 and V2 spatial subsequences and posterior-flow trajectories on the in-sample ripple decodes and store the frames. The pseudo2D decode used for the V2 mass share is not stored."""
         from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction, SpatialSubsequencesResult
 
         minimum_inclusion_fr_Hz: float = global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
@@ -9565,6 +9567,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         if len(decoder_names) < 1:
             spatial_subsequences_df = SpatialSubsequenceExtraction._empty_spatial_df(algorithm='v1')
             spatial_subsequences_v2_df = SpatialSubsequenceExtraction._empty_spatial_df(algorithm='v2')
+            posterior_flow_trajectories_df = SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=pd.DataFrame(columns=['start', 'stop']))
         else:
             first_result = ripple_results[decoder_names[0]]
             parent_epochs_df = first_result.filter_epochs
@@ -9579,7 +9582,8 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
             spatial_subsequences_df = SpatialSubsequenceExtraction.extract_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=track_lengths)
             spatial_subsequences_v2_df = SpatialSubsequenceExtraction.extract_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=track_lengths,
                 algorithm='v2', pseudo2d_result=parent_pseudo2d_result, pseudo2d_decoder_names=list(decoder_names), v2_params=None)
-        global_computation_results.computed_data['SpatialSubsequences'] = SpatialSubsequencesResult(is_global=True, spatial_subsequences_df=spatial_subsequences_df, spatial_subsequences_v2_df=spatial_subsequences_v2_df)
+            posterior_flow_trajectories_df = SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df)
+        global_computation_results.computed_data['SpatialSubsequences'] = SpatialSubsequencesResult(is_global=True, spatial_subsequences_df=spatial_subsequences_df, spatial_subsequences_v2_df=spatial_subsequences_v2_df, posterior_flow_trajectories_df=posterior_flow_trajectories_df)
         return global_computation_results
 
 
