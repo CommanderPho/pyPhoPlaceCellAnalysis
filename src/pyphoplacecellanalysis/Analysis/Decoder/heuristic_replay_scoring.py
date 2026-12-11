@@ -2692,6 +2692,85 @@ class SpatialSubsequencesResult(ComputedResult):
 
     spatial_subsequences_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "algorithm='v1' joint spatial subsequences on the in-sample ripple decodes"})
     spatial_subsequences_v2_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "algorithm='v2' joint spatial subsequences on the in-sample ripple decodes"})
+    CSV_FRAME_IDENTIFIERS: ClassVar[List[Tuple[str, str]]] = [('spatial_subsequences_df', '(spatial_subsequences_df)'), ('spatial_subsequences_v2_df', '(spatial_subsequences_v2_df)')]
+
+
+    @classmethod
+    def _is_complete(cls, spatial_result) -> bool:
+        """True when both stored frames are DataFrames (empty frames count)."""
+        if not isinstance(spatial_result, cls):
+            return False
+        if not isinstance(getattr(spatial_result, 'spatial_subsequences_df', None), pd.DataFrame):
+            return False
+        if not isinstance(getattr(spatial_result, 'spatial_subsequences_v2_df', None), pd.DataFrame):
+            return False
+        return True
+
+
+
+    @classmethod
+    def ensure_computed(cls, curr_active_pipeline, force_recompute: bool = False) -> "SpatialSubsequencesResult":
+        """Return `computed_data['SpatialSubsequences']`, running `spatial_subsequence_extraction` when it is missing or `force_recompute` is set."""
+        computed_data = curr_active_pipeline.global_computation_results.computed_data
+        spatial_result = computed_data.get('SpatialSubsequences', None)
+        if bool(force_recompute) or (not cls._is_complete(spatial_result)):
+            if bool(force_recompute):
+                computed_data.pop('SpatialSubsequences', None)
+            print(f'\tcomputing spatial_subsequence_extraction (force_recompute={bool(force_recompute)})...', flush=True)
+            curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['spatial_subsequence_extraction'], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+            spatial_result = computed_data.get('SpatialSubsequences', None)
+        if not cls._is_complete(spatial_result):
+            raise RuntimeError('spatial_subsequence_extraction did not store SpatialSubsequences')
+        return spatial_result
+
+
+
+    @classmethod
+    def export_csvs(cls, spatial_result, curr_active_pipeline, ripple_decoding_time_bin_size: float, parent_output_path, output_date_str: str, include_v1: bool = True, include_v2: bool = True, register_fn: Optional[Callable] = None) -> Dict[str, str]:
+        """Write `(spatial_subsequences_df)_tbin-…` and `(spatial_subsequences_v2_df)_tbin-…`. A missing frame is skipped; an empty frame is written."""
+        include_by_attr: Dict[str, bool] = {'spatial_subsequences_df': bool(include_v1), 'spatial_subsequences_v2_df': bool(include_v2)}
+        tbin_str: str = f"{round(float(ripple_decoding_time_bin_size), ndigits=5)}"
+        written: Dict[str, str] = {}
+        for attr_name, identifier in cls.CSV_FRAME_IDENTIFIERS:
+            if not include_by_attr.get(attr_name, False):
+                continue
+            spatial_df = getattr(spatial_result, attr_name, None)
+            if spatial_df is None:
+                continue
+            data_identifier_str: str = f'{identifier}_tbin-{tbin_str}'
+            out_path, _out_filename, _out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=str(output_date_str), data_identifier_str=data_identifier_str, parent_output_path=parent_output_path, out_extension='.csv')
+            spatial_df.to_csv(out_path)
+            if register_fn is not None:
+                register_fn(out_path, data_identifier_str)
+            written[attr_name] = out_path
+            print(f'\texported {attr_name} ({int(len(spatial_df))} rows) -> {out_path}', flush=True)
+        ## END for attr_name, identifier in cls.CSV_FRAME_IDENTIFIERS...
+
+        return written
+
+
+
+    @classmethod
+    def align_epoch_idx_to_starts(cls, spatial_df: Optional[pd.DataFrame], displayed_starts: NDArray, atol: float = 0.01) -> Optional[pd.DataFrame]:
+        """Copy whose `epoch_idx` is the displayed-start row within `atol`. Rows with no match are dropped. The stored frame is unchanged."""
+        if not isinstance(spatial_df, pd.DataFrame):
+            return None
+        if ('parent_epoch_start' not in spatial_df.columns) or (len(spatial_df) < 1):
+            return spatial_df.copy()
+        displayed = np.asarray(displayed_starts, dtype=float).reshape(-1)
+        src_starts = pd.to_numeric(spatial_df['parent_epoch_start'], errors='coerce').to_numpy(dtype=float)
+        mapped_idx = np.full((len(src_starts),), -1, dtype=int)
+        for row_i, a_start in enumerate(src_starts):
+            if not np.isfinite(a_start):
+                continue
+            hits = np.where(np.isfinite(displayed) & (np.abs(displayed - float(a_start)) <= float(atol)))[0]
+            if len(hits) > 0:
+                mapped_idx[row_i] = int(hits[0])
+        ## END for row_i, a_start in enumerate(src_starts)...
+
+        aligned = spatial_df.copy()
+        aligned['epoch_idx'] = mapped_idx
+        return aligned.loc[aligned['epoch_idx'] >= 0].copy()
 
 
 @define(slots=False, repr=False)
