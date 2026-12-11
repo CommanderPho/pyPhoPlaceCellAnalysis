@@ -6111,7 +6111,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         'keep_non_subsequence_PBEs_masked': bool(keep_non_subsequence_PBEs_masked), 'masked_pbe_cmap': str(masked_pbe_cmap), 'n_masked_parent_pbe_events': None,
         'subseq_heuristic_enable_debug_labels': bool(subseq_heuristic_enable_debug_labels), 'n_subseq_heuristic_debug_label_entries': None,
         'export_spatial_subsequences': bool(export_spatial_subsequences), 'spatial_subsequences_csv_path': None, 'n_spatial_subsequence_rows': None,
-        'export_spatial_subsequences_v2': bool(export_spatial_subsequences_v2), 'spatial_subsequences_v2_csv_path': None, 'n_spatial_subsequence_v2_rows': None,
+        'export_spatial_subsequences_v2': bool(export_spatial_subsequences_v2), 'spatial_subsequences_v2_csv_path': None, 'n_spatial_subsequence_v2_rows': None, 'spatial_subsequences_v2_dual_cmap_path': None,
         'spatial_subsequences_outcome_path': None, 'spatial_subsequences_dual_cmap_path': None, 'spatial_subsequences_steps_path': None, 'spatial_subsequences_steps_paths': None,
         'spatial_subseq_steps_epoch_start_t_dict': dict(spatial_subseq_steps_epoch_start_t_dict), 'spatial_subseq_steps_epoch_start_t_dict_matched_key': _matched_dict_key,
         'spatial_subseq_steps_epoch_start_ts': list(spatial_subseq_steps_epoch_start_ts), 'spatial_subseq_steps_epoch_idxs': list(spatial_subseq_steps_epoch_idxs),
@@ -7223,6 +7223,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
 
         ## Spatial subsequences on the parent-PBE decodes (before any subsequence re-decode replaces decoder_1d_results):
         spatial_subsequences_df: Optional[pd.DataFrame] = None
+        spatial_subsequences_v2_df: Optional[pd.DataFrame] = None
         posterior_flow_trajectories_df: Optional[pd.DataFrame] = None
         spatial_decoder_results_ref = None
         spatial_parent_epochs_ref: Optional[pd.DataFrame] = None
@@ -7792,6 +7793,22 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             shuffle_significance_available=bool(shuffle_significance_available),
         ))
         print(f'\tsaved PBE 4-decoder concat figure ({img_w_px}x{img_h_px} px, {n_chunks} chunk(s), {n_total_pbes} PBEs, {n_significant_pbes} sig [{resolved_pbe_source}]) -> {out_path.resolve().as_uri()}', flush=True)
+
+        ## v2 spatial subsequences: same full-timeline dual-cmap layout as the v1 `_spatial_subsequences_dual_cmap.png` so the two PNGs can be flipped between:
+        if bool(export_spatial_subsequences) and bool(export_spatial_subsequences_v2) and (spatial_subsequences_v2_df is not None) and (spatial_decoder_results_ref is not None) and (int(len(spatial_subsequences_v2_df)) > 0):
+            try:
+                from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+                spatial_v2_parent_starts = spatial_parent_epochs_ref['start'].to_numpy(dtype=float) if (spatial_parent_epochs_ref is not None) and ('start' in spatial_parent_epochs_ref.columns) else None
+                dual_cmap_v2_path = output_dir.joinpath(f'{combined_image_basename}_spatial_subsequences_V2_dual_cmap.png')
+                saved_dual_v2 = SpatialSubsequenceExtraction.save_full_timeline_dual_cmap_png(spatial_df=spatial_subsequences_v2_df, decoder_results=spatial_decoder_results_ref, decoder_names=list(decoder_names), out_path=dual_cmap_v2_path, px_per_bin=int(px_per_bin), gap_bins=max(1, int(round(float(event_gap_px) / float(max(px_per_bin, 1))))), max_chunk_width_px=int(max_chunk_width_px), dpi=int(dpi), cmap_member='Blues', cmap_remainder='Reds',
+                    title='Spatial subsequences V2 (Blues=member, Reds=remainder)', t_delta=t_delta, parent_epoch_starts=spatial_v2_parent_starts, pseudo2d_by_epoch=per_event_pseudo2d_raw, context_marginals_by_epoch=per_event_context_marginals, figsize_height=float(figsize_height))
+                callback_outputs['spatial_subsequences_v2_dual_cmap_path'] = saved_dual_v2
+                if saved_dual_v2 is not None:
+                    print(f'\tsaved spatial subsequence V2 dual-cmap full-timeline figure -> {Path(saved_dual_v2).resolve().as_uri()}', flush=True)
+            except Exception as spatial_v2_fig_err:
+                print(f'WARN: spatial subsequence V2 dual-cmap figure export failed ({spatial_v2_fig_err}); continuing.', flush=True)
+                if debug_print:
+                    traceback.print_exc()
 
         if bool(export_spatial_subsequences) and (spatial_subsequences_df is not None) and (spatial_decoder_results_ref is not None) and (int(len(spatial_subsequences_df)) > 0):
             try:
