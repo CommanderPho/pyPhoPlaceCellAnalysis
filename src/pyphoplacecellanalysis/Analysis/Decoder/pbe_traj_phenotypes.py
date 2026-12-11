@@ -86,16 +86,16 @@ def _coerce_session_name(series: pd.Series) -> pd.Series:
 
 
 @function_attributes(short_name=None, tags=['traj', 'phenotype', 'adapter', 'spatial'], input_requires=[], output_provides=[], uses=[], used_by=['classify_both_methods'], creation_date='2026-12-09 07:50', related_items=[])
-def runs_from_spatial_subsequences_df(spatial_df: Optional[pd.DataFrame], method: str = TrajLikeMethod.spatial_pli.value, drop_redundant: bool = False) -> pd.DataFrame:
-    """Normalize `(spatial_subsequences_df)` rows into the common run schema.
+def runs_from_spatial_subsequences_df(spatial_df: Optional[pd.DataFrame], method: str = TrajLikeMethod.spatial_pli.value, drop_redundant: bool = True) -> pd.DataFrame:
+    """Normalize `(spatial_subsequences_df)` / `(spatial_subsequences_v2_df)` rows into the common run schema.
 
-    One run per decoder member of a joint. ``quality`` prefers ``track_coverage_score``, else ``total_distance_traveled``.
-    Keeps ``n_decoders_in_joint`` as a diagnostic column when present (not used for concurrent gating).
+    One run per decoder member of a joint. ``quality`` prefers ``track_coverage_score``, else ``span_cm`` (v2) / ``total_distance_traveled`` (v1).
+    Keeps ``n_decoders_in_joint`` as a diagnostic column when present (not used for concurrent gating); on v2 tables also carries ``n_decoders_in_joint_nonredundant``.
 
     ``algorithm='v2'`` tables also carry ``redundant_with`` (the decoder whose MAP path this run duplicates, e.g. LR vs RL decoding the same spikes);
-    it becomes ``redundant_with`` (str, '' when not redundant) and ``is_redundant``. ``drop_redundant=True`` removes those runs, so a duplicated path
+    it becomes ``redundant_with`` (str, '' when not redundant) and ``is_redundant``. ``drop_redundant=True`` (default) removes those runs, so a duplicated path
     counts as one decoder in every downstream concurrency count (phenotypes, sRE/dRE/tRE/qRE, context-switch gating). v1 tables have no such column
-    and are unaffected.
+    and are unaffected. ``travel_cm`` prefers v2 ``displacement_cm`` (|last−first|), else falls back to ``total_distance_traveled`` (path length).
     """
     if (spatial_df is None) or (len(spatial_df) == 0):
         return _empty_runs_df()
@@ -114,6 +114,9 @@ def runs_from_spatial_subsequences_df(spatial_df: Optional[pd.DataFrame], method
         quality = pd.to_numeric(df['track_coverage_score'], errors='coerce')
     else:
         quality = pd.Series(np.nan, index=df.index, dtype=float)
+    ## v2 coverage is span/track_length; when coverage is missing fall back to span_cm then path length:
+    if 'span_cm' in df.columns:
+        quality = quality.where(quality.notna(), pd.to_numeric(df['span_cm'], errors='coerce'))
     if 'total_distance_traveled' in df.columns:
         fallback = pd.to_numeric(df['total_distance_traveled'], errors='coerce')
         quality = quality.where(quality.notna(), fallback)
@@ -126,7 +129,13 @@ def runs_from_spatial_subsequences_df(spatial_df: Optional[pd.DataFrame], method
         out['joint_subsequence_idx'] = pd.to_numeric(df['joint_subsequence_idx'], errors='coerce')
     ## Carried for the multi-template (sRE/dRE) analysis; not used by the phenotype classifier:
     out['direction'] = pd.to_numeric(df['direction'], errors='coerce') if ('direction' in df.columns) else np.nan
-    out['travel_cm'] = pd.to_numeric(df['total_distance_traveled'], errors='coerce') if ('total_distance_traveled' in df.columns) else np.nan
+    ## v2 travel gate uses net displacement; v1 only has path length (`total_distance_traveled`):
+    if 'displacement_cm' in df.columns:
+        out['travel_cm'] = pd.to_numeric(df['displacement_cm'], errors='coerce').abs()
+    elif 'total_distance_traveled' in df.columns:
+        out['travel_cm'] = pd.to_numeric(df['total_distance_traveled'], errors='coerce')
+    else:
+        out['travel_cm'] = np.nan
     ## `SpatialSubsequenceExtraction` algorithm='v2' diagnostics (carried only; not used for gating):
     for v2_col in ('displacement_cm', 'span_cm', 'duration_s', 'linear_fit_r', 'n_decoders_in_joint_nonredundant'):
         if v2_col in df.columns:
@@ -487,10 +496,10 @@ def classify_parent_epochs_from_traj_runs(runs_df: Optional[pd.DataFrame], paren
 
 @function_attributes(short_name=None, tags=['traj', 'phenotype', 'both'], input_requires=[], output_provides=[], uses=['runs_from_spatial_subsequences_df', 'runs_from_flow_trajectories_df', 'classify_parent_epochs_from_traj_runs'], used_by=[], creation_date='2026-12-09 07:50', related_items=[])
 def classify_both_methods(spatial_df: Optional[pd.DataFrame], flow_df: Optional[pd.DataFrame], parent_epochs_df: Optional[pd.DataFrame] = None,
-                          spatial_quality_thresh: float = 0.0, flow_quality_thresh: float = 0.0, min_bins: int = 3, drop_redundant_spatial_runs: bool = False) -> Dict[str, pd.DataFrame]:
+                          spatial_quality_thresh: float = 0.0, flow_quality_thresh: float = 0.0, min_bins: int = 3, drop_redundant_spatial_runs: bool = True) -> Dict[str, pd.DataFrame]:
     """Classify parent PBEs independently for spatial_pli and flow substrates.
 
-    ``drop_redundant_spatial_runs``: with an ``algorithm='v2'`` spatial table, ignore runs flagged ``redundant_with`` (see ``runs_from_spatial_subsequences_df``).
+    ``drop_redundant_spatial_runs`` (default True): with an ``algorithm='v2'`` spatial table, ignore runs flagged ``redundant_with`` (see ``runs_from_spatial_subsequences_df``).
 
     Returns:
         ``{'spatial_pli': phenotypes_df, 'flow': phenotypes_df}``
@@ -1493,10 +1502,10 @@ def compute_multi_template_replay(runs_df: Optional[pd.DataFrame], parent_epochs
 def compute_multi_template_replay_both_methods(spatial_df: Optional[pd.DataFrame], flow_df: Optional[pd.DataFrame], parent_epochs_df: Optional[pd.DataFrame] = None,
                                                t_delta_df: Optional[pd.DataFrame] = None, group_durations_df: Optional[pd.DataFrame] = None,
                                                chance_runs_by_method: Optional[Dict[str, pd.DataFrame]] = None, spatial_quality_thresh: float = 0.0,
-                                               flow_quality_thresh: float = 0.0, drop_redundant_spatial_runs: bool = False, **kwargs) -> Dict[str, MultiTemplateReplayResult]:
+                                               flow_quality_thresh: float = 0.0, drop_redundant_spatial_runs: bool = True, **kwargs) -> Dict[str, MultiTemplateReplayResult]:
     """``compute_multi_template_replay`` on both substrates. ``chance_runs_by_method`` maps ``spatial_pli`` / ``flow`` to *normalized* shuffled runs. Returns ``{method: result}``.
 
-    ``drop_redundant_spatial_runs``: with an ``algorithm='v2'`` spatial table, ignore runs flagged ``redundant_with`` (a duplicated LR/RL path then counts once, not as a dRE).
+    ``drop_redundant_spatial_runs`` (default True): with an ``algorithm='v2'`` spatial table, ignore runs flagged ``redundant_with`` (a duplicated LR/RL path then counts once, not as a dRE). Pass False to keep the pre-V2 all-decoder count.
     """
     chance_runs_by_method = chance_runs_by_method or {}
     out: Dict[str, MultiTemplateReplayResult] = {}
@@ -2319,10 +2328,10 @@ class ContextSwitchGrammar:
     @function_attributes(short_name=None, tags=['context', 'grammar', 'session', 'csv'], input_requires=[], output_provides=[], uses=['cls.fit_session_thresholds', 'cls.classify_epoch', 'cls.gate_with_traj_runs', 'qualify_traj_runs', 'runs_from_spatial_subsequences_df', 'runs_from_flow_trajectories_df'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-10 14:20', related_items=['merge_pbe_traj_phenotypes_onto_fat_df'])
     def compute_session(cls, per_event_context_marginals: Sequence[Optional[np.ndarray]], parent_epochs_df: Optional[pd.DataFrame], decoder_names: Sequence[str], spatial_df: Optional[pd.DataFrame] = None, flow_df: Optional[pd.DataFrame] = None, session_name: Optional[str] = None,
                         one_d_n_t_by_epoch: Optional[Sequence[Optional[int]]] = None, quality_thresh: float = 0.0, min_bins: int = 3, traj_min_frac: float = 0.5, fit_kwargs: Optional[Dict[str, Any]] = None,
-                        drop_redundant_spatial_runs: bool = False, **grammar_kwargs) -> Dict[str, Any]:
+                        drop_redundant_spatial_runs: bool = True, **grammar_kwargs) -> Dict[str, Any]:
         """Fit thresholds, classify every parent PBE, gate with spatial_pli / flow runs, and summarize marginal-vs-1D concurrency agreement.
 
-        ``spatial_df`` may be a v1 or an ``algorithm='v2'`` table; ``drop_redundant_spatial_runs`` ignores v2 runs flagged ``redundant_with``.
+        ``spatial_df`` may be a v1 or an ``algorithm='v2'`` table; ``drop_redundant_spatial_runs`` (default True) ignores v2 runs flagged ``redundant_with``.
 
         ``per_event_context_marginals[i]`` is the (4, T) marginal of parent PBE ``i`` (rows in ``decoder_names`` order); ``parent_epochs_df``
         rows (``start`` / ``stop``) align with it. When ``one_d_n_t_by_epoch[i]`` differs from T, the marginal is truncated to the shorter

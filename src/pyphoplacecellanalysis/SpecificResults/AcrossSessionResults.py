@@ -5830,10 +5830,10 @@ class AcrossSessionHelpers:
 
     @function_attributes(short_name=None, tags=['load', 'spatial_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_spatial_subsequences_filename'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
     @classmethod
-    def load_spatial_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True, algorithm: str = 'v1') -> Tuple[pd.DataFrame, pd.DataFrame]:
-        """Discover/load most-recent `spatial_subsequences_df` CSVs; prefer `preferred_tbin` per session.
+    def load_spatial_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True, algorithm: str = 'v2') -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Discover/load most-recent spatial-subsequence CSVs; prefer `preferred_tbin` per session.
 
-        ``algorithm='v2'`` loads the `(spatial_subsequences_v2_df)` exports instead (``SpatialSubsequenceExtraction`` v2 columns).
+        Default ``algorithm='v2'`` loads ``(spatial_subsequences_v2_df)`` exports (``SpatialSubsequenceExtraction`` v2 columns). Pass ``algorithm='v1'`` for the older ``(spatial_subsequences_df)`` CSVs.
 
         Returns:
             (all_sessions_spatial_subsequences_df, selected_files_df)

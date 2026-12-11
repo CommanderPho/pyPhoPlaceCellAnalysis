@@ -3722,16 +3722,20 @@ class SpatialSubsequenceExtraction:
 
     @classmethod
     def choose_example_epoch_idx(cls, spatial_df: pd.DataFrame, override_epoch_idx: Optional[int] = None) -> Optional[int]:
-        """First epoch with at least two joint subsequences and one concurrent decoder pair, else the first epoch that has any row."""
+        """First epoch with at least two joint subsequences and one concurrent decoder pair, else the first epoch that has any row.
+
+        Prefers ``n_decoders_in_joint_nonredundant`` (v2) when present so LR/RL duplicate paths are not treated as concurrent.
+        """
         if override_epoch_idx is not None:
             return int(override_epoch_idx)
         if (spatial_df is None) or (len(spatial_df) < 1) or ('epoch_idx' not in spatial_df.columns):
             return None
+        concurrent_col: str = 'n_decoders_in_joint_nonredundant' if ('n_decoders_in_joint_nonredundant' in spatial_df.columns) else 'n_decoders_in_joint'
         for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True):
             n_joint = int(epoch_df['joint_subsequence_idx'].nunique()) if ('joint_subsequence_idx' in epoch_df.columns) else 0
             n_concurrent = 0
-            if 'n_decoders_in_joint' in epoch_df.columns:
-                n_concurrent = int(np.sum(pd.to_numeric(epoch_df['n_decoders_in_joint'], errors='coerce').to_numpy(dtype=float) > 1.0))
+            if concurrent_col in epoch_df.columns:
+                n_concurrent = int(np.sum(pd.to_numeric(epoch_df[concurrent_col], errors='coerce').to_numpy(dtype=float) > 1.0))
             if (n_joint >= 2) and (n_concurrent > 0):
                 return int(epoch_idx)
         ## END for epoch_idx, epoch_df in spatial_df.groupby('epoch_idx', sort=True)...

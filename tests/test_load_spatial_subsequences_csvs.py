@@ -71,7 +71,7 @@ class TestLoadSpatialSubsequencesCsvs(unittest.TestCase):
             path_050 = _write_spatial_csv(tmp_path, session=session, tbin='0.050', export_date='2026-12-08', n_rows=3)
             self.assertTrue(path_025.exists() and path_050.exists())
 
-            all_df, selected_files_df = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory=tmp_path, preferred_tbin=0.025, cuttoff_date=None, debug_print=False)
+            all_df, selected_files_df = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory=tmp_path, preferred_tbin=0.025, cuttoff_date=None, debug_print=False, algorithm='v1')
             self.assertEqual(len(selected_files_df), 1)
             self.assertTrue(np.isclose(float(selected_files_df.iloc[0]['decoding_time_bin_size']), 0.025))
             self.assertEqual(len(all_df), 2)
@@ -88,13 +88,13 @@ class TestLoadSpatialSubsequencesCsvs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             _write_spatial_csv(tmp_path, session=session, tbin='0.025', export_date='2026-11-01', n_rows=1)
-            all_df, selected_files_df = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory=tmp_path, preferred_tbin=0.025, cuttoff_date=datetime(2026, 12, 1), debug_print=False)
+            all_df, selected_files_df = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory=tmp_path, preferred_tbin=0.025, cuttoff_date=datetime(2026, 12, 1), debug_print=False, algorithm='v1')
             self.assertEqual(len(all_df), 0)
             self.assertEqual(len(selected_files_df), 0)
 
             empty_dir = tmp_path.joinpath('empty_collected')
             empty_dir.mkdir()
-            all_df2, selected2 = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory=empty_dir, preferred_tbin=0.025, debug_print=False)
+            all_df2, selected2 = AcrossSessionHelpers.load_spatial_subsequences_csvs(collected_outputs_directory=empty_dir, preferred_tbin=0.025, debug_print=False, algorithm='v1')
             self.assertEqual(len(all_df2), 0)
             self.assertEqual(len(selected2), 0)
 

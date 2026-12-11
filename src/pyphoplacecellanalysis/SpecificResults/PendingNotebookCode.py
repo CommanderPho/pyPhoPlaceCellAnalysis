@@ -8715,10 +8715,13 @@ class SpatialSubsequencePosthocExplorer:
         if len(out_df) < 1:
             return out_df
         if 'n_decoders_in_joint' in out_df.columns:
-            out_df['is_concurrent'] = pd.to_numeric(out_df['n_decoders_in_joint'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+            out_df['is_concurrent_all'] = pd.to_numeric(out_df['n_decoders_in_joint'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+            out_df['is_concurrent'] = out_df['is_concurrent_all']
         ## `algorithm='v2'` tables: concurrency without decoders that duplicate another member's MAP path (`redundant_with`):
         if 'n_decoders_in_joint_nonredundant' in out_df.columns:
             out_df['is_concurrent_nonredundant'] = pd.to_numeric(out_df['n_decoders_in_joint_nonredundant'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+            ## Primary `is_concurrent` on v2 tables = non-redundant (LR/RL duplicates do not count); `is_concurrent_all` keeps the all-decoder diagnostic:
+            out_df['is_concurrent'] = out_df['is_concurrent_nonredundant']
         if 'redundant_with' in out_df.columns:
             redundant_with = out_df['redundant_with'].astype(object).where(out_df['redundant_with'].notna(), '').astype(str).str.strip()
             out_df['is_redundant'] = redundant_with.str.len().gt(0) & (~redundant_with.str.lower().isin(('nan', 'none')))
@@ -9289,22 +9292,25 @@ class SpatialSubsequencePosthocExplorer:
         _spatial_plot_df = spatial_df.copy()
         _session_options = sorted(_spatial_plot_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _spatial_plot_df.columns) else []
         session_select = widgets.SelectMultiple(options=_session_options, value=tuple(_session_options), description='sessions', layout=widgets.Layout(width='70%', height='120px'))
-        concurrent_only = widgets.Checkbox(value=False, description='is_concurrent only (n_decoders_in_joint>1)')
-        hide_redundant = widgets.Checkbox(value=False, description='hide v2 redundant runs (redundant_with)', disabled=('is_redundant' not in _spatial_plot_df.columns))
+        _has_nonred_conc: bool = ('is_concurrent_nonredundant' in _spatial_plot_df.columns)
+        concurrent_only = widgets.Checkbox(value=False, description=('is_concurrent_nonredundant only' if _has_nonred_conc else 'is_concurrent only (n_decoders_in_joint>1)'))
+        hide_redundant = widgets.Checkbox(value=bool('is_redundant' in _spatial_plot_df.columns), description='hide v2 redundant runs (redundant_with)', disabled=('is_redundant' not in _spatial_plot_df.columns))
         direction_select = widgets.Dropdown(options=[('any', None), ('+1', 1), ('-1', -1)], value=None, description='direction')
         x_col_options = [c for c in ['delta_aligned_parent_start', 'parent_epoch_start', 'start_t'] if c in _spatial_plot_df.columns]
-        y_col_options = [c for c in ['track_coverage_score', 'total_distance_traveled', 'n_member_bins', 'n_decoders_in_joint', 'n_decoders_in_joint_nonredundant', 'displacement_cm', 'span_cm', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share'] if c in _spatial_plot_df.columns]
+        y_col_options = [c for c in ['track_coverage_score', 'displacement_cm', 'span_cm', 'total_distance_traveled', 'n_member_bins', 'n_decoders_in_joint_nonredundant', 'n_decoders_in_joint', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share'] if c in _spatial_plot_df.columns]
         x_col_dd = widgets.Dropdown(options=x_col_options or ['start_t'], value=(x_col_options[0] if len(x_col_options) else 'start_t'), description='x')
         y_col_dd = widgets.Dropdown(options=y_col_options or ['track_coverage_score'], value=(y_col_options[0] if len(y_col_options) else 'track_coverage_score'), description='y')
-        color_col_dd = widgets.Dropdown(options=[c for c in ['decoder_name', 'animal', 'session_name', 'direction', 'is_concurrent', 'is_concurrent_nonredundant', 'is_redundant'] if c in _spatial_plot_df.columns] or ['decoder_name'], description='color')
+        color_col_dd = widgets.Dropdown(options=[c for c in ['decoder_name', 'animal', 'session_name', 'direction', 'is_concurrent', 'is_concurrent_nonredundant', 'is_concurrent_all', 'is_redundant'] if c in _spatial_plot_df.columns] or ['decoder_name'], description='color')
         plot_out = widgets.Output()
 
         def _apply_spatial_filters(_change=None):
             df = _spatial_plot_df.copy()
             if ('session_name' in df.columns) and (len(session_select.value) > 0):
                 df = df[df['session_name'].astype(str).isin(list(session_select.value))]
-            if bool(concurrent_only.value) and ('is_concurrent' in df.columns):
-                df = df[df['is_concurrent'].astype(bool)]
+            if bool(concurrent_only.value):
+                conc_col = 'is_concurrent_nonredundant' if ('is_concurrent_nonredundant' in df.columns) else 'is_concurrent'
+                if conc_col in df.columns:
+                    df = df[df[conc_col].astype(bool)]
             if bool(hide_redundant.value) and ('is_redundant' in df.columns):
                 df = df[~df['is_redundant'].astype(bool)]
             if (direction_select.value is not None) and ('direction' in df.columns):
