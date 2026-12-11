@@ -8716,6 +8716,12 @@ class SpatialSubsequencePosthocExplorer:
             return out_df
         if 'n_decoders_in_joint' in out_df.columns:
             out_df['is_concurrent'] = pd.to_numeric(out_df['n_decoders_in_joint'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+        ## `algorithm='v2'` tables: concurrency without decoders that duplicate another member's MAP path (`redundant_with`):
+        if 'n_decoders_in_joint_nonredundant' in out_df.columns:
+            out_df['is_concurrent_nonredundant'] = pd.to_numeric(out_df['n_decoders_in_joint_nonredundant'], errors='coerce').fillna(0).to_numpy(dtype=float) > 1.0
+        if 'redundant_with' in out_df.columns:
+            redundant_with = out_df['redundant_with'].astype(object).where(out_df['redundant_with'].notna(), '').astype(str).str.strip()
+            out_df['is_redundant'] = redundant_with.str.len().gt(0) & (~redundant_with.str.lower().isin(('nan', 'none')))
         if ('start_t' in out_df.columns) and ('end_t' in out_df.columns):
             out_df['duration'] = pd.to_numeric(out_df['end_t'], errors='coerce') - pd.to_numeric(out_df['start_t'], errors='coerce')
         if 'session_name' in out_df.columns:
@@ -8771,7 +8777,8 @@ class SpatialSubsequencePosthocExplorer:
         preferred = [
             'epoch_idx', 'delta_aligned_parent_start', 'delta_aligned_start_t', 'delta_aligned_end_t',
             'parent_epoch_start', 'parent_epoch_stop', 't_delta', 'joint_subsequence_idx', 'decoder_name', 'direction',
-            'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_decoders_in_joint', 'total_distance_traveled', 'track_coverage_score',
+            'start_t', 'end_t', 'start_bin', 'end_bin', 'n_member_bins', 'n_decoders_in_joint', 'n_decoders_in_joint_nonredundant', 'redundant_with', 'total_distance_traveled', 'track_coverage_score',
+            'displacement_cm', 'span_cm', 'duration_s', 'linear_fit_r',
         ]
         front = [c for c in preferred if c in out_df.columns]
         rest = [c for c in out_df.columns if c not in front]
@@ -8781,25 +8788,46 @@ class SpatialSubsequencePosthocExplorer:
     @classmethod
     @function_attributes(short_name=None, tags=['plot', 'spatial', 'summary'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
     def plot_session_summaries(cls, spatial_df: pd.DataFrame, title_prefix: str = 'Spatial subsequences'):
-        """Histograms of concurrency, distance, coverage, and joint count per parent PBE. Returns ``(fig, axes)``."""
+        """Histograms of concurrency, distance, coverage, and joint count per parent PBE. Returns ``(fig, axes)``.
+
+        ``algorithm='v2'`` tables (with ``displacement_cm``) get a 2x3 grid: the concurrency panel also outlines ``n_decoders_in_joint_nonredundant``,
+        and two extra panels show ``displacement_cm`` and ``|linear_fit_r|``. v2's ``total_distance_traveled`` is the member-bin path length.
+        """
         import matplotlib.pyplot as plt
 
         df = cls.enrich_spatial_df(spatial_df)
-        fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.0), constrained_layout=True)
-        ax_conc, ax_dist, ax_cov, ax_joint = axes.ravel()
+        is_v2_table: bool = ('displacement_cm' in df.columns)
+        if is_v2_table:
+            fig, axes = plt.subplots(2, 3, figsize=(15.0, 7.0), constrained_layout=True)
+            ax_conc, ax_dist, ax_disp, ax_cov, ax_joint, ax_fit = axes.ravel()
+        else:
+            fig, axes = plt.subplots(2, 2, figsize=(10.5, 7.0), constrained_layout=True)
+            ax_conc, ax_dist, ax_cov, ax_joint = axes.ravel()
         if len(df) < 1:
             fig.suptitle(f'{title_prefix}: empty dataframe')
             return fig, axes
 
         if 'n_decoders_in_joint' in df.columns:
-            ax_conc.hist(pd.to_numeric(df['n_decoders_in_joint'], errors='coerce').dropna().to_numpy(dtype=float), bins=np.arange(0.5, 5.5, 1.0), color='C0', edgecolor='white')
+            ax_conc.hist(pd.to_numeric(df['n_decoders_in_joint'], errors='coerce').dropna().to_numpy(dtype=float), bins=np.arange(0.5, 5.5, 1.0), color='C0', edgecolor='white', label='all decoders')
+        if 'n_decoders_in_joint_nonredundant' in df.columns:
+            ax_conc.hist(pd.to_numeric(df['n_decoders_in_joint_nonredundant'], errors='coerce').dropna().to_numpy(dtype=float), bins=np.arange(0.5, 5.5, 1.0), histtype='step', color='k', linewidth=1.5, label='non-redundant')
+            ax_conc.legend(fontsize=8, frameon=False)
         ax_conc.set_title('n_decoders_in_joint')
-        ax_conc.set_xlabel('decoders in joint window')
+        ax_conc.set_xlabel('decoders in joint window (per decoder-row)')
 
         if 'total_distance_traveled' in df.columns:
             ax_dist.hist(pd.to_numeric(df['total_distance_traveled'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C1', edgecolor='white')
-        ax_dist.set_title('total_distance_traveled')
+        ax_dist.set_title('total_distance_traveled' + (' (path length)' if is_v2_table else ''))
         ax_dist.set_xlabel('cm')
+
+        if is_v2_table:
+            ax_disp.hist(pd.to_numeric(df['displacement_cm'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C4', edgecolor='white')
+            ax_disp.set_title('displacement_cm (|last - first|)')
+            ax_disp.set_xlabel('cm')
+            if 'linear_fit_r' in df.columns:
+                ax_fit.hist(np.abs(pd.to_numeric(df['linear_fit_r'], errors='coerce').dropna().to_numpy(dtype=float)), bins=np.linspace(0.0, 1.0, 21), color='C5', edgecolor='white')
+            ax_fit.set_title('|linear_fit_r|')
+            ax_fit.set_xlabel('|r| of MAP vs time')
 
         if 'track_coverage_score' in df.columns:
             ax_cov.hist(pd.to_numeric(df['track_coverage_score'], errors='coerce').dropna().to_numpy(dtype=float), bins=40, color='C2', edgecolor='white')
@@ -9262,12 +9290,13 @@ class SpatialSubsequencePosthocExplorer:
         _session_options = sorted(_spatial_plot_df['session_name'].astype(str).unique().tolist()) if ('session_name' in _spatial_plot_df.columns) else []
         session_select = widgets.SelectMultiple(options=_session_options, value=tuple(_session_options), description='sessions', layout=widgets.Layout(width='70%', height='120px'))
         concurrent_only = widgets.Checkbox(value=False, description='is_concurrent only (n_decoders_in_joint>1)')
+        hide_redundant = widgets.Checkbox(value=False, description='hide v2 redundant runs (redundant_with)', disabled=('is_redundant' not in _spatial_plot_df.columns))
         direction_select = widgets.Dropdown(options=[('any', None), ('+1', 1), ('-1', -1)], value=None, description='direction')
         x_col_options = [c for c in ['delta_aligned_parent_start', 'parent_epoch_start', 'start_t'] if c in _spatial_plot_df.columns]
-        y_col_options = [c for c in ['track_coverage_score', 'total_distance_traveled', 'n_member_bins', 'n_decoders_in_joint'] if c in _spatial_plot_df.columns]
+        y_col_options = [c for c in ['track_coverage_score', 'total_distance_traveled', 'n_member_bins', 'n_decoders_in_joint', 'n_decoders_in_joint_nonredundant', 'displacement_cm', 'span_cm', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share'] if c in _spatial_plot_df.columns]
         x_col_dd = widgets.Dropdown(options=x_col_options or ['start_t'], value=(x_col_options[0] if len(x_col_options) else 'start_t'), description='x')
         y_col_dd = widgets.Dropdown(options=y_col_options or ['track_coverage_score'], value=(y_col_options[0] if len(y_col_options) else 'track_coverage_score'), description='y')
-        color_col_dd = widgets.Dropdown(options=[c for c in ['decoder_name', 'animal', 'session_name', 'direction', 'is_concurrent'] if c in _spatial_plot_df.columns] or ['decoder_name'], description='color')
+        color_col_dd = widgets.Dropdown(options=[c for c in ['decoder_name', 'animal', 'session_name', 'direction', 'is_concurrent', 'is_concurrent_nonredundant', 'is_redundant'] if c in _spatial_plot_df.columns] or ['decoder_name'], description='color')
         plot_out = widgets.Output()
 
         def _apply_spatial_filters(_change=None):
@@ -9276,6 +9305,8 @@ class SpatialSubsequencePosthocExplorer:
                 df = df[df['session_name'].astype(str).isin(list(session_select.value))]
             if bool(concurrent_only.value) and ('is_concurrent' in df.columns):
                 df = df[df['is_concurrent'].astype(bool)]
+            if bool(hide_redundant.value) and ('is_redundant' in df.columns):
+                df = df[~df['is_redundant'].astype(bool)]
             if (direction_select.value is not None) and ('direction' in df.columns):
                 df = df[pd.to_numeric(df['direction'], errors='coerce') == int(direction_select.value)]
             state['filtered_df'] = df
@@ -9285,17 +9316,17 @@ class SpatialSubsequencePosthocExplorer:
                 if len(df) < 1:
                     print('No rows after filters')
                     return
-                fig = px.scatter(df, x=x_col_dd.value, y=y_col_dd.value, color=color_col_dd.value, hover_data=[c for c in ['session_name', 'epoch_idx', 'joint_subsequence_idx', 'decoder_name', 'n_decoders_in_joint', 'start_t', 'end_t'] if c in df.columns], title='Spatial subsequences (post-hoc GL CSV)')
+                fig = px.scatter(df, x=x_col_dd.value, y=y_col_dd.value, color=color_col_dd.value, hover_data=[c for c in ['session_name', 'epoch_idx', 'joint_subsequence_idx', 'decoder_name', 'n_decoders_in_joint', 'n_decoders_in_joint_nonredundant', 'redundant_with', 'start_t', 'end_t'] if c in df.columns], title='Spatial subsequences (post-hoc GL CSV)')
                 fig.update_layout(height=520)
                 ipy_display(fig)
                 ipy_display(df.head(40))
         ## END def _apply_spatial_filters...
 
-        for w in (session_select, concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd):
+        for w in (session_select, concurrent_only, hide_redundant, direction_select, x_col_dd, y_col_dd, color_col_dd):
             w.observe(_apply_spatial_filters, names='value')
         ## END for w in (session_select, concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd)...
 
-        ui = widgets.VBox([widgets.HBox([concurrent_only, direction_select, x_col_dd, y_col_dd, color_col_dd]), session_select, plot_out])
+        ui = widgets.VBox([widgets.HBox([concurrent_only, hide_redundant, direction_select, x_col_dd, y_col_dd, color_col_dd]), session_select, plot_out])
         if bool(display):
             ipy_display(ui)
         _apply_spatial_filters()

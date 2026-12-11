@@ -5890,10 +5890,14 @@ class AcrossSessionHelpers:
             if len(a_df) < 1:
                 a_df = pd.DataFrame(columns=spatial_cols)
             for col_name in ('start_t', 'end_t', 'parent_epoch_start', 'parent_epoch_stop', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint', 'direction', 'epoch_idx', 'joint_subsequence_idx',
-                             'displacement_cm', 'duration_s', 'linear_fit_r', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant'):
+                             'displacement_cm', 'span_cm', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant'):
                 if col_name in a_df.columns:
                     a_df[col_name] = pd.to_numeric(a_df[col_name], errors='coerce')
             ## END for col_name in (...)...
+            if 'redundant_with' in a_df.columns:
+                a_df['redundant_with'] = a_df['redundant_with'].astype(object).where(a_df['redundant_with'].notna(), '').astype(str) ## '' is written to CSV and read back as NaN
+            if is_v2 and ('algorithm' not in a_df.columns):
+                a_df['algorithm'] = 'v2'
 
             if ('start_t' in a_df.columns) and ('end_t' in a_df.columns) and (len(a_df) > 0):
                 a_df = a_df[np.isfinite(a_df['start_t'].to_numpy(dtype=float)) & np.isfinite(a_df['end_t'].to_numpy(dtype=float)) & (a_df['end_t'] > a_df['start_t'])].copy()
