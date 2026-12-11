@@ -2682,6 +2682,19 @@ class SubsequencesPartitioningResult(ComputedResult):
 
 
 @define(slots=False, repr=False)
+class SpatialSubsequencesResult(ComputedResult):
+    """V1 and V2 spatial-subsequence tables from the in-sample ripple decodes.
+
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequencesResult
+    spatial_result: SpatialSubsequencesResult = curr_active_pipeline.global_computation_results.computed_data.get('SpatialSubsequences', None)
+    """
+    _VersionedResultMixin_version: str = "2026.12.11_0"
+
+    spatial_subsequences_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "algorithm='v1' joint spatial subsequences on the in-sample ripple decodes"})
+    spatial_subsequences_v2_df: Optional[pd.DataFrame] = serialized_field(default=None, metadata={'desc': "algorithm='v2' joint spatial subsequences on the in-sample ripple decodes"})
+
+
+@define(slots=False, repr=False)
 class HeuristicsResult(ComputedResult):
     """ Represents a rigorous test of decoding performance by splitting the lap epochs into Train/Test periods
     

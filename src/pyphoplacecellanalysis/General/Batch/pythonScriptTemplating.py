@@ -306,6 +306,7 @@ class ProcessingScriptPhases(Enum):
             'directional_decoders_decode_continuous',
             'directional_decoders_evaluate_epochs',
             'directional_decoders_epoch_heuristic_scoring',
+            'spatial_subsequence_extraction',
             'non_PBE_epochs_results',
             'generalized_specific_epochs_decoding',
         ]
@@ -326,6 +327,7 @@ class ProcessingScriptPhases(Enum):
             'directional_decoders_decode_continuous',
             'directional_decoders_evaluate_epochs',
             'directional_decoders_epoch_heuristic_scoring',
+            'spatial_subsequence_extraction',
             'extended_pf_peak_information',
             'epoch_score_shuffle_analysis',
             'non_PBE_epochs_results',
