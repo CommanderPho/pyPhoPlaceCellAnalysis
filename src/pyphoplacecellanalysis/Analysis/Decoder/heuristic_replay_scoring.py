@@ -4620,6 +4620,72 @@ class SpatialSubsequenceExtraction:
 
 
     @classmethod
+    @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'dual-cmap', 'full-timeline', 'compare', 'v2'], input_requires=[], output_provides=[], uses=['cls.save_full_timeline_dual_cmap_png', 'cls._member_bin_mask'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-10 16:45', related_items=['cls.compare_algorithm_outputs'])
+    def save_v1_v2_comparison_dual_cmap_png(cls, v1_spatial_df: Optional[pd.DataFrame], v2_spatial_df: Optional[pd.DataFrame], decoder_results: Dict[str, Any], decoder_names: List[str], out_path, comparison_row_ratio: float = 1.6, title: Optional[str] = None, **dual_cmap_kwargs) -> Optional[str]:
+        """Full-timeline dual-cmap of the v2 per-decoder runs (Blues = v2 member, Reds = remainder) plus one comparison row under the context row.
+
+        The comparison row has one band per decoder (long_LR at the bottom, as in the posterior rows). Each bin is orange = v1 only, green = v2 only, purple = both, white = neither,
+        from each table's per-decoder ``start_bin``..``end_bin`` windows. Remaining kwargs go to ``save_full_timeline_dual_cmap_png``.
+        """
+        from matplotlib.colors import to_rgb
+        from matplotlib.patches import Patch
+
+        names = [str(name) for name in decoder_names if name in decoder_results]
+        if len(names) < 1:
+            return None
+        category_colors: Dict[int, str] = {1: '#E69F00', 2: '#009E73', 3: '#7B3294'}  # 1 = v1 only, 2 = v2 only, 3 = both
+        category_labels: Dict[int, str] = {1: 'v1 only', 2: 'v2 only', 3: 'both'}
+
+        def _subfn_by_epoch(a_df: Optional[pd.DataFrame]) -> Dict[int, pd.DataFrame]:
+            if (a_df is None) or (len(a_df) < 1) or ('epoch_idx' not in a_df.columns):
+                return {}
+            return {int(epoch_idx): epoch_df for epoch_idx, epoch_df in a_df.groupby('epoch_idx', sort=True)}
+
+        v1_by_epoch = _subfn_by_epoch(v1_spatial_df)
+        v2_by_epoch = _subfn_by_epoch(v2_spatial_df)
+        empty_df = cls._empty_spatial_df()
+
+        def _subfn_draw_comparison_rows(extra_axes, ax_marg, col0, col1, included_epoch_idxs, included_epoch_col0, included_epoch_col1, is_first_chunk, is_last_chunk):
+            ax = extra_axes[0]
+            n_show = int(max(int(col1) - int(col0), 1))
+            rgb = np.ones((len(names), n_show, 3), dtype=float)
+            for epoch_idx, e_col0, e_col1 in zip(included_epoch_idxs, included_epoch_col0, included_epoch_col1):
+                lo = int(max(int(e_col0), int(col0)))
+                hi = int(min(int(e_col1), int(col1)))
+                if hi <= lo:
+                    continue
+                n_t = int(e_col1) - int(e_col0)
+                for row_i, name in enumerate(names):
+                    m1 = cls._member_bin_mask(v1_by_epoch.get(int(epoch_idx), empty_df), n_t, decoder_name=name)
+                    m2 = cls._member_bin_mask(v2_by_epoch.get(int(epoch_idx), empty_df), n_t, decoder_name=name)
+                    seg = (m1.astype(int) + (2 * m2.astype(int)))[(lo - int(e_col0)):(hi - int(e_col0))]
+                    row_view = rgb[row_i, (lo - int(col0)):(hi - int(col0))]
+                    for code, color in category_colors.items():
+                        row_view[seg == code] = to_rgb(color)
+                    ## END for code, color in category_colors.items()...
+                ## END for row_i, name in enumerate(names)...
+            ## END for epoch_idx, e_col0, e_col1 in zip(...)...
+
+            ax.imshow(rgb, origin='lower', aspect='auto', interpolation='nearest', extent=(0.0, float(n_show), 0.0, float(len(names))))
+            ax.set_xlim(0.0, float(n_show))
+            ax.set_ylim(0.0, float(len(names)))
+            for k in range(1, len(names)):
+                ax.axhline(float(k), color='black', linewidth=0.6)
+            ## END for k in range(1, len(names))...
+
+            ax.set_yticks(np.arange(len(names), dtype=float) + 0.5)
+            ax.set_yticklabels(names, fontsize=6)
+            cls._style_export_chunk_axis(ax, is_first_chunk, is_last_chunk, ylabel='v1 vs v2')
+            ax.tick_params(axis='x', which='both', bottom=False, labelbottom=False)
+            if bool(is_first_chunk):
+                ax.legend(handles=[Patch(facecolor=category_colors[k], edgecolor='black', label=category_labels[k]) for k in (1, 2, 3)], loc='lower left', bbox_to_anchor=(0.0, 1.0), fontsize=6, ncol=3, framealpha=0.9, borderaxespad=0.1)
+
+        fig_title = str(title) if (title is not None) else 'Spatial subsequences v1 vs v2 (posterior rows: Blues = v2 run, Reds = remainder; bottom row: orange = v1 only, green = v2 only, purple = both)'
+        return cls.save_full_timeline_dual_cmap_png(spatial_df=v2_spatial_df, decoder_results=decoder_results, decoder_names=list(names), out_path=out_path, per_decoder_member_mask=True, title=fig_title,
+            extra_row_ratios=[float(comparison_row_ratio)], extra_rows_draw_fn=_subfn_draw_comparison_rows, **dual_cmap_kwargs)
+
+
+    @classmethod
     @function_attributes(short_name=None, tags=['spatial', 'subsequence', 'figure', 'explainer'], input_requires=[], output_provides=[], uses=['cls.extract_spatial_subsequences', 'cls._joint_windows', 'cls._concat_posterior_blocks'], used_by=['figures_export_pbe_4decoder_pseudo2D_concat_completion_function'], creation_date='2026-12-08 00:00', related_items=[])
     def save_steps_png(cls, posterior_by_decoder: Dict[str, NDArray], x_edges_by_decoder: Dict[str, NDArray], time_bin_edges: NDArray,
     parent_epoch_start: float, parent_epoch_stop: float, epoch_idx: int, out_path,
