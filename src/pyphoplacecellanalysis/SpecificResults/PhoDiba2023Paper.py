@@ -17243,3 +17243,489 @@ def plot_map_based_context_decoder_walkthru(pseudo2D_posterior: Union[Any, NDArr
         trackid_axes=trackid_axes,
     )
     return fig, extras
+
+
+@function_attributes(short_name='plot_heuristic_v2_subsequence_schematic', tags=['figure', 'heuristic', 'v2', 'subsequence', 'schematic', 'svg', 'publication'], input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.extract_spatial_subsequences', 'PhoPublicationFigureHelper', 'savefig_svg_semantic'], used_by=[], creation_date='2026-12-11 11:20', related_items=['plot_map_based_context_decoder_walkthru'])
+def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]] = None, figsize: Tuple[float, float] = (6.5, 7.8), write_svg: bool = True, write_png: bool = False) -> Tuple[Any, Dict[str, Any]]:
+    """Publication schematic of heuristic-v2 spatial subsequence finding, one short example per decision.
+
+    Each trace is scored with ``SpatialSubsequenceExtraction.extract_spatial_subsequences(..., algorithm='v2')``
+    at the production defaults (optional spike, mass, speed, duration, displacement, and linearity gates left unset).
+    Labels are taken from that result. ``save_path=None`` returns the figure and does not write.
+    """
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+    from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
+
+    def _subfn_require(cond: bool, message: str):
+        if not bool(cond):
+            raise AssertionError(message)
+
+    def _subfn_one_hot(trace: List[float]) -> NDArray:
+        posterior = np.full((n_pos, len(trace)), 1.0 / float(n_pos))
+        for bin_i, position_cm in enumerate(trace):
+            if np.isfinite(position_cm):
+                posterior[:, bin_i] = 0.0
+                posterior[int(np.argmin(np.abs(x_centers - float(position_cm)))), bin_i] = 1.0
+        ## END for bin_i, position_cm in enumerate(trace)...
+
+        return posterior
+
+    def _subfn_extract(traces: Dict[str, List[float]]) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+        n_t = max(len(values) for values in traces.values())
+        padded = {name: (list(values) + [np.nan] * (n_t - len(values))) for name, values in traces.items()}
+        posteriors = {name: _subfn_one_hot(padded[name]) for name in padded}
+        edges = np.arange(n_t + 1, dtype=float) * dt
+        df, dbg = SpatialSubsequenceExtraction.extract_spatial_subsequences(
+            posteriors, {name: x_edges for name in posteriors}, edges, 0.0, float(n_t) * dt,
+            return_debug=True, algorithm='v2', decoder_track_length_by_decoder={name: track_len for name in posteriors},
+        )
+        return df, dbg
+
+    def _subfn_kept(df: pd.DataFrame, decoder_name: str) -> pd.DataFrame:
+        if len(df) < 1:
+            return df
+        return df.loc[df['decoder_name'].astype(str) == str(decoder_name)].sort_values(['start_bin', 'decoder_name'])
+
+    def _subfn_members(dbg: Dict[str, Any], decoder_name: str, start_bin: int) -> NDArray:
+        for run in dbg['runs']:
+            if (str(run['decoder_name']) == str(decoder_name)) and (int(run['start_bin']) == int(start_bin)):
+                return np.asarray(run['_member_bins'], dtype=int)
+        ## END for run in dbg['runs']...
+
+        raise AssertionError(f'no kept run for {decoder_name} starting at bin {int(start_bin)}')
+
+    def _subfn_series(dbg: Dict[str, Any], decoder_name: str):
+        edges = np.asarray(dbg['time_bin_edges'], dtype=float)
+        centers_t = 0.5 * (edges[:-1] + edges[1:])
+        raw = np.asarray(dbg['raw_map_by_decoder'][decoder_name], dtype=float)
+        score = np.asarray(dbg['score_by_decoder'][decoder_name], dtype=float)
+        reason = np.asarray(dbg['reason_by_decoder'][decoder_name], dtype=object)
+        return edges, centers_t, raw, score, reason
+
+    def _subfn_at(index: int) -> float:
+        _subfn_require(0 <= int(index) < n_pos, f'position index {index} is outside 0..{n_pos - 1}')
+        return float(x_centers[int(index)])
+
+    def _subfn_idx(position_cm: float) -> int:
+        return int(np.argmin(np.abs(x_centers - float(position_cm))))
+
+    # 56 bins from 37 to 253 cm (about 3.86 cm). 10.7 cm is 5% of the 214 cm long track, so two bins (~7.7 cm) stay inside the range test and a step of four bins (~15 cm) leaves it.
+    x_edges = np.linspace(37.0, 253.0, 57)
+    x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
+    n_pos = int(len(x_centers))
+    dt = 0.025
+    track_len = 214.0
+    cutoff = 0.55
+    fg = '#231F20'
+    drop_c = '#979797'
+    trace_lw = 0.9
+    decoder_color = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
+    decoder_label = {'long_LR': 'long LR', 'long_RL': 'long RL', 'short_LR': 'short LR', 'short_RL': 'short RL'}
+
+    i50 = _subfn_idx(50.0)
+    i40 = _subfn_idx(40.0)
+    # Panel A — one peaked bin and one flat bin.
+    df_peak, dbg_peak = _subfn_extract({'long_LR': [_subfn_at(_subfn_idx(120.0))]})
+    df_flat, dbg_flat = _subfn_extract({'long_LR': [np.nan]})
+    score_peak = float(dbg_peak['score_by_decoder']['long_LR'][0])
+    score_flat = float(dbg_flat['score_by_decoder']['long_LR'][0])
+    _subfn_require(score_peak >= cutoff, f'peaked bin score {score_peak:.3f} did not clear {cutoff}')
+    _subfn_require(score_flat < cutoff, f'flat bin score {score_flat:.3f} was not below {cutoff}')
+    _subfn_require(len(_subfn_kept(df_peak, 'long_LR')) == 0, 'a single peaked bin is shorter than 3 bins and is not itself a sweep')
+    _subfn_require(str(dbg_peak['reason_by_decoder']['long_LR'][0]) != 'pli', 'peaked bin was dropped as not position-like')
+    _subfn_require(str(dbg_flat['reason_by_decoder']['long_LR'][0]) == 'pli', f'flat bin reason was {dbg_flat["reason_by_decoder"]["long_LR"][0]}')
+
+    # Panel B — bridge, flicker, jump, dwell. Indices are on the bin grid so the steps are exact.
+    # Time bins 0–2, a 2-bin hole, bins 5–7, a 3-bin hole, bins 11–13. Positions step ~15 cm so neither hole is a jump.
+    gap_time_bins = [0, 1, 2, 5, 6, 7, 11, 12, 13]
+    gap_trace = [np.nan] * 14
+    for slot, time_bin in enumerate(gap_time_bins):
+        gap_trace[time_bin] = _subfn_at(i40 + 4 * slot)
+    ## END for slot, time_bin in enumerate(gap_time_bins)...
+    df_gap, dbg_gap = _subfn_extract({'long_LR': gap_trace})
+    kept_gap = _subfn_kept(df_gap, 'long_LR')
+    reason_gap = np.asarray(dbg_gap['reason_by_decoder']['long_LR'], dtype=object)
+    _subfn_require(len(kept_gap) == 2, f'bridge/split example kept {len(kept_gap)} runs\n{kept_gap.to_string() if len(kept_gap) else df_gap.to_string()}')
+    _subfn_require(int(kept_gap.iloc[0]['start_bin']) == 0 and int(kept_gap.iloc[0]['end_bin']) == 7, f'short hole was not kept inside the first sweep\n{kept_gap.to_string()}')
+    _subfn_require(int(kept_gap.iloc[1]['start_bin']) == 11, f'3-bin hole did not start a new sweep\n{kept_gap.to_string()}')
+    _subfn_require(reason_gap[3] == 'intr' and reason_gap[4] == 'intr', f'bridged bins reasons {reason_gap[3]}, {reason_gap[4]}')
+    _subfn_require(all(reason_gap[b] == 'pli' for b in (8, 9, 10)), f'long hole reasons {reason_gap[8:11].tolist()}')
+
+    flick_idx = [3, 6, 9, 12, 40, 15, 18, 21]  # ramp, one far bin, ramp continues (docstring flicker, on this grid)
+    df_flick, dbg_flick = _subfn_extract({'long_LR': [_subfn_at(i) for i in flick_idx]})
+    kept_flick = _subfn_kept(df_flick, 'long_LR')
+    members_flick = _subfn_members(dbg_flick, 'long_LR', int(kept_flick.iloc[0]['start_bin'])) if len(kept_flick) else np.asarray([], dtype=int)
+    _subfn_require(len(kept_flick) == 1, f'flicker example kept {len(kept_flick)} runs\n{df_flick.to_string()}')
+    _subfn_require(int(kept_flick.iloc[0]['start_bin']) == 0 and int(kept_flick.iloc[0]['end_bin']) == 7, f'flicker sweep did not span the outlier\n{kept_flick.to_string()}')
+    _subfn_require(4 not in set(members_flick.tolist()), 'off-path bin was kept in the sweep')
+
+    i_jump = _subfn_idx(45.0)
+    jump_idx = [i_jump + 4 * k for k in range(4)] + [i_jump + 12 + 18 + 4 * k for k in range(4)]  # ~15 cm steps, then ~69 cm
+    df_jump, dbg_jump = _subfn_extract({'long_LR': [_subfn_at(i) for i in jump_idx]})
+    kept_jump = _subfn_kept(df_jump, 'long_LR')
+    _subfn_require(len(kept_jump) == 2, f'jump example kept {len(kept_jump)} runs\n{df_jump.to_string()}')
+    _subfn_require(len(dbg_jump['jump_splits_by_decoder']['long_LR']) >= 1, 'jump example recorded no split')
+    _subfn_require(int(kept_jump.iloc[1]['start_bin']) > int(kept_jump.iloc[0]['end_bin']), 'jump pieces were not separated')
+
+    i_stat = _subfn_idx(50.0)
+    stat_step = 5  # ~19 cm, outside 10.7 cm, so the dwell does not swallow the rises
+    stat_trace = [_subfn_at(i_stat + stat_step * k) for k in range(3)] + [_subfn_at(i_stat + stat_step * 3)] * 6 + [_subfn_at(i_stat + stat_step * k) for k in (4, 5, 6)]
+    df_stat, dbg_stat = _subfn_extract({'long_LR': stat_trace})
+    kept_stat = _subfn_kept(df_stat, 'long_LR')
+    reason_stat = np.asarray(dbg_stat['reason_by_decoder']['long_LR'], dtype=object)
+    _subfn_require(len(kept_stat) == 2, f'dwell example kept {len(kept_stat)} runs\n{df_stat.to_string()}')
+    _subfn_require(all(reason_stat[b] == 'stat' for b in range(3, 9)), f'dwell reasons {reason_stat[3:9].tolist()}')
+    _subfn_require(int(kept_stat.iloc[0]['end_bin']) == 2 and int(kept_stat.iloc[1]['start_bin']) == 9, f'dwell did not separate the two rises\n{kept_stat.to_string()}')
+
+    # Panel C — up through the furthest point; the return starts on the next bin. Two-bin steps are ~7.7 cm, so the first return bin is inside 10.7 cm and the one after that is not.
+    rev_idx = [3, 5, 7, 9, 11, 13, 15, 13, 11, 9, 7]
+    df_rev, dbg_rev = _subfn_extract({'long_LR': [_subfn_at(i) for i in rev_idx]})
+    kept_rev = _subfn_kept(df_rev, 'long_LR')
+    _subfn_require(len(kept_rev) == 2, f'reversal kept {len(kept_rev)} runs\n{df_rev.to_string()}')
+    _subfn_require(int(kept_rev.iloc[0]['direction']) == 1 and int(kept_rev.iloc[1]['direction']) == -1, f'reversal directions {kept_rev["direction"].tolist()}')
+    _subfn_require(int(kept_rev.iloc[1]['start_bin']) == int(kept_rev.iloc[0]['end_bin']) + 1, f'return did not start on the bin after the furthest point\n{kept_rev.to_string()}')
+    raw_rev = np.asarray(dbg_rev['raw_map_by_decoder']['long_LR'], dtype=float)
+    _subfn_require(float(raw_rev[int(kept_rev.iloc[0]['end_bin'])]) == float(np.max(raw_rev[:int(kept_rev.iloc[0]['end_bin']) + 1])), 'up sweep did not end on its furthest point')
+
+    # Panel D — too few bins; a 4-bin wiggle (longer than 0.10 s would be removed as a dwell before the range test); a sweep that leaves 10.7 cm.
+    i_short = _subfn_idx(40.0)
+    df_short, dbg_short = _subfn_extract({'long_LR': [_subfn_at(i_short), _subfn_at(i_short + 8)]})
+    reason_short = np.asarray(dbg_short['reason_by_decoder']['long_LR'], dtype=object)
+    _subfn_require(len(_subfn_kept(df_short, 'long_LR')) == 0, f'short pair was kept\n{df_short.to_string()}')
+    _subfn_require(set(reason_short.tolist()) == {'short'}, f'short pair reasons {reason_short.tolist()}')
+
+    i_zig = _subfn_idx(100.0)
+    zig_trace = [_subfn_at(i_zig), _subfn_at(i_zig + 2), _subfn_at(i_zig), _subfn_at(i_zig + 2)]
+    df_zig, dbg_zig = _subfn_extract({'long_LR': zig_trace})
+    raw_zig = np.asarray(dbg_zig['raw_map_by_decoder']['long_LR'], dtype=float)
+    reason_zig = np.asarray(dbg_zig['reason_by_decoder']['long_LR'], dtype=object)
+    zig_span = float(np.nanmax(raw_zig) - np.nanmin(raw_zig))
+    zig_path = float(np.sum(np.abs(np.diff(raw_zig))))
+    _subfn_require(len(_subfn_kept(df_zig, 'long_LR')) == 0, f'wiggle was kept\n{df_zig.to_string()}')
+    _subfn_require(set(reason_zig.tolist()) == {'trv'}, f'wiggle reasons {reason_zig.tolist()} (span {zig_span:.2f} cm)')
+    _subfn_require(zig_span <= 10.7 and zig_path > zig_span, f'wiggle path {zig_path:.2f} cm, range {zig_span:.2f} cm')
+
+    kept_idx = [_subfn_idx(40.0) + 4 * k for k in range(5)]
+    df_keep, dbg_keep = _subfn_extract({'long_LR': [_subfn_at(i) for i in kept_idx]})
+    kept_keep = _subfn_kept(df_keep, 'long_LR')
+    _subfn_require(len(kept_keep) == 1, f'kept sweep example returned {len(kept_keep)} runs\n{df_keep.to_string()}')
+    _subfn_require(int(kept_keep.iloc[0]['n_member_bins']) >= 3 and float(kept_keep.iloc[0]['span_cm']) > 10.7, f'kept sweep failed the range rule\n{kept_keep.to_string()}')
+
+    # Panel E — clique (a sweep joins only when it overlaps every member) and a copied path counted once.
+    long_idx = [i50 + 2 * k for k in range(15)]
+    i_hi = _subfn_idx(210.0)
+    i_rl = _subfn_idx(230.0)
+    clique_traces = {
+        'long_LR': [_subfn_at(i) for i in long_idx],
+        'short_LR': [_subfn_at(i_hi - 2 * k) for k in range(6)] + [np.nan] * 9,
+        'short_RL': [np.nan] * 9 + [_subfn_at(i_rl - 2 * k) for k in range(6)],
+    }
+    df_clique, dbg_clique = _subfn_extract(clique_traces)
+    row_long = _subfn_kept(df_clique, 'long_LR')
+    row_slr = _subfn_kept(df_clique, 'short_LR')
+    row_srl = _subfn_kept(df_clique, 'short_RL')
+    _subfn_require(len(row_long) == 1 and len(row_slr) == 1 and len(row_srl) == 1, f'clique example runs\n{df_clique.to_string()}')
+    _subfn_require(int(row_long.iloc[0]['joint_subsequence_idx']) == int(row_slr.iloc[0]['joint_subsequence_idx']), 'short LR did not join long LR')
+    _subfn_require(int(row_srl.iloc[0]['joint_subsequence_idx']) != int(row_long.iloc[0]['joint_subsequence_idx']), 'short RL was chained into long LR')
+    _subfn_require(int(row_long.iloc[0]['n_decoders_in_joint']) == 2 and int(row_long.iloc[0]['n_decoders_in_joint_nonredundant']) == 2, f'event 1 counts\n{row_long.to_string()}')
+    _subfn_require(int(row_srl.iloc[0]['n_decoders_in_joint']) == 1, f'event 2 counts\n{row_srl.to_string()}')
+    clique_gap = int(row_srl.iloc[0]['start_bin']) - int(row_slr.iloc[0]['end_bin']) - 1
+    _subfn_require(clique_gap > 2, f'gap between short LR and short RL was {clique_gap} bins')
+    _subfn_require(int(row_srl.iloc[0]['start_bin']) <= int(row_long.iloc[0]['end_bin']), 'short RL does not overlap long LR, so the separate-event lesson is vacuous')
+
+    i_copy = _subfn_idx(50.0)
+    copy_idx = [i_copy + 4 * k for k in range(7)]
+    i_far = _subfn_idx(220.0)
+    df_copy, dbg_copy = _subfn_extract({
+        'long_LR': [_subfn_at(i) for i in copy_idx],
+        'long_RL': [_subfn_at(i + 2) for i in copy_idx],  # ~7.7 cm beside long LR, inside 10.7 cm
+        'short_LR': [_subfn_at(i_far - 2 * k) for k in range(7)],
+    })
+    copy_rl = _subfn_kept(df_copy, 'long_RL')
+    copy_slr = _subfn_kept(df_copy, 'short_LR')
+    _subfn_require(len(df_copy) == 3, f'copy example rows\n{df_copy.to_string()}')
+    _subfn_require(int(df_copy['joint_subsequence_idx'].nunique()) == 1, 'copied-path traces were not one event')
+    _subfn_require(int(df_copy['n_decoders_in_joint'].iloc[0]) == 3 and int(df_copy['n_decoders_in_joint_nonredundant'].iloc[0]) == 2, f'copy counts\n{df_copy.to_string()}')
+    _subfn_require(str(copy_rl.iloc[0]['redundant_with']) == 'long_LR', f'long RL redundant_with={copy_rl.iloc[0]["redundant_with"]}')
+    _subfn_require(str(copy_slr.iloc[0]['redundant_with']) in ('', 'nan', 'None'), f'short LR was marked redundant with {copy_slr.iloc[0]["redundant_with"]}')
+
+    pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
+    title_fs = float(pub_style.title_font_size)
+    axis_fs = float(pub_style.axis_labelsize)
+    _prev_rc = mpl.rcParams.copy()
+    svg_path = None
+    png_path = None
+    fig = None
+    try:
+        mpl.rcParams.update(pub_style.mpl_rc)
+        mpl.rcParams.update({'font.family': 'Arial', 'savefig.transparent': True, 'axes.unicode_minus': False})
+        fig = plt.figure(figsize=figsize, dpi=220, facecolor='white')
+        fig.patch.set_facecolor('white')
+
+        def _subfn_style_ax(ax, x_kind: str = 'time', y_kind: str = 'position'):
+            pub_style.apply_to_axes(ax)
+            ax.set_facecolor('white')
+            ax.tick_params(axis='both', colors=fg, labelcolor=fg)
+            for spine_name in ('left', 'bottom'):
+                ax.spines[spine_name].set_color(fg)
+            ## END for spine_name in ('left', 'bottom')...
+
+            if x_kind == 'time':
+                ax.xaxis.set_major_formatter(mpl.ticker.FormatStrFormatter('%.2f'))
+                ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=3, min_n_ticks=2))
+            elif x_kind == 'probability':
+                ax.xaxis.set_major_formatter(mpl.ticker.FormatStrFormatter('%.1f'))
+                ax.set_xlim(-0.04, 1.06)
+                ax.set_xticks([0.0, 0.5, 1.0])
+            if y_kind == 'position':
+                ax.yaxis.set_major_formatter(mpl.ticker.FormatStrFormatter('%.0f'))
+                ax.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=4, min_n_ticks=2))
+            ## END if y_kind == 'position'...
+
+        def _subfn_xlabel(ax, text: str, size: float):
+            ax.set_xlabel(text, fontsize=size, color=fg, labelpad=1.5, fontfamily='Arial')
+
+        def _subfn_ylabel(ax, text: str):
+            ax.set_ylabel(text, fontsize=axis_fs, color=fg, labelpad=2, fontfamily='Arial')
+
+        def _subfn_callout(ax, text: str):
+            ax.text(0.03, 0.96, text, transform=ax.transAxes, fontsize=5, color=fg, ha='left', va='top', fontfamily='Arial', zorder=6)
+
+        def _subfn_compact_yticks(ax):
+            ax.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=3, min_n_ticks=2))
+            ax.tick_params(axis='y', pad=1)
+
+        def _subfn_header(letter: str, text: str, title_y: float):
+            fig.text(0.006, title_y, letter, fontsize=10, fontweight='bold', color=fg, ha='left', va='center', fontfamily='Arial')
+            fig.text(0.030, title_y, text, fontsize=title_fs, color=fg, ha='left', va='center', fontfamily='Arial')
+
+        def _subfn_col_axes(bottom: float, height: float, col: int, n_cols: int, gap: float = 0.045, left: float = 0.115, right: float = 0.985):
+            span = right - left
+            width = (span - gap * (n_cols - 1)) / float(n_cols)
+            return fig.add_axes([left + col * (width + gap), bottom, width, height])
+
+        def _subfn_xlim(ax, edges: NDArray, right_pad: float = 0.018):
+            ax.set_xlim(float(edges[0]) - 0.012, float(edges[-1]) + float(right_pad))
+
+        def _subfn_ylim(ax, y_values: NDArray):
+            finite = np.asarray(y_values, dtype=float)
+            finite = finite[np.isfinite(finite)]
+            lo, hi = float(np.min(finite)), float(np.max(finite))
+            pad = max(8.0, 0.28 * (hi - lo if hi > lo else 20.0))
+            ax.set_ylim(lo - 0.45 * pad, hi + pad)
+
+        def _subfn_plot_members(ax, centers_t, raw, score, members, color: str, line_style: str = '-', with_arrow: bool = False):
+            members = np.asarray(members, dtype=int)
+            ax.scatter(centers_t[members], raw[members], s=9, color=color, linewidths=0, zorder=4)
+            for left_bin, right_bin in zip(members[:-1], members[1:]):
+                gap_bins = np.arange(int(left_bin) + 1, int(right_bin))
+                is_hole = (len(gap_bins) > 0) and bool(np.all(np.asarray(score)[gap_bins] < cutoff))
+                ax.plot([centers_t[left_bin], centers_t[right_bin]], [raw[left_bin], raw[right_bin]], linestyle=((0, (1.0, 1.0)) if is_hole else line_style), color=color, lw=trace_lw, solid_capstyle='round', zorder=3)
+            ## END for left_bin, right_bin in zip(members[:-1], members[1:])...
+
+            if with_arrow and (len(members) >= 2):
+                ax.annotate('', xy=(centers_t[members[-1]], raw[members[-1]]), xytext=(centers_t[members[-2]], raw[members[-2]]), arrowprops=dict(arrowstyle='-|>', color=color, lw=trace_lw, mutation_scale=5, shrinkA=0, shrinkB=0), zorder=5)
+
+        def _subfn_plot_runs(ax, dbg, df_rows: pd.DataFrame, decoder_name: str, line_style: str = '-', with_arrow: bool = False, color: str = fg):
+            edges, centers_t, raw, score, reason = _subfn_series(dbg, decoder_name)
+            for _, row in df_rows.iterrows():
+                _subfn_plot_members(ax, centers_t, raw, score, _subfn_members(dbg, decoder_name, int(row['start_bin'])), color, line_style=line_style, with_arrow=with_arrow)
+            ## END for _, row in df_rows.iterrows()...
+
+            return edges, centers_t, raw, score, reason
+
+        slots = [
+            ('A', 'A time bin is kept only when its posterior is a tight peak', 0.100),
+            ('B', 'The remaining positions are joined, dropped, or cut', 0.145),
+            ('C', 'A reversal starts a new sweep', 0.118),
+            ('D', 'A sweep is kept only when it changes position', 0.135),
+            ('E', 'Sweeps join an event only when each overlaps all the others; a copied path counts once', 0.175),
+        ]
+        title_band = 0.022
+        xlabel_band = 0.026
+        y_cursor = 0.978
+        placed = []
+        for letter, header, height in slots:
+            title_y = y_cursor - (0.55 * title_band)
+            axes_bottom = y_cursor - title_band - height
+            placed.append((letter, header, axes_bottom, height, title_y))
+            y_cursor = axes_bottom - xlabel_band
+        ## END for letter, header, height in slots...
+
+        for letter, header, _bottom, _height, title_y in placed:
+            _subfn_header(letter, header, title_y)
+        ## END for letter, header, _bottom, _height, title_y in placed...
+
+        # A. Posterior of one 25 ms bin.
+        ax_peak = _subfn_col_axes(placed[0][2], placed[0][3], 0, 2, gap=0.08)
+        ax_flat = _subfn_col_axes(placed[0][2], placed[0][3], 1, 2, gap=0.08)
+        _subfn_style_ax(ax_peak, x_kind='probability')
+        _subfn_style_ax(ax_flat, x_kind='probability')
+        for ax in (ax_peak, ax_flat):
+            ax.plot([0.0, 0.0], [float(x_edges[0]), float(x_edges[-1])], color='#C8C8C8', lw=0.6, zorder=1)
+            ax.set_ylim(float(x_edges[0]), float(x_edges[-1]))
+            ax.text(0.98, 0.04, 'probability', transform=ax.transAxes, fontsize=axis_fs, color=fg, ha='right', va='bottom', fontfamily='Arial', zorder=4)
+        ## END for ax in (ax_peak, ax_flat)...
+        map_cm = float(dbg_peak['raw_map_by_decoder']['long_LR'][0])
+        map_i = int(np.argmin(np.abs(x_centers - map_cm)))
+        peak_p = float(dbg_peak['posterior_by_decoder']['long_LR'][map_i, 0])
+        ax_peak.plot([0.0, peak_p], [map_cm, map_cm], color=fg, lw=1.05, zorder=3)
+        ax_peak.scatter([peak_p], [map_cm], s=16, color=fg, zorder=5, linewidths=0)
+        flat_posterior = np.asarray(dbg_flat['posterior_by_decoder']['long_LR'], dtype=float)[:, 0]
+        ax_flat.plot(flat_posterior, x_centers, color=drop_c, lw=0.9, zorder=2)
+        ax_peak.text(0.04, 0.96, f'score {score_peak:.2f}  ·  position kept', transform=ax_peak.transAxes, fontsize=5, color=fg, ha='left', va='top', fontfamily='Arial', zorder=4)
+        ax_flat.text(0.04, 0.96, f'score {score_flat:.2f}  ·  no position', transform=ax_flat.transAxes, fontsize=5, color=fg, ha='left', va='top', fontfamily='Arial', zorder=4)
+        _subfn_ylabel(ax_peak, 'position (cm)')
+
+        # B. Join, drop, or cut.
+        b_bottom, b_height = placed[1][2], placed[1][3]
+        ax_bridge, ax_flick, ax_jump, ax_dwell = [_subfn_col_axes(b_bottom, b_height, col, 4, gap=0.078) for col in range(4)]
+        edges_g, centers_g, raw_g, score_g, _reason_g = _subfn_plot_runs(ax_bridge, dbg_gap, kept_gap, 'long_LR')
+        _subfn_style_ax(ax_bridge)
+        _subfn_xlim(ax_bridge, edges_g)
+        _subfn_ylim(ax_bridge, raw_g[np.isfinite(score_g) & (score_g >= cutoff)])
+        _subfn_compact_yticks(ax_bridge)
+        _subfn_ylabel(ax_bridge, 'position (cm)')
+        _subfn_callout(ax_bridge, '2 bins joined, 3 bins split')
+
+        edges_f, centers_f, raw_f, score_f, _reason_f = _subfn_plot_runs(ax_flick, dbg_flick, kept_flick, 'long_LR')
+        ax_flick.scatter([centers_f[4]], [raw_f[4]], s=16, marker='D', facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=5)
+        _subfn_style_ax(ax_flick)
+        _subfn_xlim(ax_flick, edges_f)
+        _subfn_ylim(ax_flick, raw_f)
+        _subfn_compact_yticks(ax_flick)
+        _subfn_callout(ax_flick, 'off the path, left out')
+
+        edges_j, _centers_j, raw_j, _score_j, _reason_j = _subfn_plot_runs(ax_jump, dbg_jump, kept_jump, 'long_LR')
+        t_cut = 0.5 * (float(edges_j[int(kept_jump.iloc[0]['end_bin']) + 1]) + float(edges_j[int(kept_jump.iloc[1]['start_bin'])]))
+        ax_jump.axvline(t_cut, color=fg, lw=0.6, linestyle=(0, (0.7, 0.8)), zorder=1)
+        _subfn_style_ax(ax_jump)
+        _subfn_xlim(ax_jump, edges_j)
+        _subfn_ylim(ax_jump, raw_j[np.isfinite(raw_j)])
+        _subfn_compact_yticks(ax_jump)
+        _subfn_callout(ax_jump, 'step above 60 cm')
+
+        edges_s, centers_s, raw_s, _score_s, reason_s = _subfn_plot_runs(ax_dwell, dbg_stat, kept_stat, 'long_LR')
+        stat_bins = np.flatnonzero(reason_s == 'stat')
+        ax_dwell.axvspan(float(edges_s[int(stat_bins[0])]), float(edges_s[int(stat_bins[-1]) + 1]), color=drop_c, alpha=0.16, lw=0, zorder=0)
+        ax_dwell.scatter(centers_s[stat_bins], raw_s[stat_bins], s=12, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=4)
+        _subfn_style_ax(ax_dwell)
+        _subfn_xlim(ax_dwell, edges_s)
+        _subfn_ylim(ax_dwell, raw_s[np.isfinite(raw_s)])
+        _subfn_compact_yticks(ax_dwell)
+        _subfn_callout(ax_dwell, 'still longer than 0.10 s')
+
+        # C. Reversal. Solid through the furthest point, dashed on the return.
+        ax_rev = _subfn_col_axes(placed[2][2], placed[2][3], 0, 1, gap=0.0, left=0.115, right=0.985)
+        up_row, down_row = kept_rev.iloc[0], kept_rev.iloc[1]
+        edges_r, centers_r, raw_r, score_r, _reason_r = _subfn_series(dbg_rev, 'long_LR')
+        _subfn_plot_members(ax_rev, centers_r, raw_r, score_r, _subfn_members(dbg_rev, 'long_LR', int(up_row['start_bin'])), fg, line_style='-', with_arrow=True)
+        _subfn_plot_members(ax_rev, centers_r, raw_r, score_r, _subfn_members(dbg_rev, 'long_LR', int(down_row['start_bin'])), fg, line_style='--', with_arrow=True)
+        peak_bin = int(up_row['end_bin'])
+        ax_rev.scatter([centers_r[peak_bin]], [raw_r[peak_bin]], s=18, color=fg, zorder=6, linewidths=0)
+        _subfn_style_ax(ax_rev)
+        _subfn_xlim(ax_rev, edges_r)
+        _subfn_ylim(ax_rev, raw_r)
+        _subfn_ylabel(ax_rev, 'position (cm)')
+        ax_rev.text(0.98, 0.04, 'time (s)', transform=ax_rev.transAxes, fontsize=axis_fs, color=fg, ha='right', va='bottom', fontfamily='Arial', zorder=6)
+        ax_rev.text(0.02, 0.97, 'ends at its furthest point;\nthe return is a second sweep', transform=ax_rev.transAxes, fontsize=5, color=fg, ha='left', va='top', fontfamily='Arial', zorder=6)
+
+        # D. Too few bins, range within 10.7 cm, or kept.
+        d_bottom, d_height = placed[3][2], placed[3][3]
+        ax_few, ax_wiggle, ax_ok = [_subfn_col_axes(d_bottom, d_height, col, 3, gap=0.06) for col in range(3)]
+        edges_few, centers_few, raw_few, _score_few, _reason_few = _subfn_series(dbg_short, 'long_LR')
+        finite_few = np.isfinite(raw_few)
+        ax_few.plot(centers_few[finite_few], raw_few[finite_few], linestyle='-', color=drop_c, lw=trace_lw, marker='o', ms=2.8, markeredgewidth=0)
+        _subfn_style_ax(ax_few)
+        _subfn_xlim(ax_few, edges_few, right_pad=0.02)
+        _subfn_ylim(ax_few, raw_few[finite_few])
+        _subfn_ylabel(ax_few, 'position (cm)')
+        _subfn_compact_yticks(ax_few)
+        _subfn_callout(ax_few, 'fewer than 3 bins')
+
+        edges_z, centers_z, raw_z, _score_z, _reason_z = _subfn_series(dbg_zig, 'long_LR')
+        ax_wiggle.plot(centers_z, raw_z, linestyle='-', color=drop_c, lw=trace_lw, marker='o', ms=2.8, markeredgewidth=0)
+        y_lo, y_hi = float(np.min(raw_z)), float(np.max(raw_z))
+        bracket_t = float(edges_z[-1]) + 0.014
+        ax_wiggle.plot([bracket_t, bracket_t], [y_lo, y_hi], color=fg, lw=0.6, zorder=3)
+        ax_wiggle.plot([bracket_t - 0.006, bracket_t], [y_lo, y_lo], color=fg, lw=0.6, zorder=3)
+        ax_wiggle.plot([bracket_t - 0.006, bracket_t], [y_hi, y_hi], color=fg, lw=0.6, zorder=3)
+        _subfn_style_ax(ax_wiggle)
+        _subfn_xlim(ax_wiggle, edges_z, right_pad=0.032)
+        _subfn_ylim(ax_wiggle, raw_z)
+        _subfn_compact_yticks(ax_wiggle)
+        _subfn_callout(ax_wiggle, f'rejected: path {zig_path:.0f} cm, range {zig_span:.0f} cm')
+
+        edges_k, _centers_k, raw_k, _score_k, _reason_k = _subfn_plot_runs(ax_ok, dbg_keep, kept_keep, 'long_LR', with_arrow=True)
+        _subfn_style_ax(ax_ok)
+        _subfn_xlim(ax_ok, edges_k)
+        _subfn_ylim(ax_ok, raw_k[np.isfinite(raw_k)])
+        _subfn_compact_yticks(ax_ok)
+        _subfn_callout(ax_ok, f'kept: range {float(kept_keep.iloc[0]["span_cm"]):.0f} cm')
+
+        # E. Joint events, then a copied path.
+        e_bottom, e_height = placed[4][2], placed[4][3]
+        ax_bars = _subfn_col_axes(e_bottom, e_height, 0, 2, gap=0.10, left=0.130, right=0.985)
+        ax_copy = _subfn_col_axes(e_bottom, e_height, 1, 2, gap=0.10, left=0.130, right=0.985)
+        clique_order = ['long_LR', 'short_LR', 'short_RL']
+        clique_rows = {name: _subfn_kept(df_clique, name).iloc[0] for name in clique_order}
+        _subfn_style_ax(ax_bars, y_kind='category')
+        for row_i, name in enumerate(clique_order):
+            row = clique_rows[name]
+            y = float(len(clique_order) - 1 - row_i)
+            ax_bars.barh(y, width=float(row['end_t']) - float(row['start_t']), left=float(row['start_t']), height=0.34, color=decoder_color[name], align='center', zorder=2)
+            ax_bars.text(float(row['start_t']) + 0.004, y + 0.30, f'event {int(row["joint_subsequence_idx"]) + 1}', fontsize=5, color=fg, ha='left', va='bottom', fontfamily='Arial', clip_on=False)
+        ## END for row_i, name in enumerate(clique_order)...
+        gap_mid_t = 0.5 * (float(clique_rows['short_LR']['end_t']) + float(clique_rows['short_RL']['start_t']))
+        ax_bars.text(gap_mid_t, 0.50, 'gap > 2 bins', fontsize=5, color=fg, ha='center', va='center', fontfamily='Arial', zorder=4)
+        ax_bars.set_yticks([0, 1, 2])
+        ax_bars.set_yticklabels([decoder_label[name] for name in reversed(clique_order)], fontsize=axis_fs, fontfamily='Arial')
+        for tick_label, name in zip(ax_bars.get_yticklabels(), reversed(clique_order)):
+            tick_label.set_color(decoder_color[name])
+        ## END for tick_label, name in zip(ax_bars.get_yticklabels(), reversed(clique_order))...
+        ax_bars.set_ylim(-0.62, 2.62)
+        ax_bars.set_xlim(-0.012, float(row_long.iloc[0]['end_t']) + 0.02)
+        _subfn_xlabel(ax_bars, 'short RL overlaps long LR and stays separate', 5)
+
+        copy_end = {}
+        for name, line_style in (('long_LR', '-'), ('long_RL', '--'), ('short_LR', '-')):
+            row = _subfn_kept(df_copy, name).iloc[0]
+            edges_c, centers_c, raw_c, score_c, _reason_c = _subfn_series(dbg_copy, name)
+            members = _subfn_members(dbg_copy, name, int(row['start_bin']))
+            _subfn_plot_members(ax_copy, centers_c, raw_c, score_c, members, decoder_color[name], line_style=line_style, with_arrow=False)
+            copy_end[name] = (float(centers_c[members[-1]]), float(raw_c[members[-1]]))
+        ## END for name, line_style in (('long_LR', '-'), ('long_RL', '--'), ('short_LR', '-'))...
+        # The two long-track copies sit within 10.7 cm, so one label names both instead of two labels on top of each other.
+        ax_copy.text(copy_end['long_LR'][0], 0.5 * (copy_end['long_LR'][1] + copy_end['long_RL'][1]), '  long LR / long RL', fontsize=5, color=decoder_color['long_RL'], ha='left', va='center', fontfamily='Arial', clip_on=False, zorder=5)
+        ax_copy.text(copy_end['short_LR'][0], copy_end['short_LR'][1], '  ' + decoder_label['short_LR'], fontsize=5, color=decoder_color['short_LR'], ha='left', va='center', fontfamily='Arial', clip_on=False, zorder=5)
+        _subfn_style_ax(ax_copy)
+        edges_copy = np.asarray(dbg_copy['time_bin_edges'], dtype=float)
+        _subfn_xlim(ax_copy, edges_copy, right_pad=0.055)
+        copy_y = np.concatenate([np.asarray(dbg_copy['raw_map_by_decoder'][name], dtype=float) for name in ('long_LR', 'long_RL', 'short_LR')])
+        _subfn_ylim(ax_copy, copy_y)
+        _subfn_ylabel(ax_copy, 'position (cm)')
+        _subfn_xlabel(ax_copy, 'long RL matches long LR (counted once)', 5)
+
+        fig.text(0.50, 0.040, 'Position-likeness ≥ 0.55.   Range threshold 10.7 cm (5% of a 214 cm track).   Jump 60 cm.   Still longer than 0.10 s (4 bins of 25 ms; 4 bins is kept).   At least 3 bins.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        fig.text(0.50, 0.018, 'A gap of 1–2 bins stays inside the sweep; a gap of 3 bins starts another.   Spike, posterior-mass, speed, duration, displacement, and linearity gates are not applied.   Time is in seconds.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+
+        if save_path is not None:
+            save_path = Path(save_path)
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            if write_png:
+                png_path = save_path.with_suffix('.png')
+                fig.savefig(png_path, format='png', dpi=220, facecolor='white', edgecolor='none', bbox_inches=None)
+            if write_svg:
+                svg_target = save_path if (save_path.suffix.lower() == '.svg') else save_path.with_suffix('.svg')
+                svg_path = savefig_svg_semantic(fig, svg_target, transparent=True, bbox_inches=None, pad_inches=0.0)
+        ## END if save_path is not None...
+    finally:
+        mpl.rcParams.update(_prev_rc)
+
+    extras: Dict[str, Any] = dict(
+        svg_path=svg_path, png_path=png_path, score_peak=score_peak, score_flat=score_flat,
+        zig_path_cm=zig_path, zig_span_cm=zig_span,
+        df_gap=df_gap, df_flick=df_flick, df_jump=df_jump, df_stat=df_stat, df_rev=df_rev,
+        df_short=df_short, df_zig=df_zig, df_keep=df_keep, df_clique=df_clique, df_copy=df_copy,
+    )
+    return fig, extras
