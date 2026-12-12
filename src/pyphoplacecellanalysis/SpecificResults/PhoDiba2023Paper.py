@@ -17557,37 +17557,28 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
         ax_rev.text(0.98, 0.04, 'time (s)', transform=ax_rev.transAxes, fontsize=axis_fs, color=fg, ha='right', va='bottom', fontfamily='Arial', zorder=6)
         ax_rev.text(0.02, 0.97, 'first sweep ends; later bins start another', transform=ax_rev.transAxes, fontsize=5, color=fg, ha='left', va='top', fontfamily='Arial', zorder=6)
 
-        # D. The same long_RL pieces: range reject, then the two kept sweeps.
-        d_bottom, d_height = placed[3][2], placed[3][3]
-        ax_rej, ax_keep1, ax_keep2 = [_subfn_col_axes(d_bottom, d_height, col, 3, gap=0.06) for col in range(3)]
-        edges_z, centers_z, raw_z, _score_z, _reason_z = _subfn_series(dbg, example_dec)
-        ax_rej.plot(centers_z[trv_bins], raw_z[trv_bins], linestyle='-', color=drop_c, lw=trace_lw, marker='o', ms=2.8, markeredgewidth=0)
-        y_lo, y_hi = float(np.min(raw_z[trv_bins])), float(np.max(raw_z[trv_bins]))
-        bracket_t = float(centers_z[trv_bins[-1]]) + 0.014
-        ax_rej.plot([bracket_t, bracket_t], [y_lo, y_hi], color=fg, lw=0.6, zorder=3)
-        ax_rej.plot([bracket_t - 0.006, bracket_t], [y_lo, y_lo], color=fg, lw=0.6, zorder=3)
-        ax_rej.plot([bracket_t - 0.006, bracket_t], [y_hi, y_hi], color=fg, lw=0.6, zorder=3)
-        _subfn_style_ax(ax_rej)
-        _subfn_xlim(ax_rej, _subfn_window_edges(edges_z, trv_bins), right_pad=0.032)
-        _subfn_ylim(ax_rej, raw_z[trv_bins])
-        _subfn_ylabel(ax_rej, 'position (cm)')
-        _subfn_compact_yticks(ax_rej)
-        _subfn_callout(ax_rej, f'rejected: path {zig_path:.0f} cm, range {zig_span:.0f} cm')
-
-        edges_k, centers_k, raw_k, _score_k, _reason_k = _subfn_plot_runs(ax_keep1, dbg, kept_first, example_dec, with_arrow=True, color=decoder_color[example_dec])
-        _subfn_style_ax(ax_keep1)
-        _subfn_xlim(ax_keep1, _subfn_window_edges(edges_k, members_first))
-        _subfn_ylim(ax_keep1, raw_k[members_first])
-        _subfn_compact_yticks(ax_keep1)
-        _subfn_callout(ax_keep1, f'kept: range {float(gap_first["span_cm"]):.0f} cm')
-
-        edges_k2, centers_k2, raw_k2, _score_k2, _reason_k2 = _subfn_plot_runs(ax_keep2, dbg, kept_second, example_dec, with_arrow=True, color=decoder_color[example_dec])
-        ax_keep2.scatter([centers_k2[intr_bin]], [raw_k2[intr_bin]], s=16, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=6)
-        _subfn_style_ax(ax_keep2)
-        _subfn_xlim(ax_keep2, _subfn_window_edges(edges_k2, members_second))
-        _subfn_ylim(ax_keep2, np.concatenate([raw_k2[members_second], [raw_k2[intr_bin]]]))
-        _subfn_compact_yticks(ax_keep2)
-        _subfn_callout(ax_keep2, f'kept: range {float(gap_second["span_cm"]):.0f} cm')
+        # D. Same long_RL timeline as C, with keep/reject outcomes labeled above each piece.
+        ax_d = _subfn_col_axes(placed[3][2], placed[3][3], 0, 1, gap=0.0, left=0.115, right=0.985)
+        edges_d, centers_d, raw_d, score_d, reason_d = _subfn_series(dbg, example_dec)
+        _subfn_plot_members(ax_d, centers_d, raw_d, score_d, members_first, decoder_color[example_dec], line_style='-', with_arrow=True, reason=reason_d)
+        ax_d.plot(centers_d[trv_bins], raw_d[trv_bins], linestyle='-', color=drop_c, lw=trace_lw, solid_capstyle='round', zorder=3)
+        ax_d.scatter(centers_d[trv_bins], raw_d[trv_bins], s=9, color=drop_c, linewidths=0, zorder=4)
+        y_lo, y_hi = float(np.min(raw_d[trv_bins])), float(np.max(raw_d[trv_bins]))
+        bracket_t = float(centers_d[trv_bins[-1]]) + 0.014
+        ax_d.plot([bracket_t, bracket_t], [y_lo, y_hi], color=fg, lw=0.6, zorder=5)
+        ax_d.plot([bracket_t - 0.006, bracket_t], [y_lo, y_lo], color=fg, lw=0.6, zorder=5)
+        ax_d.plot([bracket_t - 0.006, bracket_t], [y_hi, y_hi], color=fg, lw=0.6, zorder=5)
+        _subfn_plot_members(ax_d, centers_d, raw_d, score_d, members_second, decoder_color[example_dec], line_style='--', with_arrow=True, reason=reason_d)
+        ax_d.scatter([centers_d[intr_bin]], [raw_d[intr_bin]], s=16, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=6)
+        if gap_hi > gap_lo:
+            ax_d.axvspan(float(edges_d[gap_lo]), float(edges_d[gap_hi]), color=drop_c, alpha=0.10, lw=0, zorder=0)
+        _subfn_style_ax(ax_d)
+        _subfn_xlim(ax_d, edges_d)
+        _subfn_ylim(ax_d, np.concatenate([raw_d[members_first], raw_d[trv_bins], raw_d[members_second], [raw_d[intr_bin]]]))
+        _subfn_ylabel(ax_d, 'position (cm)')
+        ax_d.text(float(centers_d[members_first[len(members_first) // 2]]), 0.97, f'kept: range {float(gap_first["span_cm"]):.0f} cm', transform=ax_d.get_xaxis_transform(), fontsize=5, color=fg, ha='center', va='top', fontfamily='Arial', zorder=7)
+        ax_d.text(float(centers_d[trv_bins[len(trv_bins) // 2]]), 0.97, f'rejected: range {zig_span:.0f} cm', transform=ax_d.get_xaxis_transform(), fontsize=5, color=fg, ha='center', va='top', fontfamily='Arial', zorder=7)
+        ax_d.text(float(centers_d[members_second[len(members_second) // 2]]), 0.97, f'kept: range {float(gap_second["span_cm"]):.0f} cm', transform=ax_d.get_xaxis_transform(), fontsize=5, color=fg, ha='center', va='top', fontfamily='Arial', zorder=7)
 
         # E. Joint events from the real recomputed table, plus MAP traces for the joint that contains the followed long_RL sweep.
         e_bottom, e_height = placed[4][2], placed[4][3]
