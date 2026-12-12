@@ -17271,8 +17271,10 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
     """Publication schematic of heuristic-v2 spatial subsequence finding from a real exported epoch bundle.
 
     Default bundle is ``example_kdiba_gor01_two_2006-6-12_16-53-46_epoch86`` under the Heuristic V2 Subsequence figure folder
-    (written by ``SpatialSubsequencePosthocExplorer.export_epoch_example_bundle``). Panels use that epoch's posteriors and
-    ``extract_spatial_subsequences(..., algorithm='v2', return_debug=True)`` reasons. ``save_path=None`` returns the figure and does not write.
+    (written by ``SpatialSubsequencePosthocExplorer.export_epoch_example_bundle``). Panels A–D follow one decoder on that epoch
+    (long RL): its posterior, position-like bins, bridged intrusion, gap, and range decision. Panel E is the joint that contains
+    that first sweep. Reasons come from ``extract_spatial_subsequences(..., algorithm='v2', return_debug=True)``.
+    ``save_path=None`` returns the figure and does not write.
     """
     from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SpatialSubsequencePosthocExplorer
@@ -17348,65 +17350,38 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
     centers_a = 0.5 * (edges_a[:-1] + edges_a[1:])
     pli_fail_a = np.asarray(score_a < cutoff, dtype=bool)
 
-    # Panel B — bridge / flicker / jump / dwell from this epoch's reason codes.
-    bridge_dec = 'short_LR'
-    kept_bridge = _subfn_kept(recomputed_df, bridge_dec)
-    kept_bridge = kept_bridge.loc[kept_bridge['start_bin'].astype(int) == 4]
-    _subfn_require(len(kept_bridge) == 1, f'bridge example expected short_LR start_bin=4\n{kept_bridge.to_string() if len(kept_bridge) else recomputed_df.to_string()}')
-    members_bridge = _subfn_members(dbg, bridge_dec, 4)
-    reason_bridge = np.asarray(dbg['reason_by_decoder'][bridge_dec], dtype=object)
-    _subfn_require(7 in set(np.flatnonzero(reason_bridge == 'intr').tolist()), 'bridge example missing intrusion bin 7')
-    _subfn_require(7 not in set(members_bridge.tolist()), 'intrusion bin was kept as a member')
-
-    flick_dec, flick_bin = 'long_LR', 19
-    reason_flick = np.asarray(dbg['reason_by_decoder'][flick_dec], dtype=object)
-    _subfn_require(str(reason_flick[flick_bin]) == 'flick', f'flicker bin reason was {reason_flick[flick_bin]}')
-
-    jump_dec = 'long_LR'
-    jump_splits = list(dbg.get('jump_splits_by_decoder', {}).get(jump_dec, []))
-    _subfn_require(len(jump_splits) >= 1, 'jump example recorded no split')
-    jump_bin = int(jump_splits[0][0])
-    jump_step_cm = float(jump_splits[0][1])
-    _subfn_require(abs(jump_step_cm) > max_jump_cm, f'jump step {jump_step_cm:.1f} cm was not above {max_jump_cm}')
-
-    dwell_dec = 'short_LR'
-    reason_dwell = np.asarray(dbg['reason_by_decoder'][dwell_dec], dtype=object)
-    dwell_bins = np.flatnonzero(reason_dwell == 'stat')
-    _subfn_require(len(dwell_bins) >= 4, f'dwell example expected >=4 stat bins, got {dwell_bins.tolist()}')
-
-    # Panel C — two successive long_RL sweeps separated by a gap (this epoch has no reversal).
-    gap_dec = 'long_RL'
-    kept_gap_runs = _subfn_kept(recomputed_df, gap_dec).sort_values('start_bin')
-    _subfn_require(len(kept_gap_runs) >= 2, f'gap example expected >=2 long_RL runs\n{kept_gap_runs.to_string()}')
+    # Panels B–D follow the same long_RL trace as panel A (this epoch has no flicker, jump, or stationary dwell on that decoder).
+    example_dec = panel_a_dec
+    gap_dec = example_dec
+    kept_gap_runs = _subfn_kept(recomputed_df, example_dec).sort_values('start_bin')
+    _subfn_require(len(kept_gap_runs) >= 2, f'long_RL example expected >=2 runs\n{kept_gap_runs.to_string()}')
     gap_first, gap_second = kept_gap_runs.iloc[0], kept_gap_runs.iloc[1]
     _subfn_require(int(gap_second['start_bin']) > int(gap_first['end_bin']) + 1, 'second sweep did not start after a multi-bin gap')
-
-    # Panel D — short / range-reject / kept from this epoch.
-    short_dec = 'short_LR'
-    reason_short = np.asarray(dbg['reason_by_decoder'][short_dec], dtype=object)
-    short_bins = np.flatnonzero(reason_short == 'short')
-    _subfn_require(len(short_bins) >= 2, f'short example expected >=2 short bins, got {short_bins.tolist()}')
-
-    trv_dec = 'long_RL'
-    reason_trv = np.asarray(dbg['reason_by_decoder'][trv_dec], dtype=object)
-    trv_bins = np.flatnonzero(reason_trv == 'trv')
-    _subfn_require(len(trv_bins) >= 2, f'travel-reject example expected trv bins, got {trv_bins.tolist()}')
-    raw_trv = np.asarray(dbg['raw_map_by_decoder'][trv_dec], dtype=float)[trv_bins]
+    members_first = _subfn_members(dbg, example_dec, int(gap_first['start_bin']))
+    members_second = _subfn_members(dbg, example_dec, int(gap_second['start_bin']))
+    intr_bin = 17
+    _subfn_require(str(reason_a[intr_bin]) == 'intr', f'intrusion bin reason was {reason_a[intr_bin]}')
+    _subfn_require(intr_bin not in set(np.asarray(members_second, dtype=int).tolist()), 'intrusion bin was kept as a member')
+    _subfn_require(list(np.asarray(members_first, dtype=int).tolist()) == [3, 4, 5, 6, 7, 8, 9], f'first long_RL run members were {members_first.tolist()}')
+    _subfn_require(list(np.asarray(members_second, dtype=int).tolist()) == [15, 16, 18, 19], f'second long_RL run members were {members_second.tolist()}')
+    trv_bins = np.flatnonzero(reason_a == 'trv')
+    _subfn_require(list(np.asarray(trv_bins, dtype=int).tolist()) == [11, 12, 13], f'travel-reject bins were {trv_bins.tolist()}')
+    raw_trv = raw_map_a[trv_bins]
     zig_span = float(np.nanmax(raw_trv) - np.nanmin(raw_trv))
     zig_path = float(np.sum(np.abs(np.diff(raw_trv))))
     _subfn_require(zig_span <= same_thresh_cm, f'trv span {zig_span:.2f} cm was not within {same_thresh_cm}')
+    _subfn_require(int(gap_first['n_member_bins']) >= 3 and float(gap_first['span_cm']) > same_thresh_cm, f'first kept sweep failed the range rule\n{gap_first.to_string()}')
+    _subfn_require(int(gap_second['n_member_bins']) >= 3 and float(gap_second['span_cm']) > same_thresh_cm, f'second kept sweep failed the range rule\n{gap_second.to_string()}')
+    kept_first = kept_gap_runs.iloc[[0]]
+    kept_second = kept_gap_runs.iloc[[1]]
 
-    keep_dec = 'long_RL'
-    kept_keep = _subfn_kept(recomputed_df, keep_dec)
-    kept_keep = kept_keep.loc[kept_keep['start_bin'].astype(int) == int(gap_first['start_bin'])]
-    _subfn_require(len(kept_keep) == 1, f'kept sweep example missing\n{kept_keep.to_string()}')
-    _subfn_require(int(kept_keep.iloc[0]['n_member_bins']) >= 3 and float(kept_keep.iloc[0]['span_cm']) > same_thresh_cm, f'kept sweep failed the range rule\n{kept_keep.to_string()}')
-
-    # Panel E — real joint bars + MAP traces for one multi-decoder joint.
+    # Panel E — the joint that contains the followed long_RL sweep, plus the other decoder in that joint.
     df_joint = recomputed_df.sort_values(['joint_subsequence_idx', 'start_bin', 'decoder_name']).reset_index(drop=True)
     _subfn_require(df_joint['joint_subsequence_idx'].nunique() >= 2, 'joint example expected >=2 joint events')
-    joint_counts = df_joint.groupby('joint_subsequence_idx')['decoder_name'].nunique()
-    multi_joint = int(joint_counts.idxmax())
+    followed = df_joint.loc[(df_joint['decoder_name'].astype(str) == example_dec) & (pd.to_numeric(df_joint['start_bin'], errors='coerce') == int(gap_first['start_bin']))]
+    _subfn_require(len(followed) == 1, f'followed long_RL sweep missing from joints\n{df_joint.to_string()}')
+    multi_joint = int(followed.iloc[0]['joint_subsequence_idx'])
+    _subfn_require(multi_joint == 0, f'followed sweep joint was {multi_joint}, expected 0')
     df_multi = df_joint.loc[pd.to_numeric(df_joint['joint_subsequence_idx'], errors='coerce') == multi_joint]
     _subfn_require(len(df_multi) >= 2, f'multi-decoder joint {multi_joint} expected >=2 rows')
 
@@ -17506,14 +17481,14 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
             return np.asarray([edges[i0], edges[i1]], dtype=float)
 
         slots = [
-            ('A', 'A time bin is kept only when its posterior is a tight peak', 0.130),
-            ('B', 'The remaining positions are joined, dropped, or cut', 0.145),
-            ('C', 'A gap starts a new sweep', 0.118),
-            ('D', 'A sweep is kept only when it changes position', 0.135),
-            ('E', 'Sweeps join an event only when each overlaps all the others', 0.160),
+            ('A', 'Only position-like time bins with a single tight peak are kept', 0.118),
+            ('B', 'Those positions are joined, and a one-bin intrusion is bridged', 0.108),
+            ('C', 'A gap starts a new sweep', 0.102),
+            ('D', 'A sweep is kept only when it changes position', 0.112),
+            ('E', 'Sweeps join an event only when each overlaps all the others', 0.138),
         ]
         title_band = 0.022
-        xlabel_band = 0.026
+        xlabel_band = 0.042
         y_cursor = 0.978
         placed = []
         for letter, header, height in slots:
@@ -17551,51 +17526,20 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
         ax_a.annotate(f'score {score_pass:.2f}  ·  position kept', xy=(float(centers_a[panel_a_pass_bin]), float(raw_map_a[panel_a_pass_bin])), xytext=(8, 10), textcoords='offset points', fontsize=5, color=fg, ha='left', va='bottom', fontfamily='Arial', zorder=7, arrowprops=dict(arrowstyle='-', color=fg, lw=0.5))
         ax_a.annotate(f'score {score_fail:.2f}  ·  no position', xy=(float(centers_a[panel_a_fail_bin]), float(raw_map_a[panel_a_fail_bin])), xytext=(8, -12), textcoords='offset points', fontsize=5, color='#C62828', ha='left', va='top', fontfamily='Arial', zorder=7, arrowprops=dict(arrowstyle='-', color='#C62828', lw=0.5))
 
-        # B. Join, drop, or cut.
-        b_bottom, b_height = placed[1][2], placed[1][3]
-        ax_bridge, ax_flick, ax_jump, ax_dwell = [_subfn_col_axes(b_bottom, b_height, col, 4, gap=0.078) for col in range(4)]
-        edges_g, centers_g, raw_g, score_g, reason_g = _subfn_plot_runs(ax_bridge, dbg, kept_bridge, bridge_dec, color=decoder_color[bridge_dec])
-        intr_bins = np.flatnonzero(reason_g == 'intr')
-        if len(intr_bins) > 0:
-            ax_bridge.scatter(centers_g[intr_bins], raw_g[intr_bins], s=12, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=5)
-        _subfn_style_ax(ax_bridge)
-        _subfn_xlim(ax_bridge, _subfn_window_edges(edges_g, np.concatenate([members_bridge, intr_bins if len(intr_bins) else members_bridge])))
-        _subfn_ylim(ax_bridge, raw_g[np.concatenate([members_bridge, intr_bins]) if len(intr_bins) else members_bridge])
-        _subfn_compact_yticks(ax_bridge)
-        _subfn_ylabel(ax_bridge, 'position (cm)')
-        _subfn_callout(ax_bridge, 'intrusion bridged')
-
-        edges_f, centers_f, raw_f, score_f, reason_f = _subfn_series(dbg, flick_dec)
-        show_f = np.arange(max(0, flick_bin - 4), min(len(raw_f), flick_bin + 5), dtype=int)
-        ax_flick.plot(centers_f[show_f], raw_f[show_f], color=drop_c, lw=0.7, zorder=2)
-        ax_flick.scatter(centers_f[show_f], raw_f[show_f], s=8, color=drop_c, linewidths=0, zorder=3)
-        ax_flick.scatter([centers_f[flick_bin]], [raw_f[flick_bin]], s=16, marker='D', facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=5)
-        _subfn_style_ax(ax_flick)
-        _subfn_xlim(ax_flick, _subfn_window_edges(edges_f, show_f, pad_bins=0))
-        _subfn_ylim(ax_flick, raw_f[show_f])
-        _subfn_compact_yticks(ax_flick)
-        _subfn_callout(ax_flick, 'off the path, left out')
-
-        edges_j, centers_j, raw_j, score_j, reason_j = _subfn_series(dbg, jump_dec)
-        show_j = np.arange(max(0, jump_bin - 3), min(len(raw_j), jump_bin + 5), dtype=int)
-        ax_jump.plot(centers_j[show_j], raw_j[show_j], color=drop_c, lw=0.7, zorder=2)
-        ax_jump.scatter(centers_j[show_j], raw_j[show_j], s=8, color=drop_c, linewidths=0, zorder=3)
-        t_cut = float(edges_j[jump_bin + 1])
-        ax_jump.axvline(t_cut, color=fg, lw=0.6, linestyle=(0, (0.7, 0.8)), zorder=1)
-        _subfn_style_ax(ax_jump)
-        _subfn_xlim(ax_jump, _subfn_window_edges(edges_j, show_j, pad_bins=0))
-        _subfn_ylim(ax_jump, raw_j[show_j])
-        _subfn_compact_yticks(ax_jump)
-        _subfn_callout(ax_jump, f'step {abs(jump_step_cm):.0f} cm (> {max_jump_cm:.0f})')
-
-        edges_s, centers_s, raw_s, score_s, reason_s = _subfn_plot_runs(ax_dwell, dbg, kept_bridge, dwell_dec, color=decoder_color[dwell_dec])
-        ax_dwell.axvspan(float(edges_s[int(dwell_bins[0])]), float(edges_s[int(dwell_bins[-1]) + 1]), color=drop_c, alpha=0.16, lw=0, zorder=0)
-        ax_dwell.scatter(centers_s[dwell_bins], raw_s[dwell_bins], s=12, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=4)
-        _subfn_style_ax(ax_dwell)
-        _subfn_xlim(ax_dwell, _subfn_window_edges(edges_s, np.concatenate([members_bridge, dwell_bins])))
-        _subfn_ylim(ax_dwell, raw_s[np.concatenate([members_bridge, dwell_bins])])
-        _subfn_compact_yticks(ax_dwell)
-        _subfn_callout(ax_dwell, 'still longer than 0.10 s')
+        # B. Same long_RL positions as A, joined, with the one-bin intrusion bridged.
+        ax_b = _subfn_col_axes(placed[1][2], placed[1][3], 0, 1, gap=0.0, left=0.115, right=0.985)
+        edges_b, centers_b, raw_b, score_b, reason_b = _subfn_series(dbg, example_dec)
+        _subfn_plot_members(ax_b, centers_b, raw_b, score_b, members_first, decoder_color[example_dec], line_style='-', reason=reason_b)
+        _subfn_plot_members(ax_b, centers_b, raw_b, score_b, members_second, decoder_color[example_dec], line_style='-', reason=reason_b)
+        ax_b.plot(centers_b[trv_bins], raw_b[trv_bins], linestyle='-', color=decoder_color[example_dec], lw=trace_lw, solid_capstyle='round', zorder=3)
+        ax_b.scatter(centers_b[trv_bins], raw_b[trv_bins], s=9, color=decoder_color[example_dec], linewidths=0, zorder=4)
+        ax_b.scatter([centers_b[intr_bin]], [raw_b[intr_bin]], s=16, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=6)
+        _subfn_style_ax(ax_b)
+        ax_b.set_xlim(float(edges_b[0]), float(edges_b[-1]))
+        _subfn_ylim(ax_b, np.concatenate([raw_b[members_first], raw_b[trv_bins], raw_b[members_second], [raw_b[intr_bin]]]))
+        _subfn_ylabel(ax_b, 'position (cm)')
+        _subfn_xlabel(ax_b, f'{decoder_label[example_dec]} positions', axis_fs)
+        _subfn_callout(ax_b, 'intrusion bridged')
 
         # C. Two successive sweeps separated by a gap.
         ax_rev = _subfn_col_axes(placed[2][2], placed[2][3], 0, 1, gap=0.0, left=0.115, right=0.985)
@@ -17613,39 +17557,39 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
         ax_rev.text(0.98, 0.04, 'time (s)', transform=ax_rev.transAxes, fontsize=axis_fs, color=fg, ha='right', va='bottom', fontfamily='Arial', zorder=6)
         ax_rev.text(0.02, 0.97, 'first sweep ends; later bins start another', transform=ax_rev.transAxes, fontsize=5, color=fg, ha='left', va='top', fontfamily='Arial', zorder=6)
 
-        # D. Too few bins, range within threshold, or kept.
+        # D. The same long_RL pieces: range reject, then the two kept sweeps.
         d_bottom, d_height = placed[3][2], placed[3][3]
-        ax_few, ax_wiggle, ax_ok = [_subfn_col_axes(d_bottom, d_height, col, 3, gap=0.06) for col in range(3)]
-        edges_few, centers_few, raw_few, _score_few, _reason_few = _subfn_series(dbg, short_dec)
-        ax_few.plot(centers_few[short_bins], raw_few[short_bins], linestyle='-', color=drop_c, lw=trace_lw, marker='o', ms=2.8, markeredgewidth=0)
-        _subfn_style_ax(ax_few)
-        _subfn_xlim(ax_few, _subfn_window_edges(edges_few, short_bins))
-        _subfn_ylim(ax_few, raw_few[short_bins])
-        _subfn_ylabel(ax_few, 'position (cm)')
-        _subfn_compact_yticks(ax_few)
-        _subfn_callout(ax_few, 'fewer than 3 bins')
-
-        edges_z, centers_z, raw_z, _score_z, _reason_z = _subfn_series(dbg, trv_dec)
-        ax_wiggle.plot(centers_z[trv_bins], raw_z[trv_bins], linestyle='-', color=drop_c, lw=trace_lw, marker='o', ms=2.8, markeredgewidth=0)
+        ax_rej, ax_keep1, ax_keep2 = [_subfn_col_axes(d_bottom, d_height, col, 3, gap=0.06) for col in range(3)]
+        edges_z, centers_z, raw_z, _score_z, _reason_z = _subfn_series(dbg, example_dec)
+        ax_rej.plot(centers_z[trv_bins], raw_z[trv_bins], linestyle='-', color=drop_c, lw=trace_lw, marker='o', ms=2.8, markeredgewidth=0)
         y_lo, y_hi = float(np.min(raw_z[trv_bins])), float(np.max(raw_z[trv_bins]))
         bracket_t = float(centers_z[trv_bins[-1]]) + 0.014
-        ax_wiggle.plot([bracket_t, bracket_t], [y_lo, y_hi], color=fg, lw=0.6, zorder=3)
-        ax_wiggle.plot([bracket_t - 0.006, bracket_t], [y_lo, y_lo], color=fg, lw=0.6, zorder=3)
-        ax_wiggle.plot([bracket_t - 0.006, bracket_t], [y_hi, y_hi], color=fg, lw=0.6, zorder=3)
-        _subfn_style_ax(ax_wiggle)
-        _subfn_xlim(ax_wiggle, _subfn_window_edges(edges_z, trv_bins), right_pad=0.032)
-        _subfn_ylim(ax_wiggle, raw_z[trv_bins])
-        _subfn_compact_yticks(ax_wiggle)
-        _subfn_callout(ax_wiggle, f'rejected: path {zig_path:.0f} cm, range {zig_span:.0f} cm')
+        ax_rej.plot([bracket_t, bracket_t], [y_lo, y_hi], color=fg, lw=0.6, zorder=3)
+        ax_rej.plot([bracket_t - 0.006, bracket_t], [y_lo, y_lo], color=fg, lw=0.6, zorder=3)
+        ax_rej.plot([bracket_t - 0.006, bracket_t], [y_hi, y_hi], color=fg, lw=0.6, zorder=3)
+        _subfn_style_ax(ax_rej)
+        _subfn_xlim(ax_rej, _subfn_window_edges(edges_z, trv_bins), right_pad=0.032)
+        _subfn_ylim(ax_rej, raw_z[trv_bins])
+        _subfn_ylabel(ax_rej, 'position (cm)')
+        _subfn_compact_yticks(ax_rej)
+        _subfn_callout(ax_rej, f'rejected: path {zig_path:.0f} cm, range {zig_span:.0f} cm')
 
-        edges_k, _centers_k, raw_k, _score_k, _reason_k = _subfn_plot_runs(ax_ok, dbg, kept_keep, keep_dec, with_arrow=True, color=decoder_color[keep_dec])
-        _subfn_style_ax(ax_ok)
-        _subfn_xlim(ax_ok, _subfn_window_edges(edges_k, _subfn_members(dbg, keep_dec, int(kept_keep.iloc[0]['start_bin']))))
-        _subfn_ylim(ax_ok, raw_k[np.isfinite(raw_k)])
-        _subfn_compact_yticks(ax_ok)
-        _subfn_callout(ax_ok, f'kept: range {float(kept_keep.iloc[0]["span_cm"]):.0f} cm')
+        edges_k, centers_k, raw_k, _score_k, _reason_k = _subfn_plot_runs(ax_keep1, dbg, kept_first, example_dec, with_arrow=True, color=decoder_color[example_dec])
+        _subfn_style_ax(ax_keep1)
+        _subfn_xlim(ax_keep1, _subfn_window_edges(edges_k, members_first))
+        _subfn_ylim(ax_keep1, raw_k[members_first])
+        _subfn_compact_yticks(ax_keep1)
+        _subfn_callout(ax_keep1, f'kept: range {float(gap_first["span_cm"]):.0f} cm')
 
-        # E. Joint events from the real recomputed table, plus MAP traces for the busiest joint.
+        edges_k2, centers_k2, raw_k2, _score_k2, _reason_k2 = _subfn_plot_runs(ax_keep2, dbg, kept_second, example_dec, with_arrow=True, color=decoder_color[example_dec])
+        ax_keep2.scatter([centers_k2[intr_bin]], [raw_k2[intr_bin]], s=16, facecolors='none', edgecolors=drop_c, linewidths=0.7, zorder=6)
+        _subfn_style_ax(ax_keep2)
+        _subfn_xlim(ax_keep2, _subfn_window_edges(edges_k2, members_second))
+        _subfn_ylim(ax_keep2, np.concatenate([raw_k2[members_second], [raw_k2[intr_bin]]]))
+        _subfn_compact_yticks(ax_keep2)
+        _subfn_callout(ax_keep2, f'kept: range {float(gap_second["span_cm"]):.0f} cm')
+
+        # E. Joint events from the real recomputed table, plus MAP traces for the joint that contains the followed long_RL sweep.
         e_bottom, e_height = placed[4][2], placed[4][3]
         ax_bars = _subfn_col_axes(e_bottom, e_height, 0, 2, gap=0.10, left=0.130, right=0.985)
         ax_copy = _subfn_col_axes(e_bottom, e_height, 1, 2, gap=0.10, left=0.130, right=0.985)
