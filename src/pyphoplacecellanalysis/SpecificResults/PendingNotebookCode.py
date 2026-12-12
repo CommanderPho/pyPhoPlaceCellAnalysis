@@ -9257,6 +9257,122 @@ class SpatialSubsequencePosthocExplorer:
 
 
     @classmethod
+    def export_epoch_example_bundle(cls, out_dir: Union[str, Path], spatial_df: pd.DataFrame, collected_outputs_directory: Union[str, Path], session_name: str, epoch_idx: int,
+            preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, t_delta_dict: Optional[Dict[str, Any]] = None, xbin: Optional[NDArray] = None,
+            start_tol_sec: float = 0.01, recompute: bool = True, subsequence_params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Export one browser epoch (CSV rows + H5 posteriors ± V2 recompute) into a standalone folder. Same load path as ``build_epoch_browser_widget``.
+
+        Writes ``meta.json``, ``epoch_spatial_subsequences.csv``, ``posteriors.npz``, and when ``recompute=True`` also ``recomputed_spatial_subsequences.csv`` + ``subsequence_debug.pkl``.
+        Reload with ``load_epoch_example_bundle(out_dir)``.
+        """
+        import json
+        import pickle
+        from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        epoch_df = cls.epoch_rows(cls.add_delta_aligned_time_columns(spatial_df.copy(), t_delta_dict=t_delta_dict), session_name=session_name, epoch_idx=int(epoch_idx))
+        if len(epoch_df) < 1:
+            raise ValueError(f'export_epoch_example_bundle: no CSV rows for session={session_name!r} epoch_idx={int(epoch_idx)}')
+        h5_path = cls.find_decoded_posteriors_h5_for_session(collected_outputs_directory, session_name=session_name, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date)
+        if h5_path is None:
+            raise FileNotFoundError(f'export_epoch_example_bundle: no (decoded_posteriors) H5 for session={session_name!r} tbin={preferred_tbin}')
+        out_dict, _meta = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=h5_path, debug_print=False)
+        _sess_t_delta = cls._resolve_sess_t_delta(epoch_df, session_name=session_name, t_delta_dict=t_delta_dict)
+        target_start_t = cls.resolve_target_start_t_from_epoch_df(epoch_df, t_delta=_sess_t_delta)
+        if (target_start_t is None) or (not np.isfinite(float(target_start_t))):
+            raise ValueError(f'export_epoch_example_bundle: no resolvable wall-clock start_t for session={session_name!r} epoch_idx={int(epoch_idx)}')
+        posterior_by_decoder, time_bin_edges, x_edges_by_decoder = cls.extract_epoch_posteriors_from_h5_dict(out_dict, epoch_idx=int(epoch_idx), epochs_name='ripple', target_start_t=float(target_start_t), start_tol_sec=float(start_tol_sec))
+        if len(posterior_by_decoder) < 1:
+            raise ValueError(f'export_epoch_example_bundle: H5 had no ripple posteriors for epoch_idx={int(epoch_idx)} start_t={float(target_start_t):.6f}')
+        if xbin is not None:
+            x_edges_by_decoder = {k: np.asarray(xbin, dtype=float) for k in posterior_by_decoder.keys()}
+            xbin_arr = np.asarray(xbin, dtype=float)
+        else:
+            xbin_arr = np.asarray(next(iter(x_edges_by_decoder.values())), dtype=float)
+        try:
+            pseudo2d_mat = cls.extract_epoch_pseudo2d_from_h5_dict(out_dict, target_start_t=float(target_start_t), epochs_name='ripple', start_tol_sec=float(start_tol_sec))
+        except Exception:
+            pseudo2d_mat = None
+        parent_start = float(pd.to_numeric(epoch_df['parent_epoch_start'], errors='coerce').iloc[0]) if ('parent_epoch_start' in epoch_df.columns) else float(time_bin_edges[0])
+        parent_stop = float(pd.to_numeric(epoch_df['parent_epoch_stop'], errors='coerce').iloc[0]) if ('parent_epoch_stop' in epoch_df.columns) else float(time_bin_edges[-1])
+        active_params: Dict[str, Any] = dict(SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS) | dict(subsequence_params or {})
+        if ('algorithm' not in active_params) and ('algorithm' in epoch_df.columns) and (epoch_df['algorithm'].astype(str) == 'v2').all():
+            active_params['algorithm'] = 'v2'
+        recomputed_df = None
+        subsequence_debug = None
+        if bool(recompute):
+            recomputed_df, subsequence_debug = SpatialSubsequenceExtraction.extract_spatial_subsequences(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=int(epoch_idx), return_debug=True, **active_params)
+            recomputed_df = recomputed_df.copy()
+            recomputed_df['session_name'] = str(session_name)
+
+        csv_path = out_dir / 'epoch_spatial_subsequences.csv'
+        epoch_df.to_csv(csv_path, index=False)
+        npz_kwargs: Dict[str, Any] = {'time_bin_edges': np.asarray(time_bin_edges, dtype=float), 'xbin': xbin_arr}
+        for decoder_name, mat in posterior_by_decoder.items():
+            npz_kwargs[f'posterior__{decoder_name}'] = np.asarray(mat, dtype=float)
+        ## END for decoder_name, mat in posterior_by_decoder.items()...
+        if pseudo2d_mat is not None:
+            npz_kwargs['pseudo2d_mat'] = np.asarray(pseudo2d_mat, dtype=float)
+        npz_path = out_dir / 'posteriors.npz'
+        np.savez_compressed(npz_path, **npz_kwargs)
+        recomputed_csv_path = None
+        debug_pkl_path = None
+        if recomputed_df is not None:
+            recomputed_csv_path = out_dir / 'recomputed_spatial_subsequences.csv'
+            recomputed_df.to_csv(recomputed_csv_path, index=False)
+        if subsequence_debug is not None:
+            debug_pkl_path = out_dir / 'subsequence_debug.pkl'
+            with open(debug_pkl_path, 'wb') as f:
+                pickle.dump(subsequence_debug, f, protocol=pickle.HIGHEST_PROTOCOL)
+        meta = {
+            'session_name': str(session_name), 'epoch_idx': int(epoch_idx), 'preferred_tbin': float(preferred_tbin),
+            'start_tol_sec': float(start_tol_sec), 'target_start_t': float(target_start_t), 't_delta': (float(_sess_t_delta) if (_sess_t_delta is not None) else None),
+            'parent_epoch_start': float(parent_start), 'parent_epoch_stop': float(parent_stop),
+            'h5_path': str(h5_path), 'decoder_names': list(posterior_by_decoder.keys()),
+            'has_pseudo2d': bool(pseudo2d_mat is not None), 'recompute': bool(recompute), 'subsequence_params': active_params,
+            'files': {
+                'epoch_spatial_subsequences_csv': csv_path.name, 'posteriors_npz': npz_path.name,
+                'recomputed_spatial_subsequences_csv': (recomputed_csv_path.name if recomputed_csv_path is not None else None),
+                'subsequence_debug_pkl': (debug_pkl_path.name if debug_pkl_path is not None else None),
+            },
+        }
+        meta_path = out_dir / 'meta.json'
+        with open(meta_path, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, indent=2, sort_keys=True, default=str)
+        return {'out_dir': out_dir, 'meta': meta, 'epoch_df': epoch_df, 'recomputed_df': recomputed_df, 'posterior_by_decoder': posterior_by_decoder, 'time_bin_edges': time_bin_edges, 'x_edges_by_decoder': x_edges_by_decoder, 'pseudo2d_mat': pseudo2d_mat, 'subsequence_debug': subsequence_debug}
+
+
+    @classmethod
+    def load_epoch_example_bundle(cls, out_dir: Union[str, Path]) -> Dict[str, Any]:
+        """Reload a folder written by ``export_epoch_example_bundle``."""
+        import json
+        import pickle
+
+        out_dir = Path(out_dir)
+        with open(out_dir / 'meta.json', 'r', encoding='utf-8') as f:
+            meta = json.load(f)
+        epoch_df = pd.read_csv(out_dir / 'epoch_spatial_subsequences.csv')
+        npz = np.load(out_dir / 'posteriors.npz', allow_pickle=False)
+        time_bin_edges = np.asarray(npz['time_bin_edges'], dtype=float)
+        xbin = np.asarray(npz['xbin'], dtype=float)
+        posterior_by_decoder = {str(k).split('posterior__', 1)[1]: np.asarray(npz[k], dtype=float) for k in npz.files if str(k).startswith('posterior__')}
+        x_edges_by_decoder = {name: xbin for name in posterior_by_decoder.keys()}
+        pseudo2d_mat = np.asarray(npz['pseudo2d_mat'], dtype=float) if ('pseudo2d_mat' in npz.files) else None
+        recomputed_df = None
+        recomputed_name = (meta.get('files') or {}).get('recomputed_spatial_subsequences_csv')
+        if recomputed_name and (out_dir / str(recomputed_name)).exists():
+            recomputed_df = pd.read_csv(out_dir / str(recomputed_name))
+        subsequence_debug = None
+        debug_name = (meta.get('files') or {}).get('subsequence_debug_pkl')
+        if debug_name and (out_dir / str(debug_name)).exists():
+            with open(out_dir / str(debug_name), 'rb') as f:
+                subsequence_debug = pickle.load(f)
+        return {'out_dir': out_dir, 'meta': meta, 'epoch_df': epoch_df, 'recomputed_df': recomputed_df, 'posterior_by_decoder': posterior_by_decoder, 'time_bin_edges': time_bin_edges, 'xbin': xbin, 'x_edges_by_decoder': x_edges_by_decoder, 'pseudo2d_mat': pseudo2d_mat, 'subsequence_debug': subsequence_debug}
+
+
+    @classmethod
     def _resolve_sess_t_delta(cls, epoch_df: pd.DataFrame, session_name: str, t_delta_dict: Optional[Dict[str, Any]] = None) -> Optional[float]:
         """Prefer ``epoch_df['t_delta']``; else ``t_delta_dict[session]['t_delta']`` (or scalar entry)."""
         if (epoch_df is not None) and (len(epoch_df) > 0) and ('t_delta' in epoch_df.columns):

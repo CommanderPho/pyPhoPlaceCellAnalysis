@@ -6307,7 +6307,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
     def _subfn_resolve_shuffle_significance(pipeline_obj, pbe_starts: NDArray, shuffle_z_thresh: float, decoder_names_list: List[str]) -> Tuple[NDArray, bool]:
         """Join PBE starts to SequenceBased EpochScoreShuffle **heuristic** z-columns; return boolean significance mask.
 
-        Uses shuffled heuristic metrics (not wcorr): mseq_tcov / forwardicity / mseq_len* / mseq_dtrav / travel / coverage, plus the SpatialSubsequenceExtraction v2 main-run metrics (`SHUFFLE_V2_PRIMARY_METRIC_NAMES`: ss2_mseq_len / ss2_mseq_tcov / ss2_mseq_dtrav) when present.
+        Prefers SpatialSubsequenceExtraction v2 main-run metrics (`SHUFFLE_V2_PRIMARY_METRIC_NAMES`: ss2_mseq_len / ss2_mseq_tcov / ss2_mseq_dtrav) when those z-columns exist; otherwise falls back to V1 heuristic z-columns (mseq_tcov / forwardicity / mseq_len* / mseq_dtrav / travel / coverage). Excludes wcorr / spearman / pearsonr / radon.
         An event is significant if any available `|heuristic_z| >= shuffle_z_thresh` (same abs-z rule as paper `sig_*_z`).
         """
         from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
@@ -6315,8 +6315,8 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         is_sig = np.zeros((n_ev,), dtype=bool)
         if n_ev == 0:
             return is_sig, False
-        ## Heuristic shuffle metrics from EpochScoreShuffle (exclude wcorr / spearman / pearsonr / radon):
-        heuristic_metric_names: List[str] = ['mseq_tcov', 'forwardicity', 'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_dtrav', 'travel', 'coverage'] + list(SpatialSubsequenceExtraction.SHUFFLE_V2_PRIMARY_METRIC_NAMES)
+        v2_primary_metric_names: List[str] = list(SpatialSubsequenceExtraction.SHUFFLE_V2_PRIMARY_METRIC_NAMES)
+        v1_heuristic_metric_names: List[str] = ['mseq_tcov', 'forwardicity', 'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_dtrav', 'travel', 'coverage']
         try:
             seq_results = pipeline_obj.global_computation_results.computed_data.get('SequenceBased', None)
             shuffle_obj = getattr(seq_results, 'ripple_score_shuffle', None) if (seq_results is not None) else None
@@ -6327,15 +6327,20 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
             if (shuffle_df is None) or (len(shuffle_df) == 0) or ('start' not in shuffle_df.columns):
                 print('WARN: shuffle DF empty / missing start; skipping significance borders.', flush=True)
                 return is_sig, False
-            z_col_candidates: List[str] = []
-            for metric_name in heuristic_metric_names:
-                z_col_candidates.extend([f'{metric_name}_z_{dn}' for dn in decoder_names_list])
-                z_col_candidates.append(f'best_overall_{metric_name}_z')
-            ## END for metric_name in heuristic_metric_names...
 
-            z_cols_present: List[str] = [c for c in z_col_candidates if c in shuffle_df.columns]
+            def _subfn_z_cols_for_metrics(metric_names: List[str]) -> List[str]:
+                z_col_candidates: List[str] = []
+                for metric_name in metric_names:
+                    z_col_candidates.extend([f'{metric_name}_z_{dn}' for dn in decoder_names_list])
+                    z_col_candidates.append(f'best_overall_{metric_name}_z')
+                ## END for metric_name in metric_names...
+                return [c for c in z_col_candidates if c in shuffle_df.columns]
+
+            z_cols_present: List[str] = _subfn_z_cols_for_metrics(v2_primary_metric_names)
             if len(z_cols_present) == 0:
-                print(f'WARN: no heuristic *_z columns found in shuffle DF (looked for mseq_tcov/forwardicity/mseq_len/.../ss2_mseq_* v2; cols sample={list(shuffle_df.columns)[:30]}); skipping significance borders.', flush=True)
+                z_cols_present = _subfn_z_cols_for_metrics(v1_heuristic_metric_names)
+            if len(z_cols_present) == 0:
+                print(f'WARN: no heuristic *_z columns found in shuffle DF (looked for ss2_mseq_* v2 then mseq_tcov/forwardicity/mseq_len/...; cols sample={list(shuffle_df.columns)[:30]}); skipping significance borders.', flush=True)
                 return is_sig, False
             ## na_value=np.nan required for pandas nullable/Arrow dtypes that still contain pd.NA after to_numeric:
             shuf_starts = pd.to_numeric(shuffle_df['start'], errors='coerce').to_numpy(dtype=float, na_value=np.nan)

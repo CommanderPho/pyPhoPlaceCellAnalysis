@@ -220,6 +220,19 @@ SCORE_EXTREME_MODE: Dict[str, str] = {
     'ratio_decoder_aligned_bins': 'greater',
     'avg_jump_cm': 'less',
     'travel': 'less',
+    ## SpatialSubsequenceExtraction.SHUFFLE_V2_METRIC_NAMES (primary three used for significance; rest diagnostic):
+    'ss2_mseq_len': 'greater',
+    'ss2_mseq_tcov': 'greater',
+    'ss2_mseq_dtrav': 'greater',
+    'ss2_sum_seq_len': 'greater',
+    'ss2_sum_seq_tcov': 'greater',
+    'ss2_sum_seq_dtrav': 'greater',
+    'ss2_n_runs': 'greater',
+    'ss2_member_frac': 'greater',
+    'ss2_max_span_cm': 'greater',
+    'ss2_max_abs_displacement_cm': 'greater',
+    'ss2_max_coverage': 'greater',
+    'ss2_max_abs_linear_fit_r': 'abs_greater',
 }
 
 ## Shuffle-path radon defaults: single-threaded (avoids joblib freezes on GL) and fewer random test lines than pipeline (8192).

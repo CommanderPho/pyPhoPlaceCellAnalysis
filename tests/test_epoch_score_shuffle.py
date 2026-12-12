@@ -369,11 +369,19 @@ class TestSpearmanScoreArrays(unittest.TestCase):
 
 
     def test_score_extreme_mode_includes_spearman_abs_greater(self):
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.SequenceBasedComputations import SCORE_EXTREME_MODE
         self.assertEqual(SCORE_EXTREME_MODE['spearman'], 'abs_greater')
         self.assertEqual(SCORE_EXTREME_MODE['pearsonr'], 'abs_greater')
         self.assertEqual(SCORE_EXTREME_MODE['radon_score'], 'greater')
         self.assertEqual(SCORE_EXTREME_MODE['radon_velocity'], 'abs_greater')
+        for metric_name in SpatialSubsequenceExtraction.SHUFFLE_V2_PRIMARY_METRIC_NAMES:
+            self.assertEqual(SCORE_EXTREME_MODE[metric_name], 'greater')
+        ## END for metric_name in SpatialSubsequenceExtraction.SHUFFLE_V2_PRIMARY_METRIC_NAMES...
+        self.assertEqual(SCORE_EXTREME_MODE['ss2_max_abs_linear_fit_r'], 'abs_greater')
+        for metric_name in SpatialSubsequenceExtraction.SHUFFLE_V2_METRIC_NAMES:
+            self.assertIn(metric_name, SCORE_EXTREME_MODE)
+        ## END for metric_name in SpatialSubsequenceExtraction.SHUFFLE_V2_METRIC_NAMES...
 
 
 class TestShuffleRadonScoreArrays(unittest.TestCase):

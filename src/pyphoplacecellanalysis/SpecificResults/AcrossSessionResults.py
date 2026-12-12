@@ -5203,11 +5203,13 @@ class AcrossSessionHelpers:
     @classmethod
     def prepare_epoch_score_shuffle_transfer_columns(cls, shuffle_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
         """Adds `best_overall_*_z` columns and returns shuffle-score transfer column names (z/p/n_extreme), not raw `{metric}_{decoder}` scores."""
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.SequenceBasedComputations import DEFAULT_SHUFFLE_DECODER_NAMES, SCORE_EXTREME_MODE
 
         shuffle_df = deepcopy(shuffle_df)
         decoder_names: List[str] = list(DEFAULT_SHUFFLE_DECODER_NAMES)
-        metric_names: List[str] = list(SCORE_EXTREME_MODE.keys())
+        ## Union SCORE_EXTREME_MODE with V2 shuffle metric names so ss2_* transfer even if SCORE_EXTREME_MODE lags:
+        metric_names: List[str] = list(dict.fromkeys(list(SCORE_EXTREME_MODE.keys()) + list(SpatialSubsequenceExtraction.SHUFFLE_V2_METRIC_NAMES)))
         transfer_col_names: List[str] = []
 
         for col in ('wcorr_z_long', 'wcorr_z_short'):
