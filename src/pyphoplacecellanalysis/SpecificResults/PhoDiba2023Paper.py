@@ -4046,6 +4046,171 @@ class PrePostDeltaDistributionComparison:
         return pd.DataFrame(rows)
 
 
+    @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'extreme', 'short-like', 'long-like', 'occupancy'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-14 13:22', related_items=['compute_mode_ratio', 'plot_fig2_style_summary_four_bar'])
+    @classmethod
+    def compute_extreme_context_occupancy(cls, df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name',
+                                          pre_label='pre-delta', post_label='post-delta', low_threshold: float = 0.1, high_threshold: float = 0.9,
+                                          n_permutations: int = 2000, random_state=None) -> Dict[str, Any]:
+        """Session-level Short-like / Long-like extreme-bin occupancy for an alternative Figure 4 summary bar.
+
+        Definition (time bins):
+            Short-like: `value_col` > `high_threshold` (default 0.9)
+            Long-like:  `value_col` < `low_threshold` (default 0.1)
+        Mid-range bins are ignored for the occupancy fractions (they only enter the period denominators).
+
+        For each session with both pre-Δ and post-Δ bins, stores:
+            frac_short_like_pre / frac_long_like_pre / frac_short_like_post / frac_long_like_post
+        Headline contrast (paired across sessions):
+            delta = frac_long_like_post - frac_short_like_pre
+        Inference is a two-sided session-level sign-flip test on that delta (sessions treated as
+        exchangeable; within-animal dependence is ignored), matching `run(sampling_unit='session')`.
+
+        For `plot_fig2_style_summary_four_bar`, `session_summary` also aliases:
+            mean_pre = frac_short_like_pre, mean_post = frac_long_like_post,
+            mean_difference_post_minus_pre = delta.
+        This is an alternative to the primary session-mean `P_Short` summary bars, not a replacement.
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            laps_extreme = PrePostDeltaDistributionComparison.compute_extreme_context_occupancy(filtered_all_sessions_laps_time_bin_df)
+            pbe_extreme = PrePostDeltaDistributionComparison.compute_extreme_context_occupancy(filtered_all_sessions_ripple_time_bin_df)
+            out = PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
+                laps_extreme, pbe_extreme,
+                ylabel=r'Session extreme-bin fraction',
+                title=r'Pre Short-like vs post Long-like',
+                fig_file_name='figure4_summary_extreme_short_long_bars',
+            )
+        """
+        required_cols = [value_col, condition_col, animal_col, session_col]
+        missing_cols = set(required_cols).difference(df.columns)
+        if missing_cols:
+            raise ValueError(f'Missing required columns: {sorted(missing_cols)}')
+        if not (0.0 <= low_threshold < high_threshold <= 1.0):
+            raise ValueError('Require 0 <= low_threshold < high_threshold <= 1.')
+        if n_permutations < 1:
+            raise ValueError('n_permutations must be >= 1.')
+
+        def _subfn_paired_sign_flip(effects: np.ndarray, n_permutations: int, rng: np.random.Generator) -> Dict[str, Any]:
+            effects = np.asarray(effects, dtype=float)
+            n_units = int(effects.size)
+            if n_units < 1:
+                return {
+                    'p_value': None,
+                    'observed_mean_difference_post_minus_pre': None,
+                    'null_mean_differences': None,
+                    'effect': 'delta_post_long_minus_pre_short',
+                    'sampling_unit': 'session',
+                    'n_units': n_units,
+                    'exact': False,
+                    'method': None,
+                    'status': 'Not testable: no paired units with both conditions.',
+                }
+            observed = float(effects.mean())
+            abs_observed = abs(observed)
+            n_exact = 1 << n_units
+            use_exact = (n_units <= 20) and (n_exact <= n_permutations)
+            if use_exact:
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = signs @ effects / n_units
+                p_value = float(np.count_nonzero(np.abs(null_means) >= abs_observed) / n_exact)
+                method = 'exact'
+            else:
+                null_means = np.empty(n_permutations, dtype=float)
+                sign_choices = np.array([1.0, -1.0])
+                for i in range(n_permutations):
+                    signs = rng.choice(sign_choices, size=n_units)
+                    null_means[i] = float(np.mean(signs * effects))
+                ## END for i in range(n_permutations)...
+                p_value = (1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (n_permutations + 1)
+                method = 'monte_carlo'
+            return {
+                'p_value': float(p_value),
+                'observed_mean_difference_post_minus_pre': observed,
+                'null_mean_differences': null_means,
+                'effect': 'delta_post_long_minus_pre_short',
+                'sampling_unit': 'session',
+                'n_units': n_units,
+                'exact': bool(use_exact),
+                'method': method,
+                'status': 'Session-level tests treat sessions as exchangeable and ignore within-animal dependence.',
+            }
+
+        work = df.loc[df[condition_col].isin([pre_label, post_label]), required_cols].copy()
+        work[value_col] = pd.to_numeric(work[value_col], errors='coerce')
+        work = work.dropna(subset=required_cols).reset_index(drop=True)
+
+        session_rows = []
+        for (animal, session), sess in work.groupby([animal_col, session_col], dropna=False, sort=False):
+            pre_vals = sess.loc[sess[condition_col] == pre_label, value_col].to_numpy(dtype=float)
+            post_vals = sess.loc[sess[condition_col] == post_label, value_col].to_numpy(dtype=float)
+            n_pre = int(pre_vals.size)
+            n_post = int(post_vals.size)
+            if (n_pre < 1) or (n_post < 1):
+                continue
+            n_short_like_pre = int(np.sum(pre_vals > high_threshold))
+            n_long_like_pre = int(np.sum(pre_vals < low_threshold))
+            n_short_like_post = int(np.sum(post_vals > high_threshold))
+            n_long_like_post = int(np.sum(post_vals < low_threshold))
+            frac_short_like_pre = float(n_short_like_pre / n_pre)
+            frac_long_like_pre = float(n_long_like_pre / n_pre)
+            frac_short_like_post = float(n_short_like_post / n_post)
+            frac_long_like_post = float(n_long_like_post / n_post)
+            delta = float(frac_long_like_post - frac_short_like_pre)
+            session_rows.append({
+                'animal': animal,
+                'session': session,
+                'n_bins_pre': n_pre,
+                'n_bins_post': n_post,
+                'n_short_like_pre': n_short_like_pre,
+                'n_long_like_pre': n_long_like_pre,
+                'n_short_like_post': n_short_like_post,
+                'n_long_like_post': n_long_like_post,
+                'frac_short_like_pre': frac_short_like_pre,
+                'frac_long_like_pre': frac_long_like_pre,
+                'frac_short_like_post': frac_short_like_post,
+                'frac_long_like_post': frac_long_like_post,
+                'delta_post_long_minus_pre_short': delta,
+                # Aliases for plot_fig2_style_summary_four_bar (pre Short-like vs post Long-like)
+                'mean_pre': frac_short_like_pre,
+                'mean_post': frac_long_like_post,
+                'mean_difference_post_minus_pre': delta,
+            })
+        ## END for (animal, session), sess in work.groupby([animal_col, session_col], dropna=False, sort=False)...
+
+        session_summary = pd.DataFrame(session_rows)
+        n_sessions = int(len(session_summary))
+        n_animals = int(session_summary['animal'].nunique()) if n_sessions > 0 else 0
+        rng = np.random.default_rng(random_state)
+        if n_sessions > 0:
+            effects = session_summary['delta_post_long_minus_pre_short'].to_numpy(dtype=float)
+            permutation_results = _subfn_paired_sign_flip(effects, n_permutations=int(n_permutations), rng=rng)
+            p_value = permutation_results.get('p_value')
+        else:
+            permutation_results = None
+            p_value = None
+
+        return {
+            'comparison': f'{pre_label} Short-like vs {post_label} Long-like',
+            'sampling_unit': 'session',
+            'p_value_effect': 'delta_post_long_minus_pre_short',
+            'p_value': p_value,
+            'permutation_results': permutation_results,
+            'mean_difference_post_minus_pre': float(np.nanmean(session_summary['delta_post_long_minus_pre_short'].to_numpy(dtype=float))) if n_sessions > 0 else np.nan,
+            'n_animals': n_animals,
+            'n_sessions': n_sessions,
+            'session_summary': session_summary,
+            'low_threshold': float(low_threshold),
+            'high_threshold': float(high_threshold),
+            'status': (
+                'ok; extreme-bin occupancy (Short-like=P_Short>high, Long-like=P_Short<low). '
+                'Bar aliases: mean_pre=frac_short_like_pre, mean_post=frac_long_like_post. '
+                'Alternative to session-mean P_Short summary bars; mid-range bins ignored in numerators.'
+            ),
+        }
+
+
     @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'dip', 'unimodality'], input_requires=[], output_provides=[], uses=['diptest'], used_by=[], creation_date='2026-11-11 13:09', related_items=['compute_mode_ratio', 'plot_four_distribution_hist_ecdf'])
     @classmethod
     def compute_hartigan_dip_test(cls, values, value_col='P_Short', condition_col='pre_post_delta_category',
@@ -10312,26 +10477,30 @@ class Figure5:
         """Merge 4-decoder occupancy leaf into ``{'long', 'short'}``; pass through array leaves unchanged."""
         if not isinstance(decoded_leaf, dict):
             return decoded_leaf
-        if ('long' in decoded_leaf) and ('short' in decoded_leaf) and ('long_LR' not in decoded_leaf):
+        if ('long' in decoded_leaf) and ('short' in decoded_leaf) and ('long_LR' not in decoded_leaf) and ('long_RL' not in decoded_leaf):
             return {'long': np.asarray(decoded_leaf['long'], dtype=float), 'short': np.asarray(decoded_leaf['short'], dtype=float)}
-        long_lr = np.asarray(decoded_leaf.get('long_LR', 0.0), dtype=float)
-        long_rl = np.asarray(decoded_leaf.get('long_RL', 0.0), dtype=float)
-        short_lr = np.asarray(decoded_leaf.get('short_LR', 0.0), dtype=float)
-        short_rl = np.asarray(decoded_leaf.get('short_RL', 0.0), dtype=float)
-        if np.ndim(long_lr) == 0:
-            n_pos = int(np.ndim(long_rl) and len(np.atleast_1d(long_rl))) or int(len(np.atleast_1d(short_lr))) or int(len(np.atleast_1d(short_rl)))
-            long_lr = np.zeros((n_pos,), dtype=float) if n_pos > 0 else np.asarray([0.0])
-        n_pos = int(len(np.atleast_1d(long_lr)))
-        if np.ndim(long_rl) == 0:
-            long_rl = np.zeros((n_pos,), dtype=float)
-        if np.ndim(short_lr) == 0:
-            short_lr = np.zeros((n_pos,), dtype=float)
-        if np.ndim(short_rl) == 0:
-            short_rl = np.zeros((n_pos,), dtype=float)
-        long_lr, long_rl = np.atleast_1d(long_lr).astype(float), np.atleast_1d(long_rl).astype(float)
-        short_lr, short_rl = np.atleast_1d(short_lr).astype(float), np.atleast_1d(short_rl).astype(float)
-        assert long_lr.shape == long_rl.shape == short_lr.shape == short_rl.shape, f"n_pos mismatch merging LR/RL: {long_lr.shape}, {long_rl.shape}, {short_lr.shape}, {short_rl.shape}"
-        return {'long': long_lr + long_rl, 'short': short_lr + short_rl}
+
+        def _subfn_n_pos() -> int:
+            for _k in ('long_LR', 'long_RL', 'short_LR', 'short_RL', 'long', 'short'):
+                if _k in decoded_leaf:
+                    _a = np.asarray(decoded_leaf[_k], dtype=float)
+                    if _a.ndim >= 1 and len(_a) > 0:
+                        return int(len(_a))
+            ## END for _k in ('long_LR', 'long_RL', 'short_LR', 'short_RL', 'long', 'short')...
+            raise AssertionError(f"empty occupancy leaf keys={list(decoded_leaf.keys())}")
+
+        n_pos: int = _subfn_n_pos()
+
+        def _subfn_get(name: str) -> NDArray:
+            if name not in decoded_leaf:
+                return np.zeros((n_pos,), dtype=float)
+            a = np.asarray(decoded_leaf[name], dtype=float)
+            if a.ndim == 0 or len(a) == 0:
+                return np.zeros((n_pos,), dtype=float)
+            assert len(a) == n_pos, f"n_pos mismatch for {name}: {len(a)} vs {n_pos}"
+            return a
+
+        return {'long': _subfn_get('long_LR') + _subfn_get('long_RL'), 'short': _subfn_get('short_LR') + _subfn_get('short_RL')}
 
 
     @classmethod
@@ -10514,8 +10683,7 @@ class Figure5:
 
         def _subfn_with_heuristic(base_contrib: pd.DataFrame) -> Dict[str, Dict[str, Dict[str, Any]]]:
             out_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {'all': _subfn_soft_long_short(base_contrib)}
-            heur_src = fig5_contrib_filtered_dfs.get('heuristic-filtered')
-            if (heur_src is not None) and (len(heur_src) > 0) and ('is_heuristic_passing' in additional_filter_predicates) and (all_sessions_ripple_time_bin_df is not None):
+            if ('is_heuristic_passing' in additional_filter_predicates) and (all_sessions_ripple_time_bin_df is not None):
                 laps_contrib = base_contrib[base_contrib['epoch_type'] == 'laps'].copy()
                 pbe_contrib = base_contrib[base_contrib['epoch_type'] == 'PBEs'].copy()
                 if len(pbe_contrib) == 0:
@@ -10528,9 +10696,6 @@ class Figure5:
                         ripple_tbin_df = all_sessions_ripple_time_bin_df[np.isclose(all_sessions_ripple_time_bin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
                         heur_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, ripple_tbin_df, join_keys, 'is_heuristic_passing', additional_filter_predicates)
                         out_cfg['heuristic-filtered'] = _subfn_soft_long_short(heur_df)
-            elif heur_src is not None and len(heur_src) > 0:
-                ## Already-filtered heuristic contrib from the main Fig5 load: intersect session/epoch keys via index merge on shared columns when possible.
-                out_cfg['heuristic-filtered'] = _subfn_soft_long_short(heur_src)
             ## END if heuristic available...
             return out_cfg
 
