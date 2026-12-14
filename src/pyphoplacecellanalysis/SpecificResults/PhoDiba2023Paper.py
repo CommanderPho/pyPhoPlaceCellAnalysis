@@ -10661,8 +10661,51 @@ class Figure5:
 
 
     @classmethod
+    def _fig5_prepare_ripple_tbin_for_join(cls, all_sessions_ripple_time_bin_df: pd.DataFrame, time_bin_size: float, join_keys: Sequence[str], pbe_context: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
+        """Constrain/coerce ripple time bins the same way as ``load_fig5_time_bin_occupancy_contrib_decoded_seconds`` so join keys are unique."""
+        if pbe_context is None:
+            pbe_context = {'decoder_identifier': 'pseudo2D', 'known_named_decoding_epochs_type': 'pbe', 'masked_time_bin_fill_type': 'nan_filled', 'data_grain': 'per_time_bin', 'trained_compute_epochs': 'laps'}
+        ripple_tbin_df = all_sessions_ripple_time_bin_df
+        _ripple_context_applied: Dict[str, Any] = {}
+        for _ctx_key, _ctx_val in pbe_context.items():
+            if _ctx_key in ripple_tbin_df.columns:
+                ripple_tbin_df = ripple_tbin_df[ripple_tbin_df[_ctx_key].astype(str) == str(_ctx_val)]
+                _ripple_context_applied[_ctx_key] = _ctx_val
+            ## END if _ctx_key in ripple_tbin_df.columns...
+        ## END for _ctx_key, _ctx_val in pbe_context.items()...
+        ripple_tbin_df = ripple_tbin_df[np.isclose(ripple_tbin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
+        assert len(ripple_tbin_df) > 0, f'no ripple time bins for available PBE context {_ripple_context_applied} @ tbin={time_bin_size}'
+        out = ripple_tbin_df.copy()
+        out['session_name'] = out['session_name'].astype(str)
+        out['custom_replay_name'] = out['custom_replay_name'].astype(str)
+        out['time_bin_size'] = out['time_bin_size'].astype(float)
+        out['parent_epoch_label'] = pd.to_numeric(out['parent_epoch_label'], errors='raise').astype('Int64')
+        out['sub_epoch_time_bin_index'] = pd.to_numeric(out['sub_epoch_time_bin_index'], errors='raise').astype('Int64')
+        n_before = len(out)
+        n_dup = int(out.duplicated(subset=list(join_keys)).sum())
+        if n_dup > 0:
+            out = out.drop_duplicates(subset=list(join_keys), keep='first')
+            print(f'WARN: Figure5._fig5_prepare_ripple_tbin_for_join: dropped {n_dup}/{n_before} duplicate join-key rows after context+tbin constrain (kept {len(out)})')
+        ## END if n_dup > 0...
+        assert not out.duplicated(subset=list(join_keys)).any(), 'ripple time-bin join keys are not unique after PBE-context constrain'
+        return out
+
+
+    @classmethod
+    def _fig5_coerce_contrib_join_keys(cls, contrib_df: pd.DataFrame) -> pd.DataFrame:
+        """Same join-key dtypes as the Fig5 loader / ripple side."""
+        out = contrib_df.copy()
+        out['session_name'] = out['session_name'].astype(str)
+        out['custom_replay_name'] = out['custom_replay_name'].astype(str)
+        out['time_bin_size'] = out['time_bin_size'].astype(float)
+        out['parent_epoch_label'] = pd.to_numeric(out['parent_epoch_label'], errors='raise').astype('Int64')
+        out['sub_epoch_time_bin_index'] = pd.to_numeric(out['sub_epoch_time_bin_index'], errors='raise').astype('Int64')
+        return out
+
+
+    @classmethod
     def build_long_short_variant_decoded_seconds(cls, fig5_contrib_df: pd.DataFrame, fig5_contrib_filtered_dfs: Optional[Dict[str, pd.DataFrame]] = None, all_sessions_ripple_time_bin_df: Optional[pd.DataFrame] = None, additional_filter_predicates: Optional[Dict[str, Callable]] = None, time_bin_size: float = 0.075, use_joint_P_x_d_given_t_occupancy: bool = True, min_confidence: float = 0.9,
-                                                  join_keys: Optional[Sequence[str]] = None) -> Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]:
+                                                  join_keys: Optional[Sequence[str]] = None, pbe_context: Optional[Dict[str, Any]] = None) -> Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]:
         """Build three Long/Short Figure 5 variant dicts: ``conf90-soft``, ``map-longshort``, ``subsequence-rejected``.
 
         Each variant value is itself a ``decoded_seconds_by_session_dict`` with at least ``'all'`` and (when available) ``'heuristic-filtered'``,
@@ -10676,6 +10719,17 @@ class Figure5:
         additional_filter_predicates = cls.register_rejected_heuristic_subsequence_predicate(additional_filter_predicates)
         if join_keys is None:
             join_keys = ['session_name', 'custom_replay_name', 'time_bin_size', 'parent_epoch_label', 'sub_epoch_time_bin_index']
+        if pbe_context is None:
+            pbe_context = {'decoder_identifier': 'pseudo2D', 'known_named_decoding_epochs_type': 'pbe', 'masked_time_bin_fill_type': 'nan_filled', 'data_grain': 'per_time_bin', 'trained_compute_epochs': 'laps'}
+
+        prepared_ripple_tbin_df: Optional[pd.DataFrame] = None
+        if all_sessions_ripple_time_bin_df is not None:
+            _missing_ripple_join = [c for c in join_keys if c not in all_sessions_ripple_time_bin_df.columns]
+            if len(_missing_ripple_join) == 0:
+                prepared_ripple_tbin_df = cls._fig5_prepare_ripple_tbin_for_join(all_sessions_ripple_time_bin_df, time_bin_size=time_bin_size, join_keys=join_keys, pbe_context=pbe_context)
+            else:
+                print(f'WARN: Figure5 build_long_short_variant: ripple join skipped (missing columns {_missing_ripple_join})')
+        ## END if all_sessions_ripple_time_bin_df is not None...
 
         def _subfn_soft_long_short(contrib_df: pd.DataFrame) -> Dict[str, Dict[str, Dict[str, Any]]]:
             decoded, _meas = cls.time_bin_contrib_df_to_session_nested_dicts(contrib_df, filter_predicate=None, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
@@ -10683,18 +10737,19 @@ class Figure5:
 
         def _subfn_with_heuristic(base_contrib: pd.DataFrame) -> Dict[str, Dict[str, Dict[str, Any]]]:
             out_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {'all': _subfn_soft_long_short(base_contrib)}
-            if ('is_heuristic_passing' in additional_filter_predicates) and (all_sessions_ripple_time_bin_df is not None):
+            if ('is_heuristic_passing' in additional_filter_predicates) and (prepared_ripple_tbin_df is not None):
                 laps_contrib = base_contrib[base_contrib['epoch_type'] == 'laps'].copy()
                 pbe_contrib = base_contrib[base_contrib['epoch_type'] == 'PBEs'].copy()
                 if len(pbe_contrib) == 0:
                     out_cfg['heuristic-filtered'] = _subfn_soft_long_short(base_contrib)
                 else:
-                    _missing_join = [c for c in join_keys if (c not in pbe_contrib.columns) or (c not in all_sessions_ripple_time_bin_df.columns)]
+                    _missing_join = [c for c in join_keys if c not in pbe_contrib.columns]
                     if len(_missing_join) > 0:
                         print(f'WARN: Figure5 build_long_short_variant: skipping heuristic-filtered (missing join keys {_missing_join})')
                     else:
-                        ripple_tbin_df = all_sessions_ripple_time_bin_df[np.isclose(all_sessions_ripple_time_bin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
-                        heur_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, ripple_tbin_df, join_keys, 'is_heuristic_passing', additional_filter_predicates)
+                        pbe_contrib = cls._fig5_coerce_contrib_join_keys(pbe_contrib)
+                        laps_contrib = cls._fig5_coerce_contrib_join_keys(laps_contrib) if len(laps_contrib) > 0 else laps_contrib
+                        heur_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, prepared_ripple_tbin_df, join_keys, 'is_heuristic_passing', additional_filter_predicates)
                         out_cfg['heuristic-filtered'] = _subfn_soft_long_short(heur_df)
             ## END if heuristic available...
             return out_cfg
@@ -10715,14 +10770,17 @@ class Figure5:
 
         ## 3) Heuristic-subsequence reject bins (PBE complement; laps unchanged)
         reject_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        if (all_sessions_ripple_time_bin_df is not None) and ('is_in_passing_heuristic_subsequence' in all_sessions_ripple_time_bin_df.columns):
+        if (prepared_ripple_tbin_df is not None) and ('is_in_passing_heuristic_subsequence' in prepared_ripple_tbin_df.columns):
             laps_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'laps'].copy()
             pbe_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'PBEs'].copy()
-            ripple_tbin_df = all_sessions_ripple_time_bin_df[np.isclose(all_sessions_ripple_time_bin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
-            reject_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, ripple_tbin_df, join_keys, 'is_in_rejected_heuristic_subsequence', additional_filter_predicates)
+            if len(pbe_contrib) > 0:
+                pbe_contrib = cls._fig5_coerce_contrib_join_keys(pbe_contrib)
+            if len(laps_contrib) > 0:
+                laps_contrib = cls._fig5_coerce_contrib_join_keys(laps_contrib)
+            reject_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, prepared_ripple_tbin_df, join_keys, 'is_in_rejected_heuristic_subsequence', additional_filter_predicates)
             reject_cfg = _subfn_with_heuristic(reject_df)
         else:
-            print('WARN: Figure5 build_long_short_variant: subsequence-rejected unavailable (missing ripple mask column); skipping.')
+            print('WARN: Figure5 build_long_short_variant: subsequence-rejected unavailable (missing prepared ripple mask); skipping.')
         if len(reject_cfg) > 0:
             variants['subsequence-rejected'] = reject_cfg
 
