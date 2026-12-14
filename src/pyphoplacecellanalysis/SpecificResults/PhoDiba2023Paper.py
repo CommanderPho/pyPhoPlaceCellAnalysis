@@ -10800,7 +10800,7 @@ class Figure5:
 
     @classmethod
     def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
-            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '', merge_across_direction: bool = True) -> Dict[str, Any]:
+            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '', merge_across_direction: bool = True, export_legend_separately: bool = True) -> Dict[str, Any]:
         """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']`` (unless ``replace_pbes_with_config_key`` is set).
@@ -10821,6 +10821,7 @@ class Figure5:
         When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
         Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
         Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim across all mosaic exports (default ``(30.0, 252.0)``); pass ``None`` to leave xlim free.
+        Pass ``export_legend_separately=False`` to skip standalone decoder/endcap legend SVGs (e.g. Long/Short variant re-exports that share the primary legend).
         """
         assert 'all' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all'"
         export_folder = Path(export_folder)
@@ -10887,7 +10888,7 @@ class Figure5:
         decoded_seconds_by_animal, measured_seconds_by_animal = cls.aggregate_session_nested_occupancy_by_animal(decoded_seconds_by_session, measured_seconds_by_session)
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
-                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=True, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body, global_bounds_max=global_bounds_max)
+                            skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=export_legend_separately, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body, global_bounds_max=global_bounds_max)
         out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, enable_spatial_trajectory_filtered_row=enable_spatial_trajectory_filtered_row, replace_pbes_with_config_key=replace_pbes_with_config_key, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
