@@ -10732,7 +10732,7 @@ class Figure5:
 
     @classmethod
     def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
-            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '') -> Dict[str, Any]:
+            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '', merge_across_direction: bool = True) -> Dict[str, Any]:
         """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']`` (unless ``replace_pbes_with_config_key`` is set).
@@ -10748,7 +10748,8 @@ class Figure5:
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
-        ``export_name_suffix`` (e.g. ``_LongShort_conf90``) is appended after ``_soft_Pr`` / ``_trackBodyOnly``.
+        When ``merge_across_direction=True``, merges ``long_LR``+``long_RL`` → ``long`` and ``short_LR``+``short_RL`` → ``short`` (and appends ``_LongShort`` unless ``export_name_suffix`` already contains ``LongShort``).
+        ``export_name_suffix`` (e.g. ``_LongShort_conf90``) is appended after ``_soft_Pr`` / ``_trackBodyOnly`` / ``_LongShort``.
         When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
         Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
         Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim across all mosaic exports (default ``(30.0, 252.0)``); pass ``None`` to leave xlim free.
@@ -10763,6 +10764,8 @@ class Figure5:
                 stem = f'{stem}_soft_Pr'
             if show_only_track_body:
                 stem = f'{stem}_trackBodyOnly'
+            if merge_across_direction and ('LongShort' not in str(export_name_suffix)):
+                stem = f'{stem}_LongShort'
             if export_name_suffix:
                 _suf = str(export_name_suffix)
                 if not _suf.startswith('_'):
@@ -10806,6 +10809,10 @@ class Figure5:
             epoch_row_names_list.append('SpatialTrajectoryReplays')
             title_parts.append('spatial-trajectory')
         ## END if enable_spatial_trajectory_filtered_row...
+        if merge_across_direction:
+            decoded_seconds_by_session = cls.merge_lr_rl_session_nested(decoded_seconds_by_session)
+            title_parts.append('Long/Short')
+        ## END if merge_across_direction...
         epoch_row_names: Tuple[str, ...] = tuple(epoch_row_names_list)
         title_suffix = f" ({' + '.join(title_parts)})" if title_parts else ''
 
@@ -10816,7 +10823,7 @@ class Figure5:
         out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, enable_spatial_trajectory_filtered_row=enable_spatial_trajectory_filtered_row, replace_pbes_with_config_key=replace_pbes_with_config_key, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
-                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max)
+                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max, merge_across_direction=merge_across_direction)
 
         if export_by_session:
             out['by_session'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_session, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_session,
