@@ -17758,7 +17758,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         ('pli', 'Excluding low-evidence time bins', pli_fail, pli_fail, _none, ['pli', 'spk', 'mass'], 'Excluding non-position-like (pli) and low firing time bins'),
         ('flick_jump', 'Flickers removed; jumps marked', pli_fail | flick, flick & (~pli_fail), pli_fail, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
         ('stat', 'Stationary stretches removed', pli_fail | flick | stationary, stationary & (~(pli_fail | flick)), pli_fail | flick, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
-        ('kept', 'Retained time bins', (~kept_mask), (~kept_mask) & (~(pli_fail | flick | stationary)), pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
+        ('kept', 'Intrusions removed. The remainder are the subsequence time bins', (~kept_mask), (~kept_mask) & (~(pli_fail | flick | stationary)), pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
     ]
     if (not np.any(flick)) and (len(jump_splits) == 0):
         stage_specs = [s for s in stage_specs if s[0] != 'flick_jump']
@@ -17889,8 +17889,8 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
 
         sess = str(meta.get('session_name', ''))
         ep = int(meta.get('epoch_idx', -1))
-        fig.text(0.50, 0.028, f'{sess}  ·  epoch {ep}  ·  {dec}  ·  PLI ≥ {cutoff:.2f}  ·  same_thresh {same_thresh_cm:.1f} cm  ·  jump {max_jump_cm:.0f} cm  ·  max_ignore_bins {max_ignore_bins}  ·  max_stationary_bins {max_stationary_bins}  ·  min_moving_bins {min_moving_bins}', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
-        fig.text(0.50, 0.010, 'Heuristic v2 MAP stages from extract_spatial_subsequences(algorithm=\'v2\'). Washes mark bins removed or flagged at each stage; time axis is bin index.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        # fig.text(0.50, 0.028, f'{sess}  ·  epoch {ep}  ·  {dec}  ·  PLI ≥ {cutoff:.2f}  ·  same_thresh {same_thresh_cm:.1f} cm  ·  jump {max_jump_cm:.0f} cm  ·  max_ignore_bins {max_ignore_bins}  ·  max_stationary_bins {max_stationary_bins}  ·  min_moving_bins {min_moving_bins}', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        # fig.text(0.50, 0.010, 'Heuristic v2 MAP stages from extract_spatial_subsequences(algorithm=\'v2\'). Washes mark bins removed or flagged at each stage; time axis is bin index.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
 
         if save_path is None:
             save_path = Path(r"E:\Dropbox (Personal)\Active\Kamran Diba Lab\Pho-Kamran-Meetings\Pho Diba Paper 2023\Figures\UneditedSources\Figure - Heuristic V2 Subsequence") / f"heuristic_v2_map_steps_{sess}_e{ep}_{dec}.svg"
