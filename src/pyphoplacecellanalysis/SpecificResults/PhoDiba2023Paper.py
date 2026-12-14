@@ -17799,7 +17799,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         for ax, (letter, stage_key, header, wash_mask, new_excl, prior_excl, label_codes, subtitle) in zip(axes_list, stage_specs):
             is_final = (stage_key == 'kept')
             show_heatmap = (stage_key in ('raw', 'pli'))
-            hide_arrows = (stage_key in ('raw', 'pli', 'kept'))
+            hide_arrows = True  # omit Position Δ arrows on all panels
             show_bin_numbers = (stage_key in ('pli', 'flick_jump', 'stat', 'kept'))  # newly-excluded → red outline; prior → omitted
             direction_changes = np.zeros((n_t,), dtype=bool)
             if stage_key in ('flick_jump', 'stat', 'kept'):
@@ -17880,7 +17880,6 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'),
             Line2D([0], [0], color='black', linestyle='-', linewidth=1, label='Kept-run boundary'),
             Line2D([0], [0], marker='^', color='C0', markeredgecolor='black', markerfacecolor='C0', markersize=9, linestyle='None', label='Kept-run member'),
-            Line2D([0], [0], color=(0.25, 0.25, 0.25, 0.55), linewidth=1.2, marker='>', markersize=6, label='Position Δ between bins'),
         ]
         handles.extend([Patch(facecolor=color_dict.get(c, 'red'), alpha=0.30, edgecolor='none', label=f'{c}: {reason_desc.get(c, c)}') for c in present_codes])
         ax_leg.legend(handles=handles, loc='upper left', frameon=False, fontsize=6.5, handlelength=2.2, borderaxespad=0.0, title='Plot legend')
