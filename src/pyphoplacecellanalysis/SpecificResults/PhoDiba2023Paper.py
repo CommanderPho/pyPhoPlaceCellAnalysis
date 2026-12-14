@@ -17738,13 +17738,14 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         kept_mask[members] = True
     ## END for run in kept_runs...
 
-    # Cumulative stage masks (bins still drawn; washes show what each stage removes / flags):
+    # Cumulative stage masks: once a bin fails a gate it stays excluded downstream (matches v2 gated_map).
+    # wash_mask / grey_mask: bins drawn grey; label_codes include prior-stage reasons that still apply.
     stage_specs = [
         ('A', 'Raw MAP', np.zeros((n_t,), dtype=bool), [], 'Decoded posterior with MAP overlay'),
         ('B', 'After position-likeness gate', pli_fail, ['pli', 'spk', 'mass'], 'Same posterior; PLI / evidence failures washed'),
-        ('C', 'Flickers removed; jumps marked', pli_fail | flick, ['flick'], 'Off-path flickers removed; yellow marks jump splits'),
-        ('D', 'Stationary stretches removed', pli_fail | flick | stationary, ['stat'], 'Prolonged near-stationary stretches removed'),
-        ('E', 'Retained runs', (~kept_mask) & (~intrusion), ['intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); intrusions and rejects washed'),
+        ('C', 'Flickers removed; jumps marked', pli_fail | flick, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
+        ('D', 'Stationary stretches removed', pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
+        ('E', 'Retained runs', (~kept_mask), ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
     ]
 
     pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
@@ -17794,31 +17795,27 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
                 ax.imshow(posterior, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0, extent=heatmap_extent, zorder=0)
             # Default sequence_position_hlines zorder is -1 (under washes); raise above posterior heatmap on A/B
             hlines_kwargs = dict(zorder=12) if show_heatmap else {}
-            # Panel B: omit PLI-fail bins from blue MAP bars; redraw them grey below
-            positions_for_panel = raw.copy()
-            if letter == 'B':
-                positions_for_panel = raw.astype(float).copy()
-                positions_for_panel[pli_fail] = np.nan
-            SubsequencesPartitioningResult._debug_plot_time_bins_multiple(positions_list=[positions_for_panel], num=f'v2_map_steps_{letter}', ax=ax, is_intrusion=None, direction_changes=direction_changes, enable_position_difference_indicators=(not hide_arrows_and_numbers), main_sequence_position_dots_kwargs=dict(should_skip=True), subsequence_relative_bin_idx_labels_kwargs=dict(should_skip=hide_arrows_and_numbers, should_skip_if_non_main_sequence=False, subsequence_idx_offset=6.0), split_vlines_kwargs=dict(should_skip=True), intrusion_time_bin_shading_kwargs=dict(should_skip=True), sequence_position_hlines_kwargs=hlines_kwargs, **common_plot_kwargs)
-            if letter == 'B':
+            # Draw full MAP (keeps Δ arrows coherent on C/D); overpaint cumulative exclusions grey below
+            grey_mask = np.asarray(wash_mask, dtype=bool)
+            SubsequencesPartitioningResult._debug_plot_time_bins_multiple(positions_list=[raw.copy()], num=f'v2_map_steps_{letter}', ax=ax, is_intrusion=None, direction_changes=direction_changes, enable_position_difference_indicators=(not hide_arrows_and_numbers), main_sequence_position_dots_kwargs=dict(should_skip=True), subsequence_relative_bin_idx_labels_kwargs=dict(should_skip=hide_arrows_and_numbers, should_skip_if_non_main_sequence=False, subsequence_idx_offset=6.0), split_vlines_kwargs=dict(should_skip=True), intrusion_time_bin_shading_kwargs=dict(should_skip=True), sequence_position_hlines_kwargs=hlines_kwargs, **common_plot_kwargs)
+            # Persist prior-stage washes (PLI stays washed on C–E, etc.)
+            if letter in ('B', 'C', 'D', 'E'):
                 _subfn_wash(ax, pli_fail, color_dict.get('pli', '#9467bd'), alpha=0.18, zorder=1.5)
-                pli_idx = np.flatnonzero(pli_fail & np.isfinite(raw))
-                if len(pli_idx) > 0:
-                    ax.hlines(raw[pli_idx], xmin=pli_idx.astype(float), xmax=pli_idx.astype(float) + 1.0, colors='grey', linewidth=4, zorder=12, alpha=0.95)
-            elif letter == 'C':
-                _subfn_wash(ax, flick, color_dict.get('flick', '#e377c2'), alpha=0.20)
+            if letter in ('C', 'D', 'E'):
+                _subfn_wash(ax, flick, color_dict.get('flick', '#e377c2'), alpha=0.20, zorder=1.5)
+            if letter in ('D', 'E'):
+                _subfn_wash(ax, stationary, color_dict.get('stat', '#ff7f0e'), alpha=0.18, zorder=1.5)
+            if letter == 'C':
                 for jump_bin, delta_cm in jump_splits:
                     jb = int(jump_bin)
                     if 0 <= jb < n_t:
                         ax.axvline(float(jb), color='yellow', linestyle=':', linewidth=2, zorder=22)
                         add_text_with_stroke(ax, text=f'Δ{float(delta_cm):+.0f}cm', x_pos=float(jb), y_pos=0.55, font_size=6, stroke_alpha=0.85, strokewidth=1.4, stroke_foreground='w', text_foreground='black', ha='center', va='center', text_prop_kwargs=dict(transform=ax.get_xaxis_transform(), zorder=30, clip_on=True, fontfamily='Arial'))
                 ## END for jump_bin, delta_cm in jump_splits...
-            elif letter == 'D':
-                _subfn_wash(ax, stationary, color_dict.get('stat', '#ff7f0e'), alpha=0.18)
             elif is_final:
-                _subfn_wash(ax, intrusion, color_dict.get('intr', 'red'), alpha=0.18)
+                _subfn_wash(ax, intrusion, color_dict.get('intr', 'red'), alpha=0.18, zorder=1.5)
                 reject = np.isin(reason, np.asarray(['short', 'trv', 'dur', 'disp', 'fit'], dtype=object))
-                _subfn_wash(ax, reject, '#979797', alpha=0.16)
+                _subfn_wash(ax, reject, '#979797', alpha=0.16, zorder=1.5)
                 for run in kept_runs:
                     sb, eb = int(run['start_bin']), int(run['end_bin'])
                     ax.axvline(float(sb), color='black', linestyle='-', linewidth=1.0, zorder=15)
@@ -17826,7 +17823,12 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
                     members = np.asarray(run.get('_member_bins', np.arange(sb, eb + 1)), dtype=int)
                     ax.scatter(members.astype(float) + 0.5, raw[members], marker='^', s=90, facecolors='C0', edgecolors='#C62828', linewidths=1.5, zorder=25)
                 ## END for run in kept_runs...
-            ## END if letter == 'B'...
+            ## END if letter == 'C'...
+            if letter != 'A':
+                grey_idx = np.flatnonzero(grey_mask & np.isfinite(raw))
+                if len(grey_idx) > 0:
+                    ax.hlines(raw[grey_idx], xmin=grey_idx.astype(float), xmax=grey_idx.astype(float) + 1.0, colors='grey', linewidth=4, zorder=13, alpha=0.95)
+            ## END if letter != 'A'...
             _subfn_code_labels(ax, reason, [c for c in label_codes if np.any(reason == c)])
             pub_style.apply_to_axes(ax)
             if not show_heatmap:
