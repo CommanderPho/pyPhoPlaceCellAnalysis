@@ -10024,11 +10024,12 @@ class Figure5:
 
 
     @classmethod
-    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None, pbe_filtered_configs: Sequence[Tuple[str, str]] = (('heuristic-filtered', 'is_heuristic_passing'),), use_joint_P_x_d_given_t_occupancy: bool = False) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame, Dict[str, pd.DataFrame]]:
+    def load_fig5_time_bin_occupancy_contrib_decoded_seconds(cls, most_recent_parsed_csv_files_df: pd.DataFrame, all_sessions_ripple_time_bin_df: pd.DataFrame, additional_filter_predicates: Dict[str, Callable], time_bin_size: float, file_type: str = 'fig5_time_bin_occupancy_contrib', pbe_context: Optional[Dict[str, Any]] = None, pbe_filtered_configs: Sequence[Tuple[str, str]] = (('heuristic-filtered', 'is_heuristic_passing'),), use_joint_P_x_d_given_t_occupancy: bool = False) -> Tuple[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]], Dict[str, Dict[str, Dict[str, NDArray]]], pd.DataFrame, Dict[str, NDArray], pd.DataFrame, pd.DataFrame, Dict[str, pd.DataFrame], Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]]:
         """Load ``fig5_time_bin_occupancy_contrib`` CSVs from a parsed-files table, strict PBE predicate join(s), aggregate to nested dicts.
 
         Laps contrib rows are copied through unchanged; each ``pbe_filtered_configs`` entry keeps only PBE time bins passing that predicate on joined ripple time-bin rows.
         Pass ``use_joint_P_x_d_given_t_occupancy=True`` to jointly renormalize each time bin over (decoder, pos) before soft occupancy summation.
+        Also builds Long/Short variants via ``build_long_short_variant_decoded_seconds`` (8th return).
         """
         _fig5_source_kind: str = file_type
         decoding_time_bin_size_str: str = str(time_bin_size)
@@ -10154,7 +10155,16 @@ class Figure5:
         ## END for config_key, filtered_contrib_df in fig5_contrib_filtered_dfs.items()...
         fig5_occ_df = cls.time_bin_contrib_df_to_occupancy_long_df(fig5_contrib_df, filter_predicate=None, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
         print(f'Figure5: source={_fig5_source_kind}; configs={list(decoded_seconds_by_session_dict.keys())}; n_sessions={len(decoded_seconds_by_session_dict["all"])}; use_joint_P_x_d_given_t_occupancy={use_joint_P_x_d_given_t_occupancy}')
-        return decoded_seconds_by_session_dict, measured_seconds_by_session, fig5_occ_df, xbin_centers_by_session, fig5_contrib_df, fig5_contrib_heuristic_df, fig5_contrib_filtered_dfs
+        fig5_ls_variants = cls.build_long_short_variant_decoded_seconds(
+            fig5_contrib_df=fig5_contrib_df,
+            fig5_contrib_filtered_dfs=fig5_contrib_filtered_dfs,
+            all_sessions_ripple_time_bin_df=all_sessions_ripple_time_bin_df,
+            additional_filter_predicates=additional_filter_predicates,
+            time_bin_size=time_bin_size,
+            use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy,
+            min_confidence=0.9,
+        )
+        return decoded_seconds_by_session_dict, measured_seconds_by_session, fig5_occ_df, xbin_centers_by_session, fig5_contrib_df, fig5_contrib_heuristic_df, fig5_contrib_filtered_dfs, fig5_ls_variants
 
 
     @classmethod
