@@ -18513,8 +18513,10 @@ def plot_heuristic_v2_pli_1d_conditions_figure(save_path: Optional[Union[str, Pa
 
         n_cols = len(column_data)
         axes_bottom, axes_height = 0.18, 0.68
-        fig.text(0.006, 0.94, 'A', fontsize=10, fontweight='bold', color=fg, ha='left', va='center', fontfamily='Arial')
-        fig.text(0.030, 0.94, 'Only a single tight peak counts as position-like', fontsize=title_fs, color=fg, ha='left', va='center', fontfamily='Arial')
+        # fig.text(0.006, 0.94, 'A', fontsize=10, fontweight='bold', color=fg, ha='left', va='center', fontfamily='Arial')
+        # fig.text(0.030, 0.94, 'Only a single tight peak counts as position-like', fontsize=title_fs, color=fg, ha='left', va='center', fontfamily='Arial')
+        fig.text(0.006, 0.94, 'Only a single tight peak counts as position-like', fontsize=title_fs, color=fg, ha='left', va='center', fontfamily='Arial')
+
 
         axes = []
         for col_i, col in enumerate(column_data):
