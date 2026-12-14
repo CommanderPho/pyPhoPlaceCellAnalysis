@@ -9039,8 +9039,8 @@ class SpatialSubsequencePosthocExplorer:
 
         has_pseudo2d: bool = (pseudo2d_mat is not None) and (np.ndim(pseudo2d_mat) == 2) and (int(np.shape(pseudo2d_mat)[1]) > 0)
         n_rows: int = len(names) + (1 if has_pseudo2d else 0) + (1 if has_debug else 0)
-        ## Pseudo2D row is 3.25x the height of each 1D posterior row:
-        pseudo2d_height_ratio: float = 3.25
+        ## Pseudo2D / 4-context row is 6.5x each 1D posterior row (2x the prior 3.25 ratio):
+        pseudo2d_height_ratio: float = 6.5
         height_ratios = [1.0] * len(names) + ([pseudo2d_height_ratio] if has_pseudo2d else [])
         base_fig_h: float = float(axes_height_scale) * (1.35 * len(names) + ((1.35 * pseudo2d_height_ratio) if has_pseudo2d else 0.0)) + 1.2
         ## Debug legend + 7-line param strip needs a fixed ~2.4in; scale its ratio so the posterior rows keep their non-debug height:
@@ -9636,18 +9636,28 @@ class SpatialSubsequencePosthocExplorer:
                     if pseudo2d_mat is None:
                         print('No pseudo2D `p_x_given_n_full` in this H5 for this epoch (needs save_full_object=True export); plotting 1D rows only.')
                     state['last_pseudo2d_mat'] = pseudo2d_mat
-                    fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder, pseudo2d_mat=pseudo2d_mat, axes_height_scale=float(axes_height_scale),
-                        debug_subsequence_params=bool(debug_subsequence_params), subsequence_debug=subsequence_debug)
-                    if fig is not None:
-                        ## Display as PNG bytes so it renders under non-inline backends (e.g. AGG) where ``ipy_display(fig)`` only prints the repr:
-                        import io
-                        import matplotlib.pyplot as plt
-                        from IPython.display import Image as IpyImage
-                        _buf = io.BytesIO()
-                        fig.savefig(_buf, format='png', dpi=110, facecolor='white', bbox_inches='tight')
-                        ipy_display(IpyImage(data=_buf.getvalue(), format='png'))
-                        state['last_fig'] = fig
-                        plt.close(fig)
+                    import io
+                    import matplotlib.pyplot as plt
+                    from IPython.display import Image as IpyImage
+                    ## Keep pyplot non-interactive for the whole build→PNG path so Jupyter cannot auto-echo the Figure alongside the Image.
+                    _was_interactive = bool(plt.isinteractive())
+                    plt.ioff()
+                    try:
+                        fig, axes = cls.plot_parent_pbe_with_overlays(sess, epoch_idx, overlay_df, posterior_by_decoder, time_bin_edges, x_edges_by_decoder, pseudo2d_mat=pseudo2d_mat, axes_height_scale=float(axes_height_scale),
+                            debug_subsequence_params=bool(debug_subsequence_params), subsequence_debug=subsequence_debug)
+                        if fig is not None:
+                            _buf = io.BytesIO()
+                            fig.savefig(_buf, format='png', dpi=110, facecolor='white', bbox_inches='tight')
+                            _png_bytes = _buf.getvalue()
+                            plt.close(fig)
+                            ipy_display(IpyImage(data=_png_bytes, format='png'))
+                            state['last_fig'] = fig
+                            state['last_fig_png'] = _png_bytes
+                    finally:
+                        if _was_interactive:
+                            plt.ion()
+                        ## END if _was_interactive...
+                    ## END try/finally plt.ioff around overlay plot display...
                     if bool(show_steps_cb.value):
                         cls.show_steps_for_epoch(posterior_by_decoder, x_edges_by_decoder, time_bin_edges, parent_epoch_start=parent_start, parent_epoch_stop=parent_stop, epoch_idx=epoch_idx, out_path=Path('.').resolve().joinpath(f'_tmp_spatial_steps_{sess}_epoch{epoch_idx}.png'), display=True, **active_params)
                 except Exception as e:
