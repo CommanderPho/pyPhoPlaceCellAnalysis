@@ -8420,7 +8420,7 @@ class Figure5:
         _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays\n(heuristic-passing)', 'SpearmanReplays': 'Replays\n(spearman-passing)', 'SubsequenceReplays': 'Replays\n(heuristic-subseq)', 'SpatialTrajectoryReplays': 'Replays\n(spatial-trajectory)'}
         _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
-        decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
+        decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311', 'long': '#0099ff', 'short': '#f51616'}  # 4-decoder + Long/Short merged
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#AA0000', 'short_RL': '#FF0206'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
 
         fig5_pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': str(dpi), 'figure.frameon': False})
@@ -9929,13 +9929,14 @@ class Figure5:
             _heuristic_parent_cols = ['parent_epoch_HIGHEST_mseq_len_ignoring_intrusions', 'parent_epoch_HIGHEST_mseq_tcov']
             _missing_heuristic_cols = [c for c in _heuristic_parent_cols if c not in all_sessions_ripple_time_bin_df.columns]
             assert len(_missing_heuristic_cols) == 0, f'all_sessions_ripple_time_bin_df missing {_missing_heuristic_cols}; run the Figure S8 parent-epoch heuristic join cell first'
-        ## Subsequence / spatial-trajectory filters are optional: drop configs that lack predicate/mask instead of hard-failing.
-        _optional_interval_mask_predicates = {'is_in_passing_heuristic_subsequence', 'is_in_spatial_trajectory_subsequence'}
+        ## Subsequence / spatial-trajectory / reject-complement filters are optional: drop configs that lack predicate/mask instead of hard-failing.
+        _optional_interval_mask_predicates = {'is_in_passing_heuristic_subsequence', 'is_in_spatial_trajectory_subsequence', 'is_in_rejected_heuristic_subsequence'}
         _resolved_pbe_filtered_configs: List[Tuple[str, str]] = []
         for _cfg_key, pred_key in pbe_filtered_configs:
             if pred_key in _optional_interval_mask_predicates:
-                if (pred_key not in additional_filter_predicates) or (pred_key not in all_sessions_ripple_time_bin_df.columns):
-                    print(f'WARN: Figure5 dropping optional config {_cfg_key!r} ({pred_key!r} unavailable).')
+                _mask_col = 'is_in_passing_heuristic_subsequence' if (pred_key == 'is_in_rejected_heuristic_subsequence') else pred_key
+                if (pred_key not in additional_filter_predicates) or (_mask_col not in all_sessions_ripple_time_bin_df.columns):
+                    print(f'WARN: Figure5 dropping optional config {_cfg_key!r} ({pred_key!r} unavailable; need predicate + column {_mask_col!r}).')
                     continue
             assert pred_key in additional_filter_predicates, f"additional_filter_predicates[{pred_key!r}] missing (config {_cfg_key!r})"
             _resolved_pbe_filtered_configs.append((_cfg_key, pred_key))
@@ -10307,8 +10308,266 @@ class Figure5:
 
 
     @classmethod
+    def merge_lr_rl_occupancy_leaf(cls, decoded_leaf: Any) -> Any:
+        """Merge 4-decoder occupancy leaf into ``{'long', 'short'}``; pass through array leaves unchanged."""
+        if not isinstance(decoded_leaf, dict):
+            return decoded_leaf
+        if ('long' in decoded_leaf) and ('short' in decoded_leaf) and ('long_LR' not in decoded_leaf):
+            return {'long': np.asarray(decoded_leaf['long'], dtype=float), 'short': np.asarray(decoded_leaf['short'], dtype=float)}
+        long_lr = np.asarray(decoded_leaf.get('long_LR', 0.0), dtype=float)
+        long_rl = np.asarray(decoded_leaf.get('long_RL', 0.0), dtype=float)
+        short_lr = np.asarray(decoded_leaf.get('short_LR', 0.0), dtype=float)
+        short_rl = np.asarray(decoded_leaf.get('short_RL', 0.0), dtype=float)
+        if np.ndim(long_lr) == 0:
+            n_pos = int(np.ndim(long_rl) and len(np.atleast_1d(long_rl))) or int(len(np.atleast_1d(short_lr))) or int(len(np.atleast_1d(short_rl)))
+            long_lr = np.zeros((n_pos,), dtype=float) if n_pos > 0 else np.asarray([0.0])
+        n_pos = int(len(np.atleast_1d(long_lr)))
+        if np.ndim(long_rl) == 0:
+            long_rl = np.zeros((n_pos,), dtype=float)
+        if np.ndim(short_lr) == 0:
+            short_lr = np.zeros((n_pos,), dtype=float)
+        if np.ndim(short_rl) == 0:
+            short_rl = np.zeros((n_pos,), dtype=float)
+        long_lr, long_rl = np.atleast_1d(long_lr).astype(float), np.atleast_1d(long_rl).astype(float)
+        short_lr, short_rl = np.atleast_1d(short_lr).astype(float), np.atleast_1d(short_rl).astype(float)
+        assert long_lr.shape == long_rl.shape == short_lr.shape == short_rl.shape, f"n_pos mismatch merging LR/RL: {long_lr.shape}, {long_rl.shape}, {short_lr.shape}, {short_rl.shape}"
+        return {'long': long_lr + long_rl, 'short': short_lr + short_rl}
+
+
+    @classmethod
+    def merge_lr_rl_session_nested(cls, decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]]) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """Walk session → period → epoch and merge LR/RL decoder leaves into Long/Short."""
+        out: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        for session_name, periods in decoded_seconds_by_session.items():
+            out[session_name] = {}
+            for pre_post, epoch_dict in periods.items():
+                out[session_name][pre_post] = {epoch_type: cls.merge_lr_rl_occupancy_leaf(leaf) for epoch_type, leaf in epoch_dict.items()}
+            ## END for pre_post, epoch_dict in periods.items()...
+        ## END for session_name, periods in decoded_seconds_by_session.items()...
+        return out
+
+
+    @classmethod
+    def _soft_stack_from_contrib_row(cls, row: pd.Series, decoder_names: Optional[Sequence[str]] = None) -> NDArray:
+        """Load ``(n_decoders, n_pos)`` soft occupancy seconds from one contrib row."""
+        import json
+        if decoder_names is None:
+            decoder_names = list(DECODER_NAMES)
+        else:
+            decoder_names = list(decoder_names)
+        soft_stack = np.stack([np.asarray(json.loads(row[f'soft_occ_{d}_json']), dtype=float) for d in decoder_names], axis=0)
+        return soft_stack
+
+
+    @classmethod
+    def decoder_marginal_confidence_from_soft_stack(cls, soft_stack: NDArray, time_bin_size: float, use_joint_P_x_d_given_t_occupancy: bool = True) -> float:
+        """Max decoder marginal confidence in [0, 1] from ``(n_decoders, n_pos)`` soft seconds."""
+        soft_stack = np.asarray(soft_stack, dtype=float)
+        assert soft_stack.ndim == 2, f"expected (n_decoders, n_pos), got {soft_stack.shape}"
+        dt = float(time_bin_size)
+        if (not np.isfinite(dt)) or (dt <= 0):
+            return 0.0
+        if use_joint_P_x_d_given_t_occupancy:
+            denom = float(np.nansum(soft_stack))
+            if (not np.isfinite(denom)) or (denom <= 0):
+                return 0.0
+            probs = soft_stack / denom
+            marg = np.nansum(probs, axis=1)
+        else:
+            marg = np.nansum(soft_stack, axis=1) / dt
+        marg = np.asarray(marg, dtype=float)
+        marg[~np.isfinite(marg)] = 0.0
+        return float(np.nanmax(marg)) if (len(marg) > 0) else 0.0
+
+
+    @classmethod
+    def filter_contrib_by_decoder_confidence(cls, contrib_df: pd.DataFrame, min_confidence: float = 0.9, use_joint_P_x_d_given_t_occupancy: bool = True, decoder_names: Optional[Sequence[str]] = None) -> pd.DataFrame:
+        """Keep contrib rows (laps + PBEs) whose max decoder marginal ≥ ``min_confidence``."""
+        assert contrib_df is not None and len(contrib_df) > 0, "contrib_df is empty"
+        if decoder_names is None:
+            decoder_names = list(DECODER_NAMES)
+        else:
+            decoder_names = list(decoder_names)
+        soft_cols = [f'soft_occ_{d}_json' for d in decoder_names]
+        missing = [c for c in soft_cols if c not in contrib_df.columns]
+        assert len(missing) == 0, f"contrib_df missing soft occ columns: {missing}"
+        conf_vals = np.empty((len(contrib_df),), dtype=float)
+        for i, (_idx, row) in enumerate(contrib_df.iterrows()):
+            soft_stack = cls._soft_stack_from_contrib_row(row, decoder_names=decoder_names)
+            dt = float(row['time_bin_size']) if ('time_bin_size' in contrib_df.columns and pd.notna(row['time_bin_size'])) else np.nan
+            conf_vals[i] = cls.decoder_marginal_confidence_from_soft_stack(soft_stack, time_bin_size=dt, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+        ## END for i, (_idx, row) in enumerate(contrib_df.iterrows())...
+        keep = conf_vals >= float(min_confidence)
+        out = contrib_df.loc[keep].copy()
+        print(f'Figure5 filter_contrib_by_decoder_confidence: min={min_confidence}; joint={use_joint_P_x_d_given_t_occupancy}; kept={int(keep.sum())}/{len(contrib_df)}')
+        return out
+
+
+    @classmethod
+    def occupancy_long_short_from_map_contrib(cls, contrib_df: pd.DataFrame, time_bin_size: Optional[float] = None, use_joint_P_x_d_given_t_occupancy: bool = True, decoder_names: Optional[Sequence[str]] = None,
+                                               binned_x_col: str = 'binned_x_decoded_most_likely', x_col: str = 'most_likely_positions_1D') -> Dict[str, Dict[str, Dict[str, Any]]]:
+        """MAP hard occupancy split by winning Long vs Short track (decoder-marginal mass); leaf is ``{'long','short'}``."""
+        import json
+        assert contrib_df is not None and len(contrib_df) > 0, "contrib_df is empty"
+        if decoder_names is None:
+            decoder_names = list(DECODER_NAMES)
+        else:
+            decoder_names = list(decoder_names)
+        long_names = [d for d in decoder_names if str(d).startswith('long')]
+        short_names = [d for d in decoder_names if str(d).startswith('short')]
+        assert len(long_names) > 0 and len(short_names) > 0, f"need long_* and short_* in decoder_names={decoder_names}"
+        pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
+        decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = {}
+
+        for session_name, sess_df in contrib_df.groupby('session_name', sort=False):
+            xbin_centers = np.asarray(json.loads(sess_df['xbin_centers_json'].iloc[0]), dtype=float)
+            n_pos = int(sess_df['n_pos'].iloc[0]) if ('n_pos' in sess_df.columns) else int(len(xbin_centers))
+            if len(xbin_centers) != n_pos:
+                xbin_centers = np.arange(n_pos, dtype=float) + 0.5
+            xbin_bin_ids = np.arange(n_pos, dtype=int) + 1
+            decoded_seconds_by_session[str(session_name)] = {}
+            for epoch_type in ['laps', 'PBEs']:
+                epoch_df = sess_df[sess_df['epoch_type'] == epoch_type]
+                for pre_post in pre_post_all_epoch_names:
+                    if pre_post == 'all':
+                        period_df = epoch_df
+                    elif 'pre_post_delta_category' in epoch_df.columns:
+                        period_df = epoch_df[epoch_df['pre_post_delta_category'] == pre_post]
+                    else:
+                        period_df = epoch_df.iloc[0:0]
+                    long_occ = np.zeros((n_pos,), dtype=float)
+                    short_occ = np.zeros((n_pos,), dtype=float)
+                    for _idx, row in period_df.iterrows():
+                        soft_stack = cls._soft_stack_from_contrib_row(row, decoder_names=decoder_names)
+                        dt = float(row['time_bin_size']) if pd.notna(row.get('time_bin_size', np.nan)) else (float(time_bin_size) if time_bin_size is not None else np.nan)
+                        if use_joint_P_x_d_given_t_occupancy:
+                            denom = float(np.nansum(soft_stack))
+                            if (not np.isfinite(denom)) or (denom <= 0):
+                                continue
+                            probs = soft_stack / denom
+                            marg = np.nansum(probs, axis=1)
+                        else:
+                            if (not np.isfinite(dt)) or (dt <= 0):
+                                continue
+                            marg = np.nansum(soft_stack, axis=1) / dt
+                        name_to_marg = {d: float(marg[i]) for i, d in enumerate(decoder_names)}
+                        long_mass = float(np.nansum([name_to_marg[d] for d in long_names]))
+                        short_mass = float(np.nansum([name_to_marg[d] for d in short_names]))
+                        track_key = 'long' if (long_mass >= short_mass) else 'short'
+                        if (binned_x_col in period_df.columns) and pd.notna(row.get(binned_x_col, np.nan)):
+                            bin_id = int(row[binned_x_col])
+                        elif (x_col in period_df.columns) and pd.notna(row.get(x_col, np.nan)):
+                            nearest = int(np.argmin(np.abs(float(row[x_col]) - xbin_centers)))
+                            bin_id = nearest + 1
+                        else:
+                            continue
+                        if bin_id not in xbin_bin_ids:
+                            continue
+                        pos_i = int(bin_id - 1)
+                        add_dt = dt if (np.isfinite(dt) and dt > 0) else 0.0
+                        if track_key == 'long':
+                            long_occ[pos_i] += add_dt
+                        else:
+                            short_occ[pos_i] += add_dt
+                    ## END for _idx, row in period_df.iterrows()...
+                    if pre_post not in decoded_seconds_by_session[str(session_name)]:
+                        decoded_seconds_by_session[str(session_name)][pre_post] = {}
+                    decoded_seconds_by_session[str(session_name)][pre_post][epoch_type] = {'long': long_occ, 'short': short_occ}
+                ## END for pre_post in pre_post_all_epoch_names...
+            ## END for epoch_type in ['laps', 'PBEs']...
+        ## END for session_name, sess_df in contrib_df.groupby('session_name', sort=False)...
+        return decoded_seconds_by_session
+
+
+    @classmethod
+    def register_rejected_heuristic_subsequence_predicate(cls, additional_filter_predicates: Dict[str, Callable]) -> Dict[str, Callable]:
+        """Register ``is_in_rejected_heuristic_subsequence`` as the complement of the passing subsequence mask."""
+        def _subfn_is_rejected(df: pd.DataFrame) -> pd.Series:
+            if 'is_in_passing_heuristic_subsequence' not in df.columns:
+                return pd.Series(False, index=df.index)
+            return ~df['is_in_passing_heuristic_subsequence'].astype(bool)
+        additional_filter_predicates = dict(additional_filter_predicates)
+        additional_filter_predicates['is_in_rejected_heuristic_subsequence'] = _subfn_is_rejected
+        return additional_filter_predicates
+
+
+    @classmethod
+    def build_long_short_variant_decoded_seconds(cls, fig5_contrib_df: pd.DataFrame, fig5_contrib_filtered_dfs: Optional[Dict[str, pd.DataFrame]] = None, all_sessions_ripple_time_bin_df: Optional[pd.DataFrame] = None, additional_filter_predicates: Optional[Dict[str, Callable]] = None, time_bin_size: float = 0.075, use_joint_P_x_d_given_t_occupancy: bool = True, min_confidence: float = 0.9,
+                                                  join_keys: Optional[Sequence[str]] = None) -> Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]:
+        """Build three Long/Short Figure 5 variant dicts: ``conf90-soft``, ``map-longshort``, ``subsequence-rejected``.
+
+        Each variant value is itself a ``decoded_seconds_by_session_dict`` with at least ``'all'`` and (when available) ``'heuristic-filtered'``,
+        with decoder leaves already merged to ``{'long','short'}``.
+        """
+        assert fig5_contrib_df is not None and len(fig5_contrib_df) > 0, "fig5_contrib_df is empty"
+        if fig5_contrib_filtered_dfs is None:
+            fig5_contrib_filtered_dfs = {}
+        if additional_filter_predicates is None:
+            additional_filter_predicates = {}
+        additional_filter_predicates = cls.register_rejected_heuristic_subsequence_predicate(additional_filter_predicates)
+        if join_keys is None:
+            join_keys = ['session_name', 'custom_replay_name', 'time_bin_size', 'parent_epoch_label', 'sub_epoch_time_bin_index']
+
+        def _subfn_soft_long_short(contrib_df: pd.DataFrame) -> Dict[str, Dict[str, Dict[str, Any]]]:
+            decoded, _meas = cls.time_bin_contrib_df_to_session_nested_dicts(contrib_df, filter_predicate=None, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+            return cls.merge_lr_rl_session_nested(decoded)
+
+        def _subfn_with_heuristic(base_contrib: pd.DataFrame) -> Dict[str, Dict[str, Dict[str, Any]]]:
+            out_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {'all': _subfn_soft_long_short(base_contrib)}
+            heur_src = fig5_contrib_filtered_dfs.get('heuristic-filtered')
+            if (heur_src is not None) and (len(heur_src) > 0) and ('is_heuristic_passing' in additional_filter_predicates) and (all_sessions_ripple_time_bin_df is not None):
+                laps_contrib = base_contrib[base_contrib['epoch_type'] == 'laps'].copy()
+                pbe_contrib = base_contrib[base_contrib['epoch_type'] == 'PBEs'].copy()
+                if len(pbe_contrib) == 0:
+                    out_cfg['heuristic-filtered'] = _subfn_soft_long_short(base_contrib)
+                else:
+                    _missing_join = [c for c in join_keys if (c not in pbe_contrib.columns) or (c not in all_sessions_ripple_time_bin_df.columns)]
+                    if len(_missing_join) > 0:
+                        print(f'WARN: Figure5 build_long_short_variant: skipping heuristic-filtered (missing join keys {_missing_join})')
+                    else:
+                        ripple_tbin_df = all_sessions_ripple_time_bin_df[np.isclose(all_sessions_ripple_time_bin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
+                        heur_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, ripple_tbin_df, join_keys, 'is_heuristic_passing', additional_filter_predicates)
+                        out_cfg['heuristic-filtered'] = _subfn_soft_long_short(heur_df)
+            elif heur_src is not None and len(heur_src) > 0:
+                ## Already-filtered heuristic contrib from the main Fig5 load: intersect session/epoch keys via index merge on shared columns when possible.
+                out_cfg['heuristic-filtered'] = _subfn_soft_long_short(heur_src)
+            ## END if heuristic available...
+            return out_cfg
+
+        ## 1) High-confidence soft
+        conf_df = cls.filter_contrib_by_decoder_confidence(fig5_contrib_df, min_confidence=min_confidence, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+        assert len(conf_df) > 0, f'no contrib rows pass decoder confidence ≥ {min_confidence}'
+        variants: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
+        variants['conf90-soft'] = _subfn_with_heuristic(conf_df)
+
+        ## 2) MAP-only Long/Short
+        map_all = cls.occupancy_long_short_from_map_contrib(fig5_contrib_df, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+        map_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {'all': map_all}
+        heur_src = fig5_contrib_filtered_dfs.get('heuristic-filtered')
+        if (heur_src is not None) and (len(heur_src) > 0):
+            map_cfg['heuristic-filtered'] = cls.occupancy_long_short_from_map_contrib(heur_src, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
+        variants['map-longshort'] = map_cfg
+
+        ## 3) Heuristic-subsequence reject bins (PBE complement; laps unchanged)
+        reject_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        if (all_sessions_ripple_time_bin_df is not None) and ('is_in_passing_heuristic_subsequence' in all_sessions_ripple_time_bin_df.columns):
+            laps_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'laps'].copy()
+            pbe_contrib = fig5_contrib_df[fig5_contrib_df['epoch_type'] == 'PBEs'].copy()
+            ripple_tbin_df = all_sessions_ripple_time_bin_df[np.isclose(all_sessions_ripple_time_bin_df['time_bin_size'].astype(float), float(time_bin_size))].copy()
+            reject_df = cls._fig5_contrib_filtered_df_for_predicate(laps_contrib, pbe_contrib, ripple_tbin_df, join_keys, 'is_in_rejected_heuristic_subsequence', additional_filter_predicates)
+            reject_cfg = _subfn_with_heuristic(reject_df)
+        else:
+            print('WARN: Figure5 build_long_short_variant: subsequence-rejected unavailable (missing ripple mask column); skipping.')
+        if len(reject_cfg) > 0:
+            variants['subsequence-rejected'] = reject_cfg
+
+        print(f'Figure5.build_long_short_variant_decoded_seconds: variants={list(variants.keys())}')
+        return variants
+
+
+    @classmethod
     def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
-            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0)) -> Dict[str, Any]:
+            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '') -> Dict[str, Any]:
         """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']`` (unless ``replace_pbes_with_config_key`` is set).
@@ -10324,6 +10583,7 @@ class Figure5:
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
+        ``export_name_suffix`` (e.g. ``_LongShort_conf90``) is appended after ``_soft_Pr`` / ``_trackBodyOnly``.
         When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
         Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
         Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim across all mosaic exports (default ``(30.0, 252.0)``); pass ``None`` to leave xlim free.
@@ -10338,6 +10598,11 @@ class Figure5:
                 stem = f'{stem}_soft_Pr'
             if show_only_track_body:
                 stem = f'{stem}_trackBodyOnly'
+            if export_name_suffix:
+                _suf = str(export_name_suffix)
+                if not _suf.startswith('_'):
+                    _suf = f'_{_suf}'
+                stem = f'{stem}{_suf}'
             return path.with_name(f'{stem}{path.suffix}')
 
 
