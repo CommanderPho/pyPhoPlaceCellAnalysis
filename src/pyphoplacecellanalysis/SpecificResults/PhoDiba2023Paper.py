@@ -17910,13 +17910,22 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
 
 
 @function_attributes(short_name='plot_heuristic_v2_pli_1d_conditions_figure', tags=['figure', 'heuristic', 'v2', 'pli', '1D', 'position-like', 'svg', 'publication'], input_requires=[], output_provides=[], uses=['SpatialSubsequencePosthocExplorer.load_epoch_example_bundle', 'PhoPublicationFigureHelper', 'savefig_svg_semantic'], used_by=[], creation_date='2026-12-14 09:00', related_items=['plot_heuristic_v2_subsequence_schematic', 'plot_heuristic_v2_map_step_figure'])
-def plot_heuristic_v2_pli_1d_conditions_figure(save_path: Optional[Union[str, Path]] = None, figsize: Tuple[float, float] = (6.5, 2.6), write_svg: bool = True, write_png: bool = False,
+def plot_heuristic_v2_pli_1d_conditions_figure(save_path: Optional[Union[str, Path]] = None, 
+        # figsize: Tuple[float, float] = (3.4, 2.6),
+        figsize: Tuple[float, float] = (6.5, 2.6),
+        write_svg: bool = True, write_png: bool = False,
         example_bundle_dir: Optional[Union[str, Path]] = None) -> Tuple[Any, Dict[str, Any]]:
     """Publication row of curated real 1D posteriors showing which shapes pass vs fail the position-likeness gate.
 
     Default bundle is ``example_kdiba_gor01_two_2006-6-12_16-53-46_epoch86`` under the Heuristic V2 Subsequence figure folder.
     Four pinned bins: kept tight peak, flat/unstructured, unimodal-but-diffuse, and bimodal.
     ``save_path=None`` returns the figure and does not write.
+
+
+    Text:
+        fig.text(0.50, 0.055, f'{sess}  ·  epoch {ep}  ·  PLI ≥ {cutoff:.2f}  ·  real single-bin posteriors from the example bundle', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        Fail columns are ruled out by the position-likeness gate (reason pli). Kept column clears the cutoff with a single tight peak.
+
     """
     from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
     from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SpatialSubsequencePosthocExplorer
@@ -18028,8 +18037,8 @@ def plot_heuristic_v2_pli_1d_conditions_figure(save_path: Optional[Union[str, Pa
 
         sess = str(meta.get('session_name', ''))
         ep = int(meta.get('epoch_idx', -1))
-        fig.text(0.50, 0.055, f'{sess}  ·  epoch {ep}  ·  PLI ≥ {cutoff:.2f}  ·  real single-bin posteriors from the example bundle', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
-        fig.text(0.50, 0.018, 'Fail columns are ruled out by the position-likeness gate (reason pli). Kept column clears the cutoff with a single tight peak.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        # fig.text(0.50, 0.055, f'{sess}  ·  epoch {ep}  ·  PLI ≥ {cutoff:.2f}  ·  real single-bin posteriors from the example bundle', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        # fig.text(0.50, 0.018, 'Fail columns are ruled out by the position-likeness gate (reason pli). Kept column clears the cutoff with a single tight peak.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
 
         if save_path is not None:
             save_path = Path(save_path)
