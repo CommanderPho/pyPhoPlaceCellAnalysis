@@ -17694,6 +17694,17 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             ## END for a, b in _subfn_contiguous_runs(...)...
         ## END for code in codes...
 
+
+    def _subfn_bin_idx_labels(ax, positions: NDArray, show_mask: NDArray, red_mask: NDArray, y_offset: float = 6.0):
+        """Bin-index labels: normal for still-active bins; newly excluded use red outline + dark-grey fill. Prior exclusions omitted via show_mask."""
+        positions = np.asarray(positions, dtype=float).reshape(-1)
+        show_mask = np.asarray(show_mask, dtype=bool).reshape(-1)
+        red_mask = np.asarray(red_mask, dtype=bool).reshape(-1)
+        for i in np.flatnonzero(show_mask & np.isfinite(positions)):
+            is_excl = bool(red_mask[i])
+            add_text_with_stroke(ax, text=str(int(i)), x_pos=float(i) + 0.5, y_pos=float(positions[i]) + y_offset, font_size=7.5, stroke_alpha=(0.75 if is_excl else 0.85), strokewidth=(0.7 if is_excl else 1.5), stroke_foreground=('red' if is_excl else 'C0'), text_foreground=('#424242' if is_excl else 'black'), ha='center', va='bottom', text_prop_kwargs=dict(zorder=31, clip_on=True, fontfamily='Arial'))
+        ## END for i in np.flatnonzero(...)...
+
     default_bundle = Path(r"E:\Dropbox (Personal)\Active\Kamran Diba Lab\Pho-Kamran-Meetings\Pho Diba Paper 2023\Figures\UneditedSources\Figure - Heuristic V2 Subsequence\example_kdiba_gor01_one_2006-6-09_1-22-43_epoch354")
     bundle_dir = Path(example_bundle_dir) if (example_bundle_dir is not None) else default_bundle
     _subfn_require(bundle_dir.exists(), f'example bundle folder missing: {bundle_dir}')
@@ -17739,13 +17750,14 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
     ## END for run in kept_runs...
 
     # Cumulative stage masks: once a bin fails a gate it stays excluded downstream (matches v2 gated_map).
-    # wash_mask / grey_mask: bins drawn grey; label_codes include prior-stage reasons that still apply.
+    # wash_mask: grey bars; new_excl: red bin-index at this stage; prior exclusions omit numbers later.
+    _none = np.zeros((n_t,), dtype=bool)
     stage_specs = [
-        ('A', 'Raw MAP', np.zeros((n_t,), dtype=bool), [], 'Decoded posterior with MAP overlay'),
-        ('B', 'After position-likeness gate', pli_fail, ['pli', 'spk', 'mass'], 'Same posterior; PLI / evidence failures washed'),
-        ('C', 'Flickers removed; jumps marked', pli_fail | flick, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
-        ('D', 'Stationary stretches removed', pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
-        ('E', 'Retained runs', (~kept_mask), ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
+        ('A', 'Raw MAP', _none, _none, _none, [], 'Decoded posterior with MAP overlay'),
+        ('B', 'After position-likeness gate', pli_fail, pli_fail, _none, ['pli', 'spk', 'mass'], 'Same posterior; PLI / evidence failures washed'),
+        ('C', 'Flickers removed; jumps marked', pli_fail | flick, flick & (~pli_fail), pli_fail, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
+        ('D', 'Stationary stretches removed', pli_fail | flick | stationary, stationary & (~(pli_fail | flick)), pli_fail | flick, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
+        ('E', 'Retained runs', (~kept_mask), (~kept_mask) & (~(pli_fail | flick | stationary)), pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
     ]
 
     pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
@@ -17768,7 +17780,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         panel_h = usable / float(n_panels)
         y_cursor = 0.965
         axes_list = []
-        for letter, header, _wash_mask, _codes, _subtitle in stage_specs:
+        for letter, header, _wash_mask, _new_excl, _prior_excl, _codes, _subtitle in stage_specs:
             title_y = y_cursor - 0.45 * title_band
             ax_bottom = y_cursor - title_band - panel_h
             fig.text(0.008, title_y, letter, fontsize=10, fontweight='bold', color=fg, ha='left', va='center', fontfamily='Arial')
@@ -17779,10 +17791,11 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         ## END for letter, header, ... in stage_specs...
 
         common_plot_kwargs = dict(enable_axes_formatting=False, defer_show=True, arrow_alpha=0.35, subsequence_line_color_alpha=0.95, should_show_non_main_sequence_hlines=True, flat_time_window_edges=bin_edges, y_lims=y_lims, subsequence_cmap='tab10')
-        for ax, (letter, header, wash_mask, label_codes, subtitle) in zip(axes_list, stage_specs):
+        for ax, (letter, header, wash_mask, new_excl, prior_excl, label_codes, subtitle) in zip(axes_list, stage_specs):
             is_final = (letter == 'E')
             show_heatmap = (letter in ('A', 'B'))
-            hide_arrows_and_numbers = (letter in ('A', 'B', 'E'))
+            hide_arrows = (letter in ('A', 'B', 'E'))
+            show_bin_numbers = (letter in ('B', 'C', 'D'))  # E hides; newly-excluded → red; prior → omitted
             direction_changes = np.zeros((n_t,), dtype=bool)
             if letter in ('C', 'D', 'E'):
                 for jump_bin, _delta in jump_splits:
@@ -17797,7 +17810,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             hlines_kwargs = dict(zorder=12) if show_heatmap else {}
             # Draw full MAP (keeps Δ arrows coherent on C/D); overpaint cumulative exclusions grey below
             grey_mask = np.asarray(wash_mask, dtype=bool)
-            SubsequencesPartitioningResult._debug_plot_time_bins_multiple(positions_list=[raw.copy()], num=f'v2_map_steps_{letter}', ax=ax, is_intrusion=None, direction_changes=direction_changes, enable_position_difference_indicators=(not hide_arrows_and_numbers), main_sequence_position_dots_kwargs=dict(should_skip=True), subsequence_relative_bin_idx_labels_kwargs=dict(should_skip=hide_arrows_and_numbers, should_skip_if_non_main_sequence=False, subsequence_idx_offset=6.0), split_vlines_kwargs=dict(should_skip=True), intrusion_time_bin_shading_kwargs=dict(should_skip=True), sequence_position_hlines_kwargs=hlines_kwargs, **common_plot_kwargs)
+            SubsequencesPartitioningResult._debug_plot_time_bins_multiple(positions_list=[raw.copy()], num=f'v2_map_steps_{letter}', ax=ax, is_intrusion=None, direction_changes=direction_changes, enable_position_difference_indicators=(not hide_arrows), main_sequence_position_dots_kwargs=dict(should_skip=True), subsequence_relative_bin_idx_labels_kwargs=dict(should_skip=True), split_vlines_kwargs=dict(should_skip=True), intrusion_time_bin_shading_kwargs=dict(should_skip=True), sequence_position_hlines_kwargs=hlines_kwargs, **common_plot_kwargs)
             # Persist prior-stage washes (PLI stays washed on C–E, etc.)
             if letter in ('B', 'C', 'D', 'E'):
                 _subfn_wash(ax, pli_fail, color_dict.get('pli', '#9467bd'), alpha=0.18, zorder=1.5)
@@ -17829,6 +17842,10 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
                 if len(grey_idx) > 0:
                     ax.hlines(raw[grey_idx], xmin=grey_idx.astype(float), xmax=grey_idx.astype(float) + 1.0, colors='grey', linewidth=4, zorder=13, alpha=0.95)
             ## END if letter != 'A'...
+            if show_bin_numbers:
+                # Still-active + newly-excluded this stage; prior exclusions omit numbers. New exclusions in red.
+                _subfn_bin_idx_labels(ax, raw, show_mask=(~np.asarray(prior_excl, dtype=bool)), red_mask=np.asarray(new_excl, dtype=bool), y_offset=6.0)
+            ## END if show_bin_numbers...
             _subfn_code_labels(ax, reason, [c for c in label_codes if np.any(reason == c)])
             pub_style.apply_to_axes(ax)
             if not show_heatmap:
