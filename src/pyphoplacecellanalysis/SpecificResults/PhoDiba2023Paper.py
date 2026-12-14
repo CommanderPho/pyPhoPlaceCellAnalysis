@@ -17751,14 +17751,19 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
 
     # Cumulative stage masks: once a bin fails a gate it stays excluded downstream (matches v2 gated_map).
     # wash_mask: grey bars; new_excl: red bin-index at this stage; prior exclusions omit numbers later.
+    # Omit flick/jump panel when this decoder has neither (no-op for the series).
     _none = np.zeros((n_t,), dtype=bool)
     stage_specs = [
-        ('A', 'Raw MAP', _none, _none, _none, [], 'Decoded posterior with MAP overlay'),
-        ('B', 'After position-likeness gate', pli_fail, pli_fail, _none, ['pli', 'spk', 'mass'], 'Same posterior; PLI / evidence failures washed'),
-        ('C', 'Flickers removed; jumps marked', pli_fail | flick, flick & (~pli_fail), pli_fail, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
-        ('D', 'Stationary stretches removed', pli_fail | flick | stationary, stationary & (~(pli_fail | flick)), pli_fail | flick, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
-        ('E', 'Retained runs', (~kept_mask), (~kept_mask) & (~(pli_fail | flick | stationary)), pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
+        ('raw', 'Single 1D Decoder Position Poster with most-likely position', _none, _none, _none, [], 'Decoded posterior with most-likely position overlay'),
+        ('pli', 'Excluding low-evidence time bins', pli_fail, pli_fail, _none, ['pli', 'spk', 'mass'], 'Excluding non-position-like (pli) and low firing time bins'),
+        ('flick_jump', 'Flickers removed; jumps marked', pli_fail | flick, flick & (~pli_fail), pli_fail, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
+        ('stat', 'Stationary stretches removed', pli_fail | flick | stationary, stationary & (~(pli_fail | flick)), pli_fail | flick, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
+        ('kept', 'Retained time bins', (~kept_mask), (~kept_mask) & (~(pli_fail | flick | stationary)), pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
     ]
+    if (not np.any(flick)) and (len(jump_splits) == 0):
+        stage_specs = [s for s in stage_specs if s[0] != 'flick_jump']
+    ## END if (not np.any(flick)) and (len(jump_splits) == 0)...
+    stage_specs = [(chr(ord('A') + i),) + s for i, s in enumerate(stage_specs)]
 
     pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
     title_fs = float(pub_style.title_font_size)
@@ -17780,7 +17785,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         panel_h = usable / float(n_panels)
         y_cursor = 0.965
         axes_list = []
-        for letter, header, _wash_mask, _new_excl, _prior_excl, _codes, _subtitle in stage_specs:
+        for letter, _stage_key, header, _wash_mask, _new_excl, _prior_excl, _codes, _subtitle in stage_specs:
             title_y = y_cursor - 0.45 * title_band
             ax_bottom = y_cursor - title_band - panel_h
             fig.text(0.008, title_y, letter, fontsize=10, fontweight='bold', color=fg, ha='left', va='center', fontfamily='Arial')
@@ -17788,37 +17793,38 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             ax = fig.add_axes([left, ax_bottom, right - left, panel_h])
             axes_list.append(ax)
             y_cursor = ax_bottom - xlabel_band
-        ## END for letter, header, ... in stage_specs...
+        ## END for letter, _stage_key, header, ... in stage_specs...
 
         common_plot_kwargs = dict(enable_axes_formatting=False, defer_show=True, arrow_alpha=0.35, subsequence_line_color_alpha=0.95, should_show_non_main_sequence_hlines=True, flat_time_window_edges=bin_edges, y_lims=y_lims, subsequence_cmap='tab10')
-        for ax, (letter, header, wash_mask, new_excl, prior_excl, label_codes, subtitle) in zip(axes_list, stage_specs):
-            is_final = (letter == 'E')
-            show_heatmap = (letter in ('A', 'B'))
-            hide_arrows = (letter in ('A', 'B', 'E'))
-            show_bin_numbers = (letter in ('B', 'C', 'D'))  # E hides; newly-excluded → red; prior → omitted
+        for ax, (letter, stage_key, header, wash_mask, new_excl, prior_excl, label_codes, subtitle) in zip(axes_list, stage_specs):
+            is_final = (stage_key == 'kept')
+            show_heatmap = (stage_key in ('raw', 'pli'))
+            hide_arrows = (stage_key in ('raw', 'pli', 'kept'))
+            show_bin_numbers = (stage_key in ('pli', 'flick_jump', 'stat', 'kept'))  # newly-excluded → red outline; prior → omitted
             direction_changes = np.zeros((n_t,), dtype=bool)
-            if letter in ('C', 'D', 'E'):
+            if stage_key in ('flick_jump', 'stat', 'kept'):
                 for jump_bin, _delta in jump_splits:
                     jb = int(jump_bin)
                     if 0 <= jb < n_t:
                         direction_changes[jb] = True
                 ## END for jump_bin, _delta in jump_splits...
-            ## END if letter in ('C', 'D', 'E')...
+            ## END if stage_key in ('flick_jump', 'stat', 'kept')...
             if show_heatmap:
                 ax.imshow(posterior, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0, extent=heatmap_extent, zorder=0)
             # Default sequence_position_hlines zorder is -1 (under washes); raise above posterior heatmap on A/B
-            hlines_kwargs = dict(zorder=12) if show_heatmap else {}
-            # Draw full MAP (keeps Δ arrows coherent on C/D); overpaint cumulative exclusions grey below
+            # Default hline linewidth is 4; use half thickness for this schematic
+            hlines_kwargs = dict(linewidth=2, zorder=(12 if show_heatmap else -1))
+            # Draw full MAP (keeps Δ arrows coherent on mid stages); overpaint cumulative exclusions grey below
             grey_mask = np.asarray(wash_mask, dtype=bool)
             SubsequencesPartitioningResult._debug_plot_time_bins_multiple(positions_list=[raw.copy()], num=f'v2_map_steps_{letter}', ax=ax, is_intrusion=None, direction_changes=direction_changes, enable_position_difference_indicators=(not hide_arrows), main_sequence_position_dots_kwargs=dict(should_skip=True), subsequence_relative_bin_idx_labels_kwargs=dict(should_skip=True), split_vlines_kwargs=dict(should_skip=True), intrusion_time_bin_shading_kwargs=dict(should_skip=True), sequence_position_hlines_kwargs=hlines_kwargs, **common_plot_kwargs)
-            # Persist prior-stage washes (PLI stays washed on C–E, etc.)
-            if letter in ('B', 'C', 'D', 'E'):
+            # Persist prior-stage washes (PLI stays washed downstream, etc.)
+            if stage_key in ('pli', 'flick_jump', 'stat', 'kept'):
                 _subfn_wash(ax, pli_fail, color_dict.get('pli', '#9467bd'), alpha=0.18, zorder=1.5)
-            if letter in ('C', 'D', 'E'):
+            if stage_key in ('flick_jump', 'stat', 'kept'):
                 _subfn_wash(ax, flick, color_dict.get('flick', '#e377c2'), alpha=0.20, zorder=1.5)
-            if letter in ('D', 'E'):
+            if stage_key in ('stat', 'kept'):
                 _subfn_wash(ax, stationary, color_dict.get('stat', '#ff7f0e'), alpha=0.18, zorder=1.5)
-            if letter == 'C':
+            if stage_key == 'flick_jump':
                 for jump_bin, delta_cm in jump_splits:
                     jb = int(jump_bin)
                     if 0 <= jb < n_t:
@@ -17834,16 +17840,16 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
                     ax.axvline(float(sb), color='black', linestyle='-', linewidth=1.0, zorder=15)
                     ax.axvline(float(eb) + 1.0, color='black', linestyle='-', linewidth=1.0, zorder=15)
                     members = np.asarray(run.get('_member_bins', np.arange(sb, eb + 1)), dtype=int)
-                    ax.scatter(members.astype(float) + 0.5, raw[members], marker='^', s=90, facecolors='C0', edgecolors='#C62828', linewidths=1.5, zorder=25)
+                    ax.scatter(members.astype(float) + 0.5, raw[members], marker='^', s=90, facecolors='C0', edgecolors='black', linewidths=1.5, zorder=25)
                 ## END for run in kept_runs...
-            ## END if letter == 'C'...
-            if letter != 'A':
+            ## END if stage_key == 'flick_jump'...
+            if stage_key != 'raw':
                 grey_idx = np.flatnonzero(grey_mask & np.isfinite(raw))
                 if len(grey_idx) > 0:
-                    ax.hlines(raw[grey_idx], xmin=grey_idx.astype(float), xmax=grey_idx.astype(float) + 1.0, colors='grey', linewidth=4, zorder=13, alpha=0.95)
-            ## END if letter != 'A'...
+                    ax.hlines(raw[grey_idx], xmin=grey_idx.astype(float), xmax=grey_idx.astype(float) + 1.0, colors='grey', linewidth=2, zorder=13, alpha=0.95)
+            ## END if stage_key != 'raw'...
             if show_bin_numbers:
-                # Still-active + newly-excluded this stage; prior exclusions omit numbers. New exclusions in red.
+                # Still-active + newly-excluded this stage; prior exclusions omit numbers. New exclusions in red outline.
                 _subfn_bin_idx_labels(ax, raw, show_mask=(~np.asarray(prior_excl, dtype=bool)), red_mask=np.asarray(new_excl, dtype=bool), y_offset=6.0)
             ## END if show_bin_numbers...
             _subfn_code_labels(ax, reason, [c for c in label_codes if np.any(reason == c)])
@@ -17863,18 +17869,17 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             else:
                 ax.set_xlabel('Time bin index', fontsize=axis_fs, color=fg, fontfamily='Arial')
                 ax.xaxis.set_major_locator(mpl.ticker.MaxNLocator(integer=True, nbins=8))
-        ## END for ax, (letter, ...) in zip(axes_list, stage_specs)...
+        ## END for ax, (letter, stage_key, ...) in zip(axes_list, stage_specs)...
 
         ax_leg = fig.add_axes([legend_left, 0.18, 0.24, 0.70])
         ax_leg.axis('off')
         present_codes = [c for c in ['pli', 'stat', 'short', 'trv', 'intr', 'flick', 'spk', 'mass', 'dur', 'disp', 'fit'] if np.any(reason == c)]
         handles = [
-            Line2D([0], [0], color='C0', linewidth=4, solid_capstyle='butt', label='Decoded position (per time bin)'),
+            Line2D([0], [0], color='C0', linewidth=2, solid_capstyle='butt', label='Decoded position (per time bin)'),
             Line2D([0], [0], marker='$0$', color='none', markeredgecolor='C0', markerfacecolor='black', markersize=9, label='Subsequence-relative bin index'),
             Line2D([0], [0], color='grey', linestyle='--', linewidth=0.5, label='Time bin edges'),
             Line2D([0], [0], color='black', linestyle='-', linewidth=1, label='Kept-run boundary'),
-            Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='Jump > max_jump_distance_cm'),
-            Line2D([0], [0], marker='^', color='C0', markeredgecolor='#C62828', markerfacecolor='C0', markersize=9, linestyle='None', label='Kept-run member'),
+            Line2D([0], [0], marker='^', color='C0', markeredgecolor='black', markerfacecolor='C0', markersize=9, linestyle='None', label='Kept-run member'),
             Line2D([0], [0], color=(0.25, 0.25, 0.25, 0.55), linewidth=1.2, marker='>', markersize=6, label='Position Δ between bins'),
         ]
         handles.extend([Patch(facecolor=color_dict.get(c, 'red'), alpha=0.30, edgecolor='none', label=f'{c}: {reason_desc.get(c, c)}') for c in present_codes])
@@ -17901,4 +17906,147 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
         mpl.rcParams.update(_prev_rc)
 
     extras: Dict[str, Any] = dict(svg_path=svg_path, png_path=png_path, example_bundle_dir=str(bundle_dir), meta=meta, decoder_name=dec, dbg=dbg, n_t=n_t, n_kept_runs=len(kept_runs), reason_counts={str(k): int(np.sum(reason == k)) for k in np.unique(reason)})
+    return fig, extras
+
+
+@function_attributes(short_name='plot_heuristic_v2_pli_1d_conditions_figure', tags=['figure', 'heuristic', 'v2', 'pli', '1D', 'position-like', 'svg', 'publication'], input_requires=[], output_provides=[], uses=['SpatialSubsequencePosthocExplorer.load_epoch_example_bundle', 'PhoPublicationFigureHelper', 'savefig_svg_semantic'], used_by=[], creation_date='2026-12-14 09:00', related_items=['plot_heuristic_v2_subsequence_schematic', 'plot_heuristic_v2_map_step_figure'])
+def plot_heuristic_v2_pli_1d_conditions_figure(save_path: Optional[Union[str, Path]] = None, figsize: Tuple[float, float] = (6.5, 2.6), write_svg: bool = True, write_png: bool = False,
+        example_bundle_dir: Optional[Union[str, Path]] = None) -> Tuple[Any, Dict[str, Any]]:
+    """Publication row of curated real 1D posteriors showing which shapes pass vs fail the position-likeness gate.
+
+    Default bundle is ``example_kdiba_gor01_two_2006-6-12_16-53-46_epoch86`` under the Heuristic V2 Subsequence figure folder.
+    Four pinned bins: kept tight peak, flat/unstructured, unimodal-but-diffuse, and bimodal.
+    ``save_path=None`` returns the figure and does not write.
+    """
+    from pyphoplacecellanalysis.General.Mixins.ExportHelpers import savefig_svg_semantic
+    from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import SpatialSubsequencePosthocExplorer
+
+    def _subfn_require(cond: bool, message: str):
+        if not bool(cond):
+            raise AssertionError(message)
+
+    default_bundle = Path(r"E:\Dropbox (Personal)\Active\Kamran Diba Lab\Pho-Kamran-Meetings\Pho Diba Paper 2023\Figures\UneditedSources\Figure - Heuristic V2 Subsequence\example_kdiba_gor01_two_2006-6-12_16-53-46_epoch86")
+    bundle_dir = Path(example_bundle_dir) if (example_bundle_dir is not None) else default_bundle
+    _subfn_require(bundle_dir.exists(), f'example bundle folder missing: {bundle_dir}')
+    bundle = SpatialSubsequencePosthocExplorer.load_epoch_example_bundle(bundle_dir)
+    meta = dict(bundle['meta'])
+    dbg = dict(bundle['subsequence_debug'] or {})
+    _subfn_require(len(dbg) > 0, f'example bundle has no subsequence_debug.pkl: {bundle_dir}')
+    posterior_by_decoder = bundle['posterior_by_decoder']
+    x_edges = np.asarray(bundle['xbin'], dtype=float)
+    x_centers = 0.5 * (x_edges[:-1] + x_edges[1:])
+    cutoff = float(dbg.get('position_like_score_cutoff', 0.55))
+    fg = '#231F20'
+    drop_c = '#979797'
+    fail_c = '#C62828'
+
+    # Pinned real bins (epoch86): kept peak, flat, diffuse unimodal, bimodal.
+    columns = [
+        ('long_RL', 7, 'position kept', fg, True),
+        ('long_LR', 0, 'no position', fail_c, False),
+        ('short_LR', 1, 'too diffuse', fail_c, False),
+        ('long_LR', 6, 'ambiguous peaks', fail_c, False),
+    ]
+    column_data = []
+    for dec, bin_i, phrase, label_color, is_kept in columns:
+        score = float(dbg['score_by_decoder'][dec][bin_i])
+        reason = str(dbg['reason_by_decoder'][dec][bin_i])
+        posterior = np.asarray(posterior_by_decoder[dec][:, bin_i], dtype=float)
+        map_cm = float(dbg['raw_map_by_decoder'][dec][bin_i])
+        if is_kept:
+            _subfn_require(score >= cutoff, f'kept bin {dec}[{bin_i}] score {score:.3f} did not clear {cutoff}')
+        else:
+            _subfn_require(score < cutoff, f'fail bin {dec}[{bin_i}] score {score:.3f} was not below {cutoff}')
+            _subfn_require(reason == 'pli', f'fail bin {dec}[{bin_i}] reason was {reason}')
+        ## END if is_kept...
+        column_data.append(dict(dec=dec, bin_i=int(bin_i), phrase=phrase, label_color=label_color, is_kept=is_kept, score=score, reason=reason, posterior=posterior, map_cm=map_cm))
+    ## END for dec, bin_i, phrase, label_color, is_kept in columns...
+
+    pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
+    title_fs = float(pub_style.title_font_size)
+    axis_fs = float(pub_style.axis_labelsize)
+    _prev_rc = mpl.rcParams.copy()
+    svg_path = None
+    png_path = None
+    fig = None
+    try:
+        mpl.rcParams.update(pub_style.mpl_rc)
+        mpl.rcParams.update({'font.family': 'Arial', 'savefig.transparent': True, 'axes.unicode_minus': False})
+        fig = plt.figure(figsize=figsize, dpi=220, facecolor='white')
+        fig.patch.set_facecolor('white')
+
+        def _subfn_style_ax(ax):
+            pub_style.apply_to_axes(ax)
+            ax.set_facecolor('white')
+            ax.tick_params(axis='both', colors=fg, labelcolor=fg)
+            for spine_name in ('left', 'bottom'):
+                ax.spines[spine_name].set_color(fg)
+            ## END for spine_name in ('left', 'bottom')...
+            ax.xaxis.set_major_formatter(mpl.ticker.FormatStrFormatter('%.2f'))
+            ax.yaxis.set_major_formatter(mpl.ticker.FormatStrFormatter('%.0f'))
+            ax.yaxis.set_major_locator(mpl.ticker.MaxNLocator(nbins=4, min_n_ticks=2))
+
+        def _subfn_col_axes(bottom: float, height: float, col: int, n_cols: int, gap: float = 0.045, left: float = 0.085, right: float = 0.985):
+            span = right - left
+            width = (span - gap * (n_cols - 1)) / float(n_cols)
+            return fig.add_axes([left + col * (width + gap), bottom, width, height])
+
+        def _subfn_draw_column(ax, col: Dict[str, Any]):
+            curve_color = fg if col['is_kept'] else drop_c
+            map_color = fg if col['is_kept'] else fail_c
+            posterior = np.asarray(col['posterior'], dtype=float)
+            ax.plot([0.0, 0.0], [float(x_edges[0]), float(x_edges[-1])], color='#C8C8C8', lw=0.6, zorder=1)
+            ax.plot(posterior, x_centers, color=curve_color, lw=0.9, zorder=2)
+            peak_p = float(np.nanmax(posterior)) if np.any(np.isfinite(posterior)) else 0.0
+            if np.isfinite(col['map_cm']) and (peak_p > 0.0):
+                ax.plot([0.0, peak_p], [col['map_cm'], col['map_cm']], color=map_color, lw=1.05, zorder=3)
+                ax.scatter([peak_p], [col['map_cm']], s=16, color=map_color, zorder=5, linewidths=0)
+            ## END if np.isfinite(col['map_cm']) and (peak_p > 0.0)...
+            ax.set_ylim(float(x_edges[0]), float(x_edges[-1]))
+            xlim_hi = 0.35 if col['is_kept'] else 0.14
+            ax.set_xlim(-0.01, max(xlim_hi, 1.35 * peak_p if peak_p > 0.0 else xlim_hi))
+            ax.text(0.04, 0.96, f"score {col['score']:.2f}  ·  {col['phrase']}", transform=ax.transAxes, fontsize=5, color=col['label_color'], ha='left', va='top', fontfamily='Arial', zorder=4)
+            ax.text(0.98, 0.04, 'probability', transform=ax.transAxes, fontsize=axis_fs, color=fg, ha='right', va='bottom', fontfamily='Arial', zorder=4)
+
+        n_cols = len(column_data)
+        axes_bottom, axes_height = 0.18, 0.68
+        fig.text(0.006, 0.94, 'A', fontsize=10, fontweight='bold', color=fg, ha='left', va='center', fontfamily='Arial')
+        fig.text(0.030, 0.94, 'Only a single tight peak counts as position-like', fontsize=title_fs, color=fg, ha='left', va='center', fontfamily='Arial')
+
+        axes = []
+        for col_i, col in enumerate(column_data):
+            ax = _subfn_col_axes(axes_bottom, axes_height, col_i, n_cols, gap=0.045)
+            _subfn_style_ax(ax)
+            _subfn_draw_column(ax, col)
+            axes.append(ax)
+        ## END for col_i, col in enumerate(column_data)...
+
+        axes[0].set_ylabel('position (cm)', fontsize=axis_fs, color=fg, labelpad=2, fontfamily='Arial')
+        for ax in axes[1:]:
+            ax.tick_params(axis='y', labelleft=False)
+        ## END for ax in axes[1:]...
+
+        sess = str(meta.get('session_name', ''))
+        ep = int(meta.get('epoch_idx', -1))
+        fig.text(0.50, 0.055, f'{sess}  ·  epoch {ep}  ·  PLI ≥ {cutoff:.2f}  ·  real single-bin posteriors from the example bundle', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+        fig.text(0.50, 0.018, 'Fail columns are ruled out by the position-likeness gate (reason pli). Kept column clears the cutoff with a single tight peak.', ha='center', va='center', fontsize=5, color=fg, fontfamily='Arial')
+
+        if save_path is not None:
+            save_path = Path(save_path)
+            save_path.parent.mkdir(parents=True, exist_ok=True)
+            if write_png:
+                png_path = save_path.with_suffix('.png')
+                fig.savefig(png_path, format='png', dpi=220, facecolor='white', edgecolor='none', bbox_inches=None)
+            if write_svg:
+                svg_target = save_path if (save_path.suffix.lower() == '.svg') else save_path.with_suffix('.svg')
+                svg_path = savefig_svg_semantic(fig, svg_target, transparent=True, bbox_inches=None, pad_inches=0.0)
+            ## END if write_svg...
+        ## END if save_path is not None...
+    finally:
+        mpl.rcParams.update(_prev_rc)
+
+    extras: Dict[str, Any] = dict(
+        svg_path=svg_path, png_path=png_path, example_bundle_dir=str(bundle_dir), meta=meta, dbg=dbg, cutoff=cutoff,
+        columns=[{'dec': c['dec'], 'bin_i': c['bin_i'], 'phrase': c['phrase'], 'score': c['score'], 'reason': c['reason'], 'is_kept': c['is_kept']} for c in column_data],
+    )
     return fig, extras
