@@ -1,8 +1,8 @@
 from copy import deepcopy
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import ClassVar, Dict, Callable, List, Optional, Tuple, Union, Any, Sequence, Literal, Set
-from attrs import define, field
+from attrs import make_class, asdict, astuple, define, field, Factory
 import nptyping as ND
 from nptyping import NDArray
 import numpy as np
@@ -14,12 +14,12 @@ import matplotlib.patches as mpatches # used for plot_epoch_track_assignments
 from flexitext import flexitext ## flexitext version
 
 from neuropy.utils.mixins.enum_helpers import ExtendedEnum # used in TrackAssignmentState
-from neuropy.core.epoch import Epoch, ensure_dataframe
+from neuropy.core.epoch import Epoch, ensure_dataframe, EpochsAccessor, EpochHelpers
 from neuropy.core.user_annotations import UserAnnotationsManager, SessionCellExclusivityRecord
 from neuropy.utils.indexing_helpers import PandasHelpers
 
 from pyphocorehelpers.mixins.key_value_hashable import KeyValueHashableObject
-from pyphocorehelpers.indexing_helpers import partition # needed by `AssigningEpochs` to partition the dataframe by aclus
+from pyphocorehelpers.indexing_helpers import partition, list_of_dicts_to_dict_of_lists # needed by `AssigningEpochs` to partition the dataframe by aclus
 
 from pyphocorehelpers.programming_helpers import metadata_attributes
 from pyphocorehelpers.function_helpers import function_attributes
@@ -30,14 +30,12 @@ from pyphocorehelpers.DataStructure.RenderPlots.MatplotLibRenderPlots import Mat
 from pyphocorehelpers.mixins.serialized import SerializedAttributesAllowBlockSpecifyingClass
 
 from neuropy.utils.result_context import IdentifyingContext, providing_context, DisplaySpecifyingIdentifyingContext
-from neuropy.core.user_annotations import UserAnnotationsManager
-from neuropy.utils.mixins.indexing_helpers import UnpackableMixin, pop_dict_subset
+from neuropy.utils.mixins.indexing_helpers import UnpackableMixin, pop_dict_subset, get_dict_subset
 
-from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.LongShortTrackComputations import SingleBarResult, InstantaneousSpikeRateGroupsComputation
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.LongShortTrackComputations import SingleBarResult, InstantaneousSpikeRateGroupsComputation, JonathanFiringRateAnalysisResult
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.SpikeAnalysis import SpikeRateTrends
 
 from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContextComparingDisplayFunctions.LongShortTrackComparingDisplayFunctions import determine_long_short_pf1D_indicies_sort_by_peak
-from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.LongShortTrackComputations import JonathanFiringRateAnalysisResult
 from pyphoplacecellanalysis.General.Mixins.DataSeriesColorHelpers import DataSeriesColorHelpers
 from neuropy.utils.matplotlib_helpers import FormattedFigureText
 
@@ -49,13 +47,9 @@ import pyphoplacecellanalysis.External.pyqtgraph as pg # pyqtgraph
 import matplotlib.pyplot as plt
 
 from pyphoplacecellanalysis.SpecificResults.fourthYearPresentation import fig_surprise_results, fig_remapping_cells
-from pyphocorehelpers.indexing_helpers import list_of_dicts_to_dict_of_lists
-from neuropy.utils.mixins.indexing_helpers import UnpackableMixin
 
-from attrs import make_class, asdict, astuple, define, field, Factory  # Import the attrs library
 import ipywidgets as widgets
 from IPython.display import display
-from copy import deepcopy
 from IPython import get_ipython  # Import get_ipython to access the user namespace
 
 # Testing:
@@ -66,28 +60,16 @@ _bak_rcParams = mpl.rcParams.copy()
 # %matplotlib qt
 
 
-
-
-from copy import deepcopy
-from typing import List, Optional, Sequence, Tuple
-import numpy as np
-import pandas as pd
-from neuropy.utils.mixins.indexing_helpers import get_dict_subset
-
-
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-11-10 - load the HDF5 Exported Posteriors into a `PhoPaginatedMultiDecoderDecodedEpochsWindow` to view the scores                                                                                                                                                               #
 # ==================================================================================================================================================================================================================================================================================== #
-from datetime import datetime
 import h5py
-from neuropy.utils.result_context import IdentifyingContext
 from pyphocorehelpers.Filesystem.HDF5.hdf5_file_helpers import HDF5_Helper
 from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import SingleEpochDecodedResult, DecodedFilterEpochsResult
-from pyphoplacecellanalysis.Pho2D.data_exporting import LoadedPosteriorContainer
+from pyphoplacecellanalysis.Pho2D.data_exporting import LoadedPosteriorContainer, PosteriorExporting, PosteriorPlottingDatasource
 from pyphoplacecellanalysis.Pho2D.stacked_epoch_slices import PhoPaginatedMultiDecoderDecodedEpochsWindow, DecodedEpochSlicesPaginatedFigureController
 from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import OverlayLabelsPlotData
 from pyphocorehelpers.assertion_helpers import Assert
-from neuropy.core.epoch import EpochsAccessor, EpochHelpers
 
 
 
@@ -648,10 +630,6 @@ class HDF5RecoveredPosteriorRippleViewer:
         return cls.init_from_active_posterior_h5_path(active_posterior_h5_path, collected_outputs_directory=collected_outputs_directory, decoded_posteriors_parsed_h5_files_df=decoded_posteriors_parsed_h5_files_df, restored_by_decoder_epochs=restored_by_decoder_epochs, matching_custom_replay_name_str=matching_custom_replay_name_str, decoding_time_bin_size_str=decoding_time_bin_size_str, cuttoff_date=cuttoff_date, max_subplots_per_page=max_subplots_per_page, overlay_included_columns=overlay_included_columns, sort_by=sort_by, sort_ascending=sort_ascending, defer_show=defer_show, window_name=window_name, window_title=window_title, debug_print=debug_print)
 
 
-@function_attributes(short_name=None, tags=['figure', 'debug', 'posterior', 'h5', 'score'], input_requires=[], output_provides=[], uses=['HDF5RecoveredPosteriorRippleViewer'], used_by=[], creation_date='2026-11-10 16:15', related_items=[])
-def run_main(active_posterior_h5_path: Path, *, collected_outputs_directory: Path, decoded_posteriors_parsed_h5_files_df: pd.DataFrame, restored_by_decoder_epochs: Optional[Dict[str, Dict[str, Dict[str, SingleEpochDecodedResult]]]]=None, matching_custom_replay_name_str: Optional[str]=None, decoding_time_bin_size_str: Optional[str]=None, cuttoff_date: Optional[datetime]=None, **kwargs):
-    """Compatibility wrapper around `HDF5RecoveredPosteriorRippleViewer.init_from_active_posterior_h5_path` (single-session only)."""
-    return HDF5RecoveredPosteriorRippleViewer.init_from_active_posterior_h5_path(active_posterior_h5_path, collected_outputs_directory=collected_outputs_directory, decoded_posteriors_parsed_h5_files_df=decoded_posteriors_parsed_h5_files_df, restored_by_decoder_epochs=restored_by_decoder_epochs, matching_custom_replay_name_str=matching_custom_replay_name_str, decoding_time_bin_size_str=decoding_time_bin_size_str, cuttoff_date=cuttoff_date, **kwargs)
 
 
 
@@ -659,17 +637,12 @@ def run_main(active_posterior_h5_path: Path, *, collected_outputs_directory: Pat
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-11-05 - Hierarchical Session Inventory (displaying counts of time bins/PBEs for each animal/session/etc.                                                                                                                                                                        #
 # ==================================================================================================================================================================================================================================================================================== #
-from typing import Any, Dict, List, Optional, Tuple, Union
-from pathlib import Path
 import os
 import shutil
 
-import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-import matplotlib as mpl
-import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 
 
@@ -2530,8 +2503,6 @@ class LoadedScoreShufflesDataframeAccessor:
 # 2026-10-20 - OpenAI Figure 4 Stats                                                                                                                                                                                                                                                   #
 # ==================================================================================================================================================================================================================================================================================== #
 
-import numpy as np
-import pandas as pd
 from scipy.stats import wasserstein_distance
 import statsmodels.api as sm
 
@@ -3916,84 +3887,7 @@ class PrePostDeltaDistributionComparison:
         return outputs
 
 
-    @function_attributes(short_name=None, tags=['UNUSED', 'Figure 4/S6/S8 Stats', 'stats', 'figure4'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-10-26 15:35', related_items=[])
-    @classmethod
-    def linear_fit(cls, a_df: pd.DataFrame, variable_name: str = 'P_Short', time_variable_name: str = 'delta_aligned_start_t'):
-        """ a simple linear fit to the pre/post period df separately.
-
-        Usage:
-            pre_df, pre_tuple = linear_fit(a_df=pre_df)
-            post_df, post_tuple = linear_fit(a_df=post_df)
-
-            pre_slope, pre_intercept, pre_r_value, pre_p_value, pre_std_err = pre_tuple
-            post_slope, post_intercept, post_r_value, post_p_value, post_std_err = post_tuple
-
-            pre_slope, post_slope
-
-
-        """
-        from scipy.stats import linregress
-        x = a_df[time_variable_name]
-        y = a_df[variable_name]
-        slope, intercept, r_value, p_value, std_err = linregress(x, y)
-        a_df['best_fit'] = intercept + (slope * x)
-        return (a_df, (slope, intercept, r_value, p_value, std_err))
-
-
-    @function_attributes(short_name=None, tags=['UNUSED', 'Figure 4/S6/S8 Stats', 'main', 'stats'], input_requires=[], output_provides=[], uses=['cls.stats_interrupted_timeseries_analysis'], used_by=[], creation_date='2026-10-28 07:36', related_items=[])
-    @classmethod
-    def run_interrupted_timeseries_analysis(cls, df_filter, variable_name: str = 'P_Short', time_variable_name: str = 'delta_aligned_start_t', **kwargs):
-        time_variable_name: str = 'delta_aligned_start_t'
-        variable_name = df_filter.active_plot_variable_name  # usually 'P_Short'
-        df = deepcopy(df_filter.active_plot_df).dropna(subset=[variable_name])
-        pre_df  = df[df[time_variable_name] <= 0]
-        post_df = df[df[time_variable_name] > 0]
-        (its_model, its_tuple) = cls.stats_interrupted_timeseries_analysis(pre_df, post_df, should_plot=True, 
-                                    variable_name=variable_name, time_variable_name=time_variable_name,
-                                    )
-        intercept, pre_slope, level_change, slope_change, post_slope = its_tuple
-
-        # OLS Regression Results                            
-        # ==============================================================================
-        # Dep. Variable:                P_Short   R-squared:                       0.056
-        # Model:                            OLS   Adj. R-squared:                  0.055
-        # Method:                 Least Squares   F-statistic:                     63.22
-        # Date:                Tue, 27 Oct 2026   Prob (F-statistic):           1.03e-39
-        # Time:                        03:43:24   Log-Likelihood:                -1573.6
-        # No. Observations:                3229   AIC:                             3155.
-        # Df Residuals:                    3225   BIC:                             3179.
-        # Df Model:                           3                                         
-        # Covariance Type:            nonrobust                                         
-        # =========================================================================================
-        #                             coef    std err          t      P>|t|      [0.025      0.975]
-        # -----------------------------------------------------------------------------------------
-        # const                     0.3753      0.017     22.461      0.000       0.343       0.408
-        # delta_aligned_start_t     0.0001   2.18e-05      5.140      0.000    6.92e-05       0.000
-        # intervention              0.0820      0.024      3.446      0.001       0.035       0.129
-        # time_interaction      -6.823e-05   3.32e-05     -2.053      0.040      -0.000   -3.05e-06
-        # ==============================================================================
-        # Omnibus:                   145406.152   Durbin-Watson:                   1.952
-        # Prob(Omnibus):                  0.000   Jarque-Bera (JB):              336.695
-        # Skew:                           0.415   Prob(JB):                     7.72e-74
-        # Kurtosis:                       1.653   Cond. No.                     3.15e+03
-        # ==============================================================================
-
-        # Notes:
-        # [1] Standard Errors assume that the covariance matrix of the errors is correctly specified.
-        # [2] The condition number is large, 3.15e+03. This might indicate that there are
-        # strong multicollinearity or other numerical problems.
-        # Pre-intervention slope: 0.000112
-        # Immediate level change: 0.082021
-        # Slope change: -0.000068
-        # Post-intervention slope: 0.000044
-        return (its_model, its_tuple)
-
-
-
-
-
-    @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'mode-ratio'], input_requires=[], output_provides=[], uses=[], used_by=['compute_ordinal_mode_shift'], creation_date='2026-10-28 07:30', related_items=[])
-    @classmethod
+    @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'mode-ratio'], input_requires=[], output_provides=[], uses=[], used_by=['compute_ordinal_mode_shift'], creation_date='2026-10-28 07:30', related_items=[])    @classmethod
     def compute_mode_ratio(cls, df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', low_threshold: float = 0.25, high_threshold: float = 0.75) -> pd.DataFrame:
         """ computes the ratio of >25% quantile and <75% quantile (the histogram's modes)
 
@@ -5977,7 +5871,6 @@ class PrePostDeltaDistributionComparison:
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-10-26 - Factor out Figure S8                                                                                                                                                                                                                                                    #
 # ==================================================================================================================================================================================================================================================================================== #
-import plotly.graph_objects as go
 import plotly.io as pio
 from pyphoplacecellanalysis.Pho2D.plotly.Extensions.plotly_helpers import PlotlyFigureContainer
 from pyphoplacecellanalysis.Pho2D.plotly.plotly_templates import PlotlyHelpers, text_sizes_pts, text_sizes_px
@@ -6228,12 +6121,6 @@ class FigureS8:
         return a_fig
 
 
-    # def _save_publication_svg(a_fig: go.Figure, a_fig_context, figures_parent_folder: Path, basename: Optional[str] = None) -> Path:
-    #     if basename is None:
-    #         basename = a_fig_context.get_description()
-    #     image_save_path = figures_parent_folder.joinpath(f"{basename}.svg")
-    #     a_fig.write_image(image_save_path, engine="kaleido", format="svg")
-    #     return image_save_path
 
     @classmethod
     def _write_transparent_pdf_from_svg(cls, svg_path: Path, pdf_path: Path) -> Path:
@@ -6767,38 +6654,6 @@ class FigureS8:
 
         cls.figures_parent_folder = deepcopy(figures_parent_folder)
 
-        # ## INPUTS: df_filter, additional_filter_predicates, figures_parent_folder
-        # export_suffix: str = "Laps"
-        # base_df = deepcopy(df_filter.original_df_dict["all_sessions_laps_time_bin_df"])
-
-        # heuristic_filter_requirements = {
-        #     # 'mld_mseq_len_ignoring_intrusions_and_repeats': 4,
-        #     'mld_mseq_len_ignoring_intrusions': 4,
-        #     'mld_mseq_tcov': 0.1
-        # }
-        # # ['mld_mseq_len_ignoring_intrusions_and_repeats', 'mld_mseq_tcov']
-
-        # def _heuristic_col(df, col_name: str) -> str:
-        #     """ gets the appropriate heuristic column name for the per-time-bin or per-epoch df columns """
-        #     parent_col: str = f'parent_epoch_{col_name}'
-        #     if parent_col in df.columns:
-        #         return parent_col
-        #     return col_name  # per-epoch: HIGHEST_*; missing → KeyError, same as today
-
-        # additional_filter_predicates.update({
-        #     'is_heuristic_passing': (lambda df: np.logical_and(
-        #         (df[_heuristic_col(df, 'HIGHEST_mseq_len_ignoring_intrusions')] >= heuristic_filter_requirements['mld_mseq_len_ignoring_intrusions']),
-        #         (df[_heuristic_col(df, 'HIGHEST_mseq_tcov')] >= heuristic_filter_requirements['mld_mseq_tcov']),
-        #     ).astype(bool)),
-        # })
-
-        # # keep same column constraints as the widget (replay / tbin / etc.)
-        # base_df = base_df.pho.constrain_df_cols(**active_filter_constraints)
-        # _out_figs_dict, _out_paths_dict = _perform_plot_iteratively_constrained(
-        #     base_df=base_df,
-        #     additional_filter_predicates=additional_filter_predicates,
-        # )
-        # _out_figs_dict["Unfiltered"]
 
         if active_filter_constraints is None:
             # active_filter_constraints = df_filter.get_df_filter_active_constraint_dict() ## live/dynamic
@@ -6810,24 +6665,6 @@ class FigureS8:
             }
 
 
-        # ## INPUTS: df_filter, additional_filter_predicates, 
-
-        # base_constraint_keys = []
-        # base_constraint_keys = ["is_long_duration"]
-
-        # output_suffix: str = '_perTimeBin'
-        # base_df_dict = {'Laps': deepcopy(df_filter.original_df_dict['all_sessions_laps_time_bin_df']).pho.constrain_df_cols(**active_filter_constraints), # keep same column constraints as the widget (replay / tbin / etc.)
-        #     'PBEs': deepcopy(df_filter.original_df_dict['all_sessions_ripple_time_bin_df']).pho.constrain_df_cols(**active_filter_constraints), # keep same column constraints as the widget (replay / tbin / etc.)
-        # }
-        # base_constraint_keys.append("is_track_body")
-        # # constraint_keys = ("is_long_duration", "is_track_body")
-
-
-        # # # ['all_sessions_ripple_df', 'all_sessions_laps_df']
-        # output_suffix: str = '_perEpochs'
-        # base_df_dict = {'Laps': deepcopy(df_filter.original_df_dict['all_sessions_laps_df']).pho.constrain_df_cols(**active_filter_constraints), # keep same column constraints as the widget (replay / tbin / etc.)
-        #     'PBEs': deepcopy(df_filter.original_df_dict['all_sessions_ripple_df']).pho.constrain_df_cols(**active_filter_constraints), # keep same column constraints as the widget (replay / tbin / etc.)
-        # }
         should_drop_constrained_columns: bool = False
 
         base_df_dict_dict = {'_perTimeBin':  {'Laps': deepcopy(df_filter.original_df_dict['all_sessions_laps_time_bin_df']).pho.constrain_df_cols(should_drop_constrained_columns=should_drop_constrained_columns, **active_filter_constraints), # keep same column constraints as the widget (replay / tbin / etc.)
@@ -7467,222 +7304,6 @@ class FigureS8:
         return figures_out_dict
 
 
-# ==================================================================================================================================================================================================================================================================================== #
-# 2026-10-27 - Figure 4/S6/S8 Stats                                                                                                                                                                                                                                                    #
-# ==================================================================================================================================================================================================================================================================================== #
-
-
-
-# Old Bootstrapped Extrema Bins ______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-
-# from copy import deepcopy
-# from typing import Dict
-
-# import numpy as np
-# import pandas as pd
-# from neuropy.utils.indexing_helpers import transpose_nested_dict
-# from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import (
-#     SeriesLetter, AnimalName,
-#     compute_hist_variables, fig4_hist_stats_pho,
-#     plot_fisher_z, plot_earthmovers, plot_kldivergence,
-#     plot_by_animal_split_histogram_figure, plot_by_session_split_histogram_figure,
-# )
-
-# ## INPUTS: df_filter
-# laps_df = deepcopy(df_filter.filtered_df_dict['filtered_all_sessions_laps_time_bin_df'])
-# ripple_df = deepcopy(df_filter.filtered_df_dict['filtered_all_sessions_ripple_time_bin_df'])
-
-# variable_name: str = df_filter.active_plot_variable_name  # usually 'P_Short'
-# nbins: int = 11
-# bin_edges = np.linspace(0.0, 1.0, nbins + 1)
-# a_time_bin_size: float = float(np.atleast_1d(df_filter.time_bin_size)[0])  # or hardcode 0.075
-
-
-# def _split_pre_post(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-#     df = df.dropna(subset=[variable_name, 'delta_aligned_start_t'], how='any')
-#     pre_df = df[df['delta_aligned_start_t'] <= 0].copy()
-#     post_df = df[df['delta_aligned_start_t'] > 0].copy()
-#     return pre_df, post_df
-
-
-# laps_pre_df, laps_post_df = _split_pre_post(laps_df)
-# ripple_pre_df, ripple_post_df = _split_pre_post(ripple_df)
-
-# hist_samples_df_dict: Dict[SeriesLetter, pd.DataFrame] = {
-#     'a': laps_pre_df,      # PreLaps
-#     'b': laps_post_df,     # PostLaps
-#     'c': ripple_pre_df,    # PrePBEs
-#     'd': ripple_post_df,   # PostPBEs
-# }
-
-# hist_counts_dict = {
-#     k: np.histogram(df[variable_name].to_numpy(), bins=bin_edges)[0]
-#     for k, df in hist_samples_df_dict.items()
-# }
-# hist_count_extremas_only_dict = {k: np.array([v[0], v[-1]]) for k, v in hist_counts_dict.items()}
-# hist_count_extrema_ratios = {k: (float(v[0]) / float(v[-1])) for k, v in hist_counts_dict.items()}
-# hist_densities_dict = {k: (v.astype(float) / np.sum(v)) for k, v in hist_counts_dict.items()}
-
-# ## OUTPUTS: hist_counts_dict, hist_densities_dict, hist_count_extremas_only_dict, hist_count_extrema_ratios
-# hist_counts_dict
-# hist_count_extremas_only_dict
-
-# ## Per-animal bags (Animal -> Letter -> DF)
-# hist_animal_split_samples_df_dict: Dict[SeriesLetter, Dict[AnimalName, pd.DataFrame]] = {
-#     a_letter: a_df.pho.partition_df_dict('animal') for a_letter, a_df in hist_samples_df_dict.items()
-# }
-# hist_animal_split_samples_df_dict: Dict[AnimalName, Dict[SeriesLetter, pd.DataFrame]] = transpose_nested_dict(hist_animal_split_samples_df_dict)
-
-# animal_bags: Dict[AnimalName, Dict[SeriesLetter, np.ndarray]] = {}
-# for an_animal_name, a_hist_samples_df_dict in hist_animal_split_samples_df_dict.items():
-#     _counts, hist_count_extremas_only_dict, _ratios, _dens, (bin_edges, bin_values) = compute_hist_variables(hist_samples_df_dict=a_hist_samples_df_dict)
-#     animal_bags[an_animal_name] = deepcopy(hist_count_extremas_only_dict)
-# ## END for an_animal_name, a_hist_samples_df_dict in hist_animal_split_samples_df_dict.items()...
-
-# # OUTPUTS: animal_bags
-# animal_bags
-
-# # animal_bags: {'gor01': {'a': array([6436,  198], dtype=int64),
-# #   'b': array([ 748, 3032], dtype=int64),
-# #   'c': array([431, 165], dtype=int64),
-# #   'd': array([401, 402], dtype=int64)},
-# #  'pin01': {'a': array([1178,   72], dtype=int64),
-# #   'b': array([ 88, 470], dtype=int64),
-# #   'c': array([329,  74], dtype=int64),
-# #   'd': array([131,  91], dtype=int64)},
-# #  'vvp01': {'a': array([430,  23], dtype=int64),
-# #   'b': array([ 76, 206], dtype=int64),
-# #   'c': array([37, 10], dtype=int64),
-# #   'd': array([11,  8], dtype=int64)}}
-
-
-# # np.sum(sim_diffs_dict['KLDIV'] <= 0.0) / num_bootstrap_samples   # fraction with non-positive change
-# # # plus exploratory: stats.ttest_1samp(...)
-# # plot_earthmovers(sim_diffs_dict['EARTHMOVERS'], ...)
-# # plot_kldivergence(sim_diffs_dict['KLDIV'], ...)
-
-
-
-# ==================================================================================================================================================================================================================================================================================== #
-# 2026-10-26 - Animal/Session but not epoch Hierarchical Bootstrapping                                                                                                                                                                                                                 #
-# ==================================================================================================================================================================================================================================================================================== #
-
-# from neuropy.utils.indexing_helpers import NeuroPyDataframeAccessor
-
-
-# end_kwargs = dict(trained_compute_epochs='laps')
-# # end_kwargs = dict(trained_compute_epochs='non_pbe')
-
-# filtered_all_sessions_laps_time_bin_df = deepcopy(df_filter.filtered_df_dict['filtered_all_sessions_laps_time_bin_df']) # deepcopy(all_sessions_laps_time_bin_df)
-# filtered_all_sessions_laps_time_bin_df: pd.DataFrame =  filtered_all_sessions_laps_time_bin_df.neuropy.constrain_df_cols(decoder_identifier='pseudo2D', masked_time_bin_fill_type='dropped', **end_kwargs) # long_RL=0, short_LR=0, short_RL=0, known_named_decoding_epochs_type='laps'
-# filtered_all_sessions_laps_time_bin_df
-
-# filtered_all_sessions_ripple_time_bin_df = deepcopy(df_filter.filtered_df_dict['filtered_all_sessions_ripple_time_bin_df']) # deepcopy(all_sessions_ripple_time_bin_df)
-# filtered_all_sessions_ripple_time_bin_df: pd.DataFrame = filtered_all_sessions_ripple_time_bin_df.neuropy.constrain_df_cols(decoder_identifier='pseudo2D', masked_time_bin_fill_type='dropped', **end_kwargs) # long_RL=0, short_LR=0, short_RL=0, known_named_decoding_epochs_type='laps'
-# filtered_all_sessions_ripple_time_bin_df
-
-
-# ## INPUTS: all_sessions_laps_time_bin_df, all_sessions_ripple_time_bin_df
-# filtered_all_sessions_laps_df = deepcopy(df_filter.filtered_df_dict['filtered_all_sessions_laps_df']) # deepcopy(all_sessions_laps_time_bin_df)
-# filtered_all_sessions_laps_df: pd.DataFrame =  filtered_all_sessions_laps_df.neuropy.constrain_df_cols(decoder_identifier='pseudo2D', masked_time_bin_fill_type='dropped', **end_kwargs) # long_RL=0, short_LR=0, short_RL=0, known_named_decoding_epochs_type='laps'
-# filtered_all_sessions_laps_df
-
-# filtered_all_sessions_ripple_df = deepcopy(df_filter.filtered_df_dict['filtered_all_sessions_ripple_df']) # deepcopy(all_sessions_ripple_time_bin_df)
-# filtered_all_sessions_ripple_df: pd.DataFrame = filtered_all_sessions_ripple_df.neuropy.constrain_df_cols(decoder_identifier='pseudo2D', masked_time_bin_fill_type='dropped', **end_kwargs) # long_RL=0, short_LR=0, short_RL=0, known_named_decoding_epochs_type='laps'
-# filtered_all_sessions_ripple_df
-
-
-# # { 
-# #        'filtered_all_sessions_ripple_df': deepcopy(df_filter.filtered_all_sessions_ripple_df),
-# #         'filtered_all_sessions_ripple_time_bin_df': deepcopy(df_filter.filtered_all_sessions_ripple_time_bin_df),
-# #         'filtered_all_sessions_laps_df': deepcopy(df_filter.filtered_all_sessions_laps_df),
-# #         'filtered_all_sessions_laps_time_bin_df' : deepcopy(df_filter.filtered_all_sessions_laps_time_bin_df),
-# # }
-
-
-# ## OUTPUTS: filtered_all_sessions_laps_time_bin_df, filtered_all_sessions_ripple_time_bin_df, (filtered_all_sessions_laps_df, filtered_all_sessions_ripple_df)
-
-
-# from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import PrePostDeltaDistributionComparison
-# from neuropy.utils.mixins.indexing_helpers import get_dict_subset
-
-# pre_post_delta_stats_distribution_comparison_dict = {}
-# pre_post_delta_stats_results_dict = {}
-
-# _class_kwargs = dict(n_bootstrap=10000, random_state=1337, sampling_unit='session')
-# _run_kwargs = dict(perform_block_permutation_test=True,
-#                     # sampling_unit='animal',  # or 'session'
-#                     sampling_unit='session',
-#                 )
-
-# # grainularity_options = {f'by-time-bin': f'_perTimeBin', 'by-epoch':'_perEpochs'}
-# grainularity_options = ['_perTimeBin', '_perEpochs']
-# _filter_dfs_dict = {'_perEpochs': {'Laps': filtered_all_sessions_laps_df, 'PBEs': filtered_all_sessions_ripple_df},
-#                     '_perTimeBin': {'Laps': filtered_all_sessions_laps_time_bin_df, 'PBEs': filtered_all_sessions_ripple_time_bin_df}}
-
-# for a_grainularity, a_dict in _filter_dfs_dict.items():
-
-#     for an_epoch_name, df in a_dict.items():
-#         # for an_epoch_name, df in {'Laps': filtered_all_sessions_laps_time_bin_df, 'PBEs': filtered_all_sessions_ripple_time_bin_df}.items():
-#         # for an_epoch_name, df in {'Laps': filtered_all_sessions_laps_df, 'PBEs': filtered_all_sessions_ripple_df}.items():
-#         # active_key: str = an_epoch_name
-
-#         active_key: str = '_'.join([a_grainularity, an_epoch_name])
-#         # g = filtered_all_sessions_ripple_time_bin_df.groupby(['animal', 'session_name', 'parent_epoch_id'], dropna=False)['pre_post_delta_category']
-#         # bad = g.nunique()
-#         # bad = bad[bad > 1]
-#         # print(bad.head())
-#         # print('n mixed groups', len(bad), 'n nan parent_epoch_id', filtered_all_sessions_ripple_time_bin_df['parent_epoch_id'].isna().sum())
-
-#         pre_post_delta_stats_distribution_comparison_dict[active_key] = PrePostDeltaDistributionComparison(df, **_class_kwargs)
-#         pre_post_delta_stats_results_dict[active_key] = pre_post_delta_stats_distribution_comparison_dict[active_key].run(**_run_kwargs)
-
-#         print({
-#             k: v for k, v in pre_post_delta_stats_results_dict[active_key].items()
-#             if k not in ('animal_summary', 'permutation_results', 'session_summary')
-#         })
-
-#         # display(pre_post_delta_results_dict[an_epoch_name]['animal_summary'])
-#         # pre_post_delta_results_dict[an_epoch_name]['session_summary']
-
-#     ## END for an_epoch_name, df in ...
-
-# ## END for a_grainularity, a_dict in _filter_dfs_dict.items()...
-
-# ## OUTPUTS: pre_post_delta_distribution_comparison_dict, pre_post_delta_results_dict
-# # {'comparison': 'pre-delta vs post-delta', 'sampling_unit': 'session', 'p_value_effect': 'mean_difference_post_minus_pre', 'wasserstein_1': 0.34990765382605804, 'wasserstein_1_bootstrap_95ci': (0.2892773195070399, 0.4116581170350606), 'mean_difference_post_minus_pre': 0.34990765382605865, 'median_difference_post_minus_pre': 0.5671199119523261, 'p_value': 0.0009995002498750624, 'n_animals': 3, 'n_sessions': 12, 'n_laps_pre': None, 'n_laps_post': None, 'n_bins_pre': 252, 'n_bins_post': 218, 'block_length_laps': 5, 'mean_difference_bootstrap_95ci': (0.2894704007111565, 0.411809699351879)}
-# # {'comparison': 'pre-delta vs post-delta', 'sampling_unit': 'session', 'p_value_effect': 'mean_difference_post_minus_pre', 'wasserstein_1': 0.2289006107063542, 'wasserstein_1_bootstrap_95ci': (0.13084789106492914, 0.31555707604088457), 'mean_difference_post_minus_pre': 0.22890061070575576, 'median_difference_post_minus_pre': 0.49047066443769377, 'p_value': 0.0014992503748125937, 'n_animals': 3, 'n_sessions': 12, 'n_laps_pre': None, 'n_laps_post': None, 'n_bins_pre': 494, 'n_bins_post': 480, 'block_length_laps': 5, 'mean_difference_bootstrap_95ci': (0.08607401931188968, 0.2986915300711381)}
-# # {'comparison': 'pre-delta vs post-delta', 'sampling_unit': 'session', 'p_value_effect': 'mean_difference_post_minus_pre', 'wasserstein_1': 0.46730290285742065, 'wasserstein_1_bootstrap_95ci': (0.34951288392966806, 0.559555311766802), 'mean_difference_post_minus_pre': 0.4673029028574142, 'median_difference_post_minus_pre': 0.731446287686231, 'p_value': 0.0009995002498750624, 'n_animals': 3, 'n_sessions': 12, 'n_laps_pre': None, 'n_laps_post': None, 'n_bins_pre': 12271, 'n_bins_post': 8330, 'block_length_laps': 5, 'mean_difference_bootstrap_95ci': (0.3497991770372044, 0.5664152666835826)}
-# # {'comparison': 'pre-delta vs post-delta', 'sampling_unit': 'session', 'p_value_effect': 'mean_difference_post_minus_pre', 'wasserstein_1': 0.1506443390419763, 'wasserstein_1_bootstrap_95ci': (0.09257872542339074, 0.19319929389259136), 'mean_difference_post_minus_pre': 0.15064433904014948, 'median_difference_post_minus_pre': 0.25815120846333883, 'p_value': 0.001999000499750125, 'n_animals': 3, 'n_sessions': 12, 'n_laps_pre': None, 'n_laps_post': None, 'n_bins_pre': 1614, 'n_bins_post': 1615, 'block_length_laps': 5, 'mean_difference_bootstrap_95ci': (0.09447508799250623, 0.18319471501909232)}
-
-
-# _stats_output_keys = ['wasserstein_1', 'wasserstein_1_bootstrap_95ci', 'mean_difference_post_minus_pre', 'mean_difference_bootstrap_95ci', 'p_value']
-# {k:get_dict_subset(v, _stats_output_keys) for k, v in pre_post_delta_stats_results_dict.items()}
-
-# # {'_perEpochs_Laps': {'wasserstein_1': 0.34990765382605804,
-# #   'wasserstein_1_bootstrap_95ci': (0.2892773195070399, 0.4116581170350606),
-# #   'mean_difference_post_minus_pre': 0.34990765382605865,
-# #   'mean_difference_bootstrap_95ci': (0.2894704007111565, 0.411809699351879),
-# #   'p_value': 0.0009995002498750624},
-# #  '_perEpochs_PBEs': {'wasserstein_1': 0.2289006107063542,
-# #   'wasserstein_1_bootstrap_95ci': (0.13084789106492914, 0.31555707604088457),
-# #   'mean_difference_post_minus_pre': 0.22890061070575576,
-# #   'mean_difference_bootstrap_95ci': (0.08607401931188968, 0.2986915300711381),
-# #   'p_value': 0.0014992503748125937},
-# #  'by-time-bin_Laps': {'wasserstein_1': 0.46730290285742065,
-# #   'wasserstein_1_bootstrap_95ci': (0.34951288392966806, 0.559555311766802),
-# #   'mean_difference_post_minus_pre': 0.4673029028574142,
-# #   'mean_difference_bootstrap_95ci': (0.3497991770372044, 0.5664152666835826),
-# #   'p_value': 0.0009995002498750624},
-# #  'by-time-bin_PBEs': {'wasserstein_1': 0.1506443390419763,
-# #   'wasserstein_1_bootstrap_95ci': (0.09257872542339074, 0.19319929389259136),
-# #   'mean_difference_post_minus_pre': 0.15064433904014948,
-# #   'mean_difference_bootstrap_95ci': (0.09447508799250623, 0.18319471501909232),
-# #   'p_value': 0.001999000499750125}}
-
-
-
-
 
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-10-23 - MostLikelyDecoder Column Creation                                                                                                                                                                                                                                       #
@@ -8009,9 +7630,7 @@ class BestOverallScoreDataframeAccessor:
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-10-22 - Extract out Figure 5 Meas v. Decoded Occupancy code                                                                                                                                                                                                                     #
 # ==================================================================================================================================================================================================================================================================================== #
-from pyphoplacecellanalysis.Pho2D.data_exporting import LoadedPosteriorContainer
 from pyphoplacecellanalysis.Pho2D.track_shape_drawing import LinearTrackInstance
-from neuropy.core.user_annotations import UserAnnotationsManager
 import neuropy.utils.type_aliases as types
 
 loaded_track_limits = {'long_xlim': np.array([59.0774, 228.69]),
@@ -10585,7 +10204,12 @@ class Figure5:
     @classmethod
     def occupancy_long_short_from_map_contrib(cls, contrib_df: pd.DataFrame, time_bin_size: Optional[float] = None, use_joint_P_x_d_given_t_occupancy: bool = True, decoder_names: Optional[Sequence[str]] = None,
                                                binned_x_col: str = 'binned_x_decoded_most_likely', x_col: str = 'most_likely_positions_1D') -> Dict[str, Dict[str, Dict[str, Any]]]:
-        """MAP hard occupancy split by winning Long vs Short track (decoder-marginal mass); leaf is ``{'long','short'}``."""
+        """Soft occupancy from per-decoder MAP bins only, then merge LR+RL → ``{'long','short'}``.
+
+        For each time-bin row and each of the four decoders: take that decoder's soft vector (optionally joint-renormed over (decoder, pos)
+        so total mass equals ``time_bin_size``), find its MAP position, and keep only that bin's soft seconds (other positions contribute 0).
+        Long/Short leaves sum the MAP soft mass from ``long_*`` / ``short_*`` decoders. ``binned_x_col`` / ``x_col`` are unused (kept for call-site compat).
+        """
         import json
         assert contrib_df is not None and len(contrib_df) > 0, "contrib_df is empty"
         if decoder_names is None:
@@ -10595,6 +10219,7 @@ class Figure5:
         long_names = [d for d in decoder_names if str(d).startswith('long')]
         short_names = [d for d in decoder_names if str(d).startswith('short')]
         assert len(long_names) > 0 and len(short_names) > 0, f"need long_* and short_* in decoder_names={decoder_names}"
+        _ = (binned_x_col, x_col)  # unused; MAP is per-decoder soft argmax
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         decoded_seconds_by_session: Dict[str, Dict[str, Dict[str, Any]]] = {}
 
@@ -10603,7 +10228,6 @@ class Figure5:
             n_pos = int(sess_df['n_pos'].iloc[0]) if ('n_pos' in sess_df.columns) else int(len(xbin_centers))
             if len(xbin_centers) != n_pos:
                 xbin_centers = np.arange(n_pos, dtype=float) + 0.5
-            xbin_bin_ids = np.arange(n_pos, dtype=int) + 1
             decoded_seconds_by_session[str(session_name)] = {}
             for epoch_type in ['laps', 'PBEs']:
                 epoch_df = sess_df[sess_df['epoch_type'] == epoch_type]
@@ -10617,37 +10241,28 @@ class Figure5:
                     long_occ = np.zeros((n_pos,), dtype=float)
                     short_occ = np.zeros((n_pos,), dtype=float)
                     for _idx, row in period_df.iterrows():
-                        soft_stack = cls._soft_stack_from_contrib_row(row, decoder_names=decoder_names)
+                        soft_stack = cls._soft_stack_from_contrib_row(row, decoder_names=decoder_names)  # (n_decoders, n_pos)
                         dt = float(row['time_bin_size']) if pd.notna(row.get('time_bin_size', np.nan)) else (float(time_bin_size) if time_bin_size is not None else np.nan)
                         if use_joint_P_x_d_given_t_occupancy:
                             denom = float(np.nansum(soft_stack))
-                            if (not np.isfinite(denom)) or (denom <= 0):
+                            if (not np.isfinite(denom)) or (denom <= 0) or (not np.isfinite(dt)) or (dt <= 0):
                                 continue
-                            probs = soft_stack / denom
-                            marg = np.nansum(probs, axis=1)
-                        else:
-                            if (not np.isfinite(dt)) or (dt <= 0):
+                            soft_stack = soft_stack * (dt / denom)
+                        for d_idx, decoder_name in enumerate(decoder_names):
+                            vec = np.asarray(soft_stack[d_idx], dtype=float)
+                            if (len(vec) == 0) or (not np.any(np.isfinite(vec))):
                                 continue
-                            marg = np.nansum(soft_stack, axis=1) / dt
-                        name_to_marg = {d: float(marg[i]) for i, d in enumerate(decoder_names)}
-                        long_mass = float(np.nansum([name_to_marg[d] for d in long_names]))
-                        short_mass = float(np.nansum([name_to_marg[d] for d in short_names]))
-                        track_key = 'long' if (long_mass >= short_mass) else 'short'
-                        if (binned_x_col in period_df.columns) and pd.notna(row.get(binned_x_col, np.nan)):
-                            bin_id = int(row[binned_x_col])
-                        elif (x_col in period_df.columns) and pd.notna(row.get(x_col, np.nan)):
-                            nearest = int(np.argmin(np.abs(float(row[x_col]) - xbin_centers)))
-                            bin_id = nearest + 1
-                        else:
-                            continue
-                        if bin_id not in xbin_bin_ids:
-                            continue
-                        pos_i = int(bin_id - 1)
-                        add_dt = dt if (np.isfinite(dt) and dt > 0) else 0.0
-                        if track_key == 'long':
-                            long_occ[pos_i] += add_dt
-                        else:
-                            short_occ[pos_i] += add_dt
+                            map_i = int(np.nanargmax(vec))
+                            if (map_i < 0) or (map_i >= n_pos):
+                                continue
+                            val = float(vec[map_i])
+                            if (not np.isfinite(val)) or (val <= 0):
+                                continue
+                            if str(decoder_name).startswith('long'):
+                                long_occ[map_i] += val
+                            elif str(decoder_name).startswith('short'):
+                                short_occ[map_i] += val
+                        ## END for d_idx, decoder_name in enumerate(decoder_names)...
                     ## END for _idx, row in period_df.iterrows()...
                     if pre_post not in decoded_seconds_by_session[str(session_name)]:
                         decoded_seconds_by_session[str(session_name)][pre_post] = {}
@@ -10770,7 +10385,7 @@ class Figure5:
         variants: Dict[str, Dict[str, Dict[str, Dict[str, Any]]]] = {}
         variants['conf90-soft'] = _subfn_with_heuristic(conf_df)
 
-        ## 2) MAP-only Long/Short
+        ## 2) Per-decoder MAP soft → Long/Short (each decoder keeps only its MAP-bin soft mass)
         map_all = cls.occupancy_long_short_from_map_contrib(fig5_contrib_df, time_bin_size=time_bin_size, use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy)
         map_cfg: Dict[str, Dict[str, Dict[str, Any]]] = {'all': map_all}
         heur_src = fig5_contrib_filtered_dfs.get('heuristic-filtered')
@@ -10918,68 +10533,6 @@ class Figure5:
         return out
 
 
-# ==================================================================================================================== #
-# 2023-06-29 - Build Properly sorted ratemaps with potentially missing entries                                         #
-# ==================================================================================================================== #
-
-from neuropy.plotting.ratemaps import _help_plot_ratemap_neuronIDs # required for build_shared_sorted_neuronIDs
-
-@function_attributes(short_name=None, tags=['active', 'sort', 'neuron_ids'], input_requires=[], output_provides=[], uses=['_help_plot_ratemap_neuronIDs'], used_by=[], creation_date='2023-06-29 07:46', related_items=[])
-def build_shared_sorted_neuronIDs(ratemap, included_unit_neuron_IDs, sort_ind):
-    """ 
-    
-    `sort_ind` should be the indicies to sort `included_unit_neuron_IDs`.
-        `included_unit_neuron_IDs` may include entries not present in `ratemap`.
-    
-    Usage:
-        ratemap = long_pf1D.ratemap
-        included_unit_neuron_IDs = EITHER_subset.track_exclusive_aclus
-        rediculous_final_sorted_all_included_neuron_ID, rediculous_final_sorted_all_included_pfmap = build_shared_sorted_neuronIDs(ratemap, included_unit_neuron_IDs, sort_ind=new_all_aclus_sort_indicies.copy())
-    """
-    if not isinstance(sort_ind, np.ndarray):
-        sort_ind = np.array(sort_ind)
-    assert np.size(included_unit_neuron_IDs) == np.size(sort_ind), f"`sort_ind` should be the indicies to sort `included_unit_neuron_IDs`."
-
-    #TODO 2023-06-29 06:50: - [ ] SOOO CLOSE. This is the right way to do it... the way that's done in `neuropy.plotting.ratemaps.plot_ratemap_1D`, but because i'm trying to plot the ratemaps as a heatmap I need to fill the missing entries with appropriately sized np.nans or something.
-    active_maps, title_substring, included_unit_indicies = _help_plot_ratemap_neuronIDs(ratemap, included_unit_neuron_IDs=included_unit_neuron_IDs, debug_print=True)
-    n_neurons = len(included_unit_indicies) # n_neurons includes Non-active neurons without a placefield if they're provided in included_unit_indicies.
-    if not isinstance(included_unit_indicies, np.ndarray):
-        included_unit_indicies = np.array(included_unit_indicies)
-    included_unit_indicies
-
-    needed_empty_map_shape = np.shape(active_maps)[1:]
-
-    sorted_included_unit_indicies = included_unit_indicies[sort_ind]
-    rediculous_final_sorted_all_included_pfmap = []
-    rediculous_final_sorted_all_included_neuron_ID = []
-
-    for i, curr_included_unit_index in enumerate(sorted_included_unit_indicies):
-        # `curr_included_unit_index` is either an index into the `included_unit_neuron_IDs` array or None
-        ### Three things must be considered for each "row" of the plot: 1. the pfmap curve values, 2. the cell id label displayed to the left of the row, 3. the color which is used for the row.
-        if curr_included_unit_index is not None:
-            # valid neuron ID, access like normal
-            pfmap = active_maps[curr_included_unit_index]
-            # normal (non-shared mode)
-            curr_ratemap_relative_neuron_IDX = curr_included_unit_index
-            curr_neuron_ID = ratemap.neuron_ids[curr_ratemap_relative_neuron_IDX]
-            
-        else:
-            # invalid neuron ID, generate blank entry
-            curr_ratemap_relative_neuron_IDX = None # This neuron_ID doesn't correspond to a neuron_IDX in the current ratemap, so we'll mark this value as None
-            assert included_unit_neuron_IDs is not None
-            curr_neuron_ID = included_unit_neuron_IDs[sort_ind[i]]
-
-            # pfmap = np.zeros((np.shape(active_maps)[1],)) # fully allocated new array of zeros
-            pfmap = np.zeros(needed_empty_map_shape) # fully allocated new array of zeros
-            
-        rediculous_final_sorted_all_included_pfmap.append(pfmap)
-        rediculous_final_sorted_all_included_neuron_ID.append(curr_neuron_ID)
-
-    rediculous_final_sorted_all_included_neuron_ID = np.array(rediculous_final_sorted_all_included_neuron_ID)
-    
-    rediculous_final_sorted_all_included_pfmap = np.vstack(rediculous_final_sorted_all_included_pfmap)
-    # rediculous_final_sorted_all_included_pfmap.shape # (68, 117)
-    return rediculous_final_sorted_all_included_neuron_ID, rediculous_final_sorted_all_included_pfmap
 
 # ==================================================================================================================== #
 # 2023-06-27 - Paper Figure 1 Code                                                                                     #
@@ -11004,16 +10557,6 @@ class TrackAssignmentState(ExtendedEnum):
     def displayColorList(cls):
         return cls.build_member_value_dict(['grey', 'blue', 'red', 'black'])
     
-    # track_assignment = epoch['track_assignment'].decision.name
-    # # Set the color of the epoch based on the track assignment
-    # if track_assignment == 'UNASSIGNED':
-    #     color = 'grey'
-    # elif track_assignment == 'LONG_TRACK':
-    #     color = 'blue'
-    # elif track_assignment == 'SHORT_TRACK':
-    #     color = 'red'
-    # elif track_assignment == 'NEITHER':
-    #     color = 'black'
 
 @define(slots=False, frozen=True)
 class TrackAssignmentDecision(KeyValueHashableObject):
@@ -11210,15 +10753,6 @@ class AssigningEpochs:
             track_assignment = epoch['track_assignment'].decision
             track_assignment_color = track_assignment.displayColor
 
-            # # Set the color of the epoch based on the track assignment
-            # if track_assignment == 'UNASSIGNED':
-            #     color = 'grey'
-            # elif track_assignment == 'LONG_TRACK':
-            #     color = 'blue'
-            # elif track_assignment == 'SHORT_TRACK':
-            #     color = 'red'
-            # elif track_assignment == 'NEITHER':
-            #     color = 'black'
 
             # Draw a rectangle for the epoch
             ax.add_patch(plt.Rectangle((i, len(ax.get_yticks())), 1, 1, color=track_assignment_color))
@@ -11247,21 +10781,6 @@ class AssigningEpochs:
         fig, axs = assigning_epochs_obj._subfn_plot_epoch_track_assignments(axis_idx=axis_idx, defer_render=True)
 
         ## User Assignment:
-        # # Partition based on whether the user included the epoch in the long or short track in the user-included epochs:
-        # is_user_exclusive_L = np.logical_and(assigning_epochs_obj.unassigned_epochs_df['long_is_user_included'], np.logical_not(assigning_epochs_obj.unassigned_epochs_df['short_is_user_included']))
-        # is_user_exclusive_S = np.logical_and(assigning_epochs_obj.unassigned_epochs_df['short_is_user_included'], np.logical_not(assigning_epochs_obj.unassigned_epochs_df['long_is_user_included']))
-        # is_user_unassigned_in_both_epochs = np.logical_and(np.logical_not(assigning_epochs_obj.unassigned_epochs_df['short_is_user_included']), np.logical_not(assigning_epochs_obj.unassigned_epochs_df['long_is_user_included'])) # the user said it was bad in both epochs, so assign it to neither with high confidence
-
-        # # NOTE: be sure to assign to the filter_epochs_df, not the unassigned_epochs_df, because the unassigned_epochs_df is a subset of the filter_epochs_df, and we want to assign to the filter_epochs_df so that the unassigned_epochs_df will be a subset of the filter_epochs_df:
-        # # assign the user_exclusive_L to long_track:
-        # assigning_epochs_obj.filter_epochs_df.loc[is_user_exclusive_L, 'track_assignment'] = TrackAssignmentDecision(TrackAssignmentState.LONG_TRACK, 1.0)
-        # # assign the user_exclusive_S to short_track:
-        # assigning_epochs_obj.filter_epochs_df.loc[is_user_exclusive_S, 'track_assignment'] = TrackAssignmentDecision(TrackAssignmentState.SHORT_TRACK, 1.0)
-        # # assign the user_unassigned_in_both_epochs to neither:
-        # assigning_epochs_obj.filter_epochs_df.loc[is_user_unassigned_in_both_epochs, 'track_assignment'] = TrackAssignmentDecision(TrackAssignmentState.NEITHER, 1.0)
-
-        # assigning_epochs_obj.filter_epochs_df[is_user_exclusive_S]
-        # assigning_epochs_obj.filter_epochs_df[is_user_exclusive_L]
         axis_idx = axis_idx + 1
         assigning_epochs_obj._debug_print_assignment_statuses()
         fig, axs = assigning_epochs_obj._subfn_plot_epoch_track_assignments(axis_idx=axis_idx, fig=fig, axs=axs, defer_render=True)
@@ -11322,21 +10841,6 @@ def PAPER_FIGURE_figure_1_add_replay_epoch_rasters(curr_active_pipeline, allow_i
 
     ## TODO: need to usee the actual LxC/SxCs (hand-picked) instead of the ones based on placefields.
     filter_epoch_spikes_df, filter_epochs_df = assigning_epochs_obj.determine_if_contains_active_set_exclusive_cells(spikes_df, exclusive_aclus=EITHER_subset.track_exclusive_aclus, short_exclusive=short_exclusive, long_exclusive=long_exclusive, included_neuron_ids=included_neuron_ids) # adds 'active_unique_aclus'    
-
-    # filter_epoch_spikes_df, filter_epochs_df = assigning_epochs_obj._find_example_epochs(spikes_df, EITHER_subset.track_exclusive_aclus, included_neuron_ids=included_neuron_ids) # adds 'active_unique_aclus'
-    # # epoch_contains_any_exclusive_aclus.append(np.isin(epoch_spikes_unique_aclus, exclusive_aclus).any())
-    # filter_epochs_df['has_SHORT_exclusive_aclu'] = [np.isin(epoch_spikes_unique_aclus, short_exclusive.track_exclusive_aclus).any() for epoch_spikes_unique_aclus in filter_epochs_df['active_unique_aclus']]
-    # filter_epochs_df['has_LONG_exclusive_aclu'] = [np.isin(epoch_spikes_unique_aclus, long_exclusive.track_exclusive_aclus).any() for epoch_spikes_unique_aclus in filter_epochs_df['active_unique_aclus']]
-
-    # Get the manual user annotations to determine the good replays for both long/short decoding:
-    # assigning_epochs_obj.filter_by_user_selections(curr_active_pipeline=curr_active_pipeline, allow_interactive_selection=allow_interactive_good_epochs_selection)
-
-    #### Finally, get only the epochs that meet the criteria:
-
-    # # only include those with one or more exclusive aclu:
-    # considered_filter_epochs_df = filter_epochs_df[filter_epochs_df.contains_one_exclusive_aclu].copy()
-    # # require inclusion for long or short:
-    # considered_filter_epochs_df = considered_filter_epochs_df[np.logical_xor(filter_epochs_df['long_is_user_included'], filter_epochs_df['short_is_user_included'])]
 
     # Get separate long-side/short-side candidate replays:
     if 'long_is_user_included' not in filter_epochs_df:
@@ -11402,11 +10906,6 @@ def PAPER_FIGURE_figure_1_full(curr_active_pipeline, defer_show=False, save_figu
     long_pf2D, short_pf2D, global_pf2D = long_results.pf2D, short_results.pf2D, global_results.pf2D
     decoding_time_bin_size = long_one_step_decoder_1D.time_bin_size # 1.0/30.0 # 0.03333333333333333
 
-    ## Get global 'long_short_post_decoding' results:
-    # curr_long_short_post_decoding = curr_active_pipeline.global_computation_results.computed_data['long_short_post_decoding']
-    # expected_v_observed_result, curr_long_short_rr = curr_long_short_post_decoding.expected_v_observed_result, curr_long_short_post_decoding.rate_remapping
-    # rate_remapping_df, high_remapping_cells_only = curr_long_short_rr.rr_df, curr_long_short_rr.high_only_rr_df
-    # Flat_epoch_time_bins_mean, Flat_decoder_time_bin_centers, num_neurons, num_timebins_in_epoch, num_total_flat_timebins, is_short_track_epoch, is_long_track_epoch, short_short_diff, long_long_diff = expected_v_observed_result.Flat_epoch_time_bins_mean, expected_v_observed_result.Flat_decoder_time_bin_centers, expected_v_observed_result.num_neurons, expected_v_observed_result.num_timebins_in_epoch, expected_v_observed_result.num_total_flat_timebins, expected_v_observed_result.is_short_track_epoch, expected_v_observed_result.is_long_track_epoch, expected_v_observed_result.short_short_diff, expected_v_observed_result.long_long_diff
     # ==================================================================================================================== #
     # Show 1D Placefields for both Short and Long (top half of the figure)                                                 #
     # ==================================================================================================================== #
@@ -12834,185 +12333,6 @@ def add_extra_spike_rate_trends(curr_active_pipeline) -> InstantaneousSpikeRateG
 
 
 # ==================================================================================================================== #
-# 2024-09-05 Firing Rate Regression Lines                                                                              #
-# ==================================================================================================================== #
-from sklearn.linear_model import LinearRegression
-
-class LongShortFRRegression:
-    """
-    from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import LongShortFRRegression
-    import matplotlib
-    from neuropy.utils.matplotlib_helpers import matplotlib_configuration_update
-
-    _bak = matplotlib_configuration_update(is_interactive=True, backend='Qt5Agg')
-
-    (model_L, model_S), (fig, ax) = LongShortFRRegression.compute_laps_replay_regression(neuron_replay_stats_table)
-    (model_L, model_S), (fig, ax) = LongShortFRRegression.compute_laps_replay_opposite_regression(neuron_replay_stats_table)
-
-    """
-    @classmethod
-    def compute_regression_line(cls, X, y, name: str, ax=None):
-        from neuropy.utils.matplotlib_helpers import build_or_reuse_figure
-
-        # Fit the regression model
-        model = LinearRegression()
-        model.fit(X, y)
-
-        # Make predictions
-        y_pred = model.predict(X)
-
-        # Plot the results
-        if ax is None:
-            # fig = build_or_reuse_figure(fignum=kwargs.pop('fignum', None), fig=kwargs.pop('fig', None), fig_idx=kwargs.pop('fig_idx', 0), figsize=kwargs.pop('figsize', (10, 4)), dpi=kwargs.pop('dpi', None), constrained_layout=True) # , clear=True
-            fig, ax = plt.subplots()
-        else:
-            fig = plt.gcf()
-            
-        # plt.figure(clear=True)
-        ax.scatter(X, y, label=f'Data {name}', alpha=0.7) # , color='blue'
-        ax.plot(X, y_pred, label=f'Regression {name}', alpha=0.7) # , color='red'
-        plt.xlabel('Non-Replay Mean')
-        plt.ylabel('Replay Mean')
-        plt.legend()
-        # ax.show()
-
-        # Retrieve the slope
-        slope = model.coef_[0]
-        
-        # Print the slope
-        print("Slope:", slope)
-        
-        return model, (fig, ax)
-
-    @classmethod
-    def compute_laps_replay_regression(cls, neuron_replay_stats_table: pd.DataFrame, long_replay_mean_col: str = 'long_replay_mean', long_non_replay_mean_col: str = 'long_non_replay_mean', short_replay_mean_col: str = 'short_replay_mean', short_non_replay_mean_col: str = 'short_non_replay_mean') -> tuple:
-        """ computes the laps vs. replay 
-        
-        """        
-        # Specify columns to convert to float
-        columns_to_convert = [long_replay_mean_col, long_non_replay_mean_col, short_replay_mean_col, short_non_replay_mean_col]
-
-        # Convert specified columns to float
-        neuron_replay_stats_table[columns_to_convert] = neuron_replay_stats_table[columns_to_convert].astype(float)
-
-        # Long Track Replay|Laps FR Figure
-        cleaned_df = neuron_replay_stats_table.dropna(subset=[long_replay_mean_col, long_non_replay_mean_col], inplace=False, how='any')
-        np.sum(cleaned_df[[long_replay_mean_col, long_non_replay_mean_col, short_replay_mean_col, short_non_replay_mean_col]].isna())
-
-        X = cleaned_df[[long_non_replay_mean_col]].to_numpy().astype(float)
-        y = cleaned_df[long_replay_mean_col].to_numpy().astype(float)
-
-        assert np.sum(np.isnan(X)) == 0
-        assert np.sum(np.isnan(y)) == 0
-
-        model_L, (fig, ax) = cls.compute_regression_line(X, y, name='long')
-
-        # Short Track Replay|Laps FR Figure
-        cleaned_df = neuron_replay_stats_table.dropna(subset=[short_replay_mean_col, short_non_replay_mean_col], inplace=False, how='any')[[short_replay_mean_col, short_non_replay_mean_col]]
-        cleaned_df[[short_replay_mean_col, short_non_replay_mean_col]] = cleaned_df[[short_replay_mean_col, short_non_replay_mean_col]].astype(float)
-        cleaned_df = cleaned_df.dropna(subset=[short_replay_mean_col, short_non_replay_mean_col], inplace=False, how='any')
-
-        X = cleaned_df[[short_non_replay_mean_col]].to_numpy().astype(float)
-        y = cleaned_df[short_replay_mean_col].to_numpy().astype(float)
-
-        assert np.sum(np.isnan(X)) == 0
-        assert np.sum(np.isnan(y)) == 0
-
-        model_S, (fig, ax) = cls.compute_regression_line(X, y, name='short', ax=ax)
-        ax.set_aspect(1.)
-        plt.title('Non-PBE/PBE Firing Rate Gain Factor Regression for Long+Short')
-
-        slopes_string = '\n'.join([f"{a_name}: {model.coef_[0]:.4f}" for a_name, model in dict(zip(('Long', 'Short'), (model_L, model_S))).items()])
-        
-        ax.text(0.05, 0.95, f'Slope:\n{slopes_string}', transform=ax.transAxes, fontsize=12,
-                verticalalignment='bottom', bbox=dict(boxstyle='round,pad=0.3', edgecolor='black', facecolor='white'))
-        
-        fig.show()
-
-        return (model_L, model_S), (fig, ax)
-
-
-
-
-    @classmethod
-    def compute_laps_replay_opposite_regression(cls, neuron_replay_stats_table):
-        ## INPUTS: neuron_replay_stats_table
-
-        ## Long Track Replay|Laps FR Figure
-        # Specify columns to convert to float
-        columns_to_convert = ['long_replay_mean', 'long_non_replay_mean', 'short_replay_mean', 'short_non_replay_mean']
-
-        # Convert specified columns to float
-        neuron_replay_stats_table[columns_to_convert] = neuron_replay_stats_table[columns_to_convert].astype(float)
-
-
-
-        # first oness ________________________________________________________________________________________________________ #
-        cleaned_df = neuron_replay_stats_table.dropna(subset=['long_replay_mean', 'short_non_replay_mean'], inplace=False, how='any')
-        # Drop rows with NaN values
-        # cleaned_df = neuron_replay_stats_df.dropna(subset=['long_replay_mean', 'long_non_replay_mean'])
-        # np.sum(cleaned_df[['long_replay_mean', 'long_non_replay_mean', 'short_replay_mean', 'short_non_replay_mean']].isna())
-
-        # Extract data
-        # X = neuron_replay_stats_df['long_replay_mean'].values.astype(float)
-        # X = cleaned_df[['long_replay_mean']].values.astype(float)
-        # y = cleaned_df['long_non_replay_mean'].values.astype(float)
-
-        X = cleaned_df[['long_replay_mean']].to_numpy().astype(float)
-        y = cleaned_df['short_non_replay_mean'].to_numpy().astype(float)
-
-        # X.dtype
-        assert np.sum(np.isnan(X)) == 0
-        assert np.sum(np.isnan(y)) == 0
-
-        # X.shape
-        # y.shape
-        
-        model_L, (fig, ax) = cls.compute_regression_line(X, y, name='long') # Slope: 0.3690231851911259
-
-        ## Short Track Replay|Laps FR Figure
-        # cleaned_df.dtypes
-        cleaned_df = neuron_replay_stats_table.dropna(subset=['short_replay_mean', 'long_non_replay_mean'], inplace=False, how='any')[['short_replay_mean', 'long_non_replay_mean']]
-        cleaned_df[['short_replay_mean', 'long_non_replay_mean']] = cleaned_df[['short_replay_mean', 'long_non_replay_mean']].astype(float)
-        # cleaned_df.dtypes
-        cleaned_df = cleaned_df.dropna(subset=['short_replay_mean', 'long_non_replay_mean'], inplace=False, how='any')
-        # cleaned_df
-        # cleaned_df.dtypes
-
-        X = cleaned_df[['short_replay_mean']].to_numpy().astype(float)
-        y = cleaned_df['long_non_replay_mean'].to_numpy().astype(float)
-
-        assert np.sum(np.isnan(X)) == 0
-        assert np.sum(np.isnan(y)) == 0
-        # fig_S, ax_S, active_display_context_S = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='short'), **common_scatter_kwargs)
-
-        model_S, (fig, ax) = cls.compute_regression_line(X, y, name='short', ax=ax) # Slope: 0.3690231851911259
-        # Set aspect of the main Axes.
-        ax.set_aspect(1.)
-        plt.title('Long/Short Opposite Gain Factor Regression')
-        
-            # Retrieve the slope
-        slopes_string = '\n'.join([f"{a_name}: {model.coef_[0]:.4f}" for a_name, model in dict(zip(('Long', 'Short'), (model_L, model_S))).items()])
-        
-            # Add slope text to the plot
-        ax.text(0.05, 0.95, f'Slope:\n{slopes_string}', transform=ax.transAxes, fontsize=12,
-                verticalalignment='bottom', bbox=dict(boxstyle='round,pad=0.3', edgecolor='black', facecolor='white'))
-        
-        
-        fig.show()
-        # Slope: 0.3374416368231605
-
-        return (model_L, model_S), (fig, ax)
-
-
-
-
-
-
-
-
-
-# ==================================================================================================================== #
 # MAIN RUN FUNCTION TO GENERATE ALL FIGURES                                                                            #
 # ==================================================================================================================== #
 @function_attributes(short_name=None, tags=['export', 'output', 'images', 'final', 'figure', 'complete'], input_requires=[], output_provides=[], uses=['PAPER_FIGURE_figure_1_full', 'PaperFigureTwo', 'PAPER_FIGURE_figure_3', 'fig_remapping_cells', 'batch_perform_all_plots'], used_by=[], creation_date='2024-08-29 18:07', related_items=[])
@@ -13100,14 +12420,6 @@ def main_complete_figure_generations(curr_active_pipeline, enable_default_wandb_
     _out_fig_1 = PAPER_FIGURE_figure_1_full(curr_active_pipeline, defer_show=defer_show, save_figure=save_figure) # did not display the pf1
 
 
-    # Critical new code: Not used anyhwere
-    # ratemap = long_pf1D.ratemap
-    # included_unit_neuron_IDs = EITHER_subset.track_exclusive_aclus
-    # included_unit_neuron_IDs = EITHER_subset.get_refined_track_exclusive_aclus() # 2023-09-28 - "Refined"
-    # included_aclus_sort_indicies = deepcopy(new_all_aclus_sort_indicies[np.isin(new_all_aclus_sort_indicies, included_unit_neuron_IDs)])
-    # # rediculous_final_sorted_all_included_neuron_ID, rediculous_final_sorted_all_included_pfmap = build_shared_sorted_neuronIDs(ratemap, included_unit_neuron_IDs, sort_ind=new_all_aclus_sort_indicies.copy())
-    # rediculous_final_sorted_all_included_neuron_ID, rediculous_final_sorted_all_included_pfmap = build_shared_sorted_neuronIDs(ratemap, included_unit_neuron_IDs, sort_ind=included_aclus_sort_indicies.copy())
-
     # ==================================================================================================================== #
     # Figure 2) Firing Rate Bar Graphs                                                                                     #
     # ==================================================================================================================== #
@@ -13124,28 +12436,6 @@ def main_complete_figure_generations(curr_active_pipeline, enable_default_wandb_
     # Figure 3) `PAPER_FIGURE_figure_3`: Firing Rate Index and Long/Short Firing Rate Replays v. Laps                      #
     # ==================================================================================================================== #
     _out_fig_3_a, _out_fig_3_b = PAPER_FIGURE_figure_3(curr_active_pipeline, defer_render=defer_show, save_figure=save_figure)
-
-    # # ==================================================================================================================== #
-    # # HELPERS: Interactive Components                                                                                      #
-    # # ==================================================================================================================== #
-    # from neuropy.utils.matplotlib_helpers import interactive_select_grid_bin_bounds_2D
-    # # fig, ax, rect_selector, set_extents, reset_extents = interactive_select_grid_bin_bounds_2D(curr_active_pipeline, epoch_name='maze', should_block_for_input=True)
-
-    # grid_bin_bounds = interactive_select_grid_bin_bounds_2D(curr_active_pipeline, epoch_name='maze', should_block_for_input=True, should_apply_updates_to_pipeline=False)
-    # print(f'grid_bin_bounds: {grid_bin_bounds}')
-    # print(f"Add this to `specific_session_override_dict`:\n\n{curr_active_pipeline.get_session_context().get_initialization_code_string()}:dict(grid_bin_bounds=({(grid_bin_bounds[0], grid_bin_bounds[1]), (grid_bin_bounds[2], grid_bin_bounds[3])})),\n")
-
-    # # ==================================================================================================================== #
-    # # DEBUGGING:                                                                                                           #
-    # # ==================================================================================================================== #
-    # ### Testing `plot_kourosh_activity_style_figure` for debugging:
-    # from pyphoplacecellanalysis.Analysis.Decoder.decoder_result import plot_kourosh_activity_style_figure
-
-    # # plot_aclus = EITHER_subset.track_exclusive_aclus.copy()
-    # plot_aclus = EITHER_subset.track_exclusive_aclus[new_all_aclus_sort_indicies].copy()
-    # _out_A = plot_kourosh_activity_style_figure(long_results_obj, long_session, plot_aclus, unit_sort_order=new_all_aclus_sort_indicies, epoch_idx=13, callout_epoch_IDXs=None, skip_rendering_callouts=False)
-    # app, win, plots, plots_data = _out_A
-
 
     # ==================================================================================================================== #
     # 2023-09-26 - Presentation Figures:                                                                                   #
@@ -13474,42 +12764,6 @@ def _perform_matplotlib_pre_post_scatter(grainularity_desc: str, laps_df: pd.Dat
     _ripple_flexitext_dict = _subfn_update_stacked_hist_post_plot(_ripple_histogram_out)
     # fig_to_clipboard(_ripple_histogram_out.figures[0], bbox_inches='tight')
 
-    # Add scatterplot if requested
-    # scatter_fig = None
-    # if include_scatterplot:
-    #     import matplotlib.pyplot as plt
-        
-    #     # Combine both dataframes for scatterplot
-    #     combined_df = pd.concat([
-    #         laps_df.assign(data_type='Laps'),
-    #         ripple_df.assign(data_type='PBEs')
-    #     ], ignore_index=True)
-        
-    #     if len(combined_df) > 0 and time_column in combined_df.columns and value_column in combined_df.columns:
-    #         # Create figure with 3 subplots: hist1, scatter, hist2
-    #         scatter_fig, (ax1, ax_scatter, ax2) = plt.subplots(1, 3, figsize=(15, 5))
-            
-    #         # Plot scatterplot in middle
-    #         colors = {'Laps': 'blue', 'PBEs': 'red'}
-    #         for data_type in combined_df['data_type'].unique():
-    #             subset = combined_df[combined_df['data_type'] == data_type]
-    #             ax_scatter.scatter(subset[time_column], subset[value_column], 
-    #                              c=colors.get(data_type, 'gray'), 
-    #                              alpha=0.6, label=data_type)
-            
-    #         ax_scatter.axhline(y_baseline_level, **baseline_kwargs)
-    #         ax_scatter.set_ylim(*y_ylims)
-    #         ax_scatter.set_xlabel(f'Time ({time_column})')
-    #         ax_scatter.set_ylabel(value_column)
-    #         ax_scatter.set_title(f'{value_column} vs {time_column}')
-    #         ax_scatter.legend()
-    #         ax_scatter.grid(True, alpha=0.3)
-            
-    #         # Hide the side plots for now (they could contain histograms if needed)
-    #         ax1.set_visible(False)
-    #         ax2.set_visible(False)
-            
-    #         plt.tight_layout()
 
     return _laps_histogram_out, _ripple_histogram_out
 
@@ -13720,166 +12974,17 @@ def _helper_perform_plot_pre_post_delta_scatter(data_context: IdentifyingContext
     return new_fig, new_fig_context, _extras_output_dict, figure_out_paths
 
 
-# ==================================================================================================================== #
-# SpecificPrePostDeltaScatter                                                                                          #
-# ==================================================================================================================== #
-
-from pyphoplacecellanalysis.Pho2D.plotly.Extensions.plotly_helpers import plotly_pre_post_delta_scatter
-from pyphocorehelpers.Filesystem.path_helpers import sanitize_filename_for_Windows
-
-
-@metadata_attributes(short_name=None, tags=['plotly', 'scatter', 'notebook', 'figure', 'outputs'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-10-08 15:10', related_items=[])
-class SpecificPrePostDeltaScatter:
-    """ not yet finished.
-    """
-    _generic_kwargs = {'fig_size_kwargs': None, 'is_dark_mode': False, 'histogram_bins': 25, 'num_sessions': 1}
-    
-    @classmethod
-    def _pre_post_delta_scatter_laps_per_time_bin(cls, all_sessions_laps_time_bin_df, t_delta_df, t_delta_dict, earliest_delta_aligned_t_start, latest_delta_aligned_t_end, **kwargs):
-        histogram_bins = 25
-        num_sessions = 1
-
-        # ==================================================================================================================== #
-        # Laps                                                                                                                 #
-        # ==================================================================================================================== #
-        # all_sessions_laps_time_bin_df
-        # all_sessions_simple_pearson_laps_df
-
-        # Define the legend groups you want to hide on startup
-        # legend_groups_to_hide = ['0.030', '0.044', '0.050', '0.058'] # '0.025', 
-        legend_groups_to_hide = kwargs.pop('legend_groups_to_hide', []) # ['0.030', '0.044', '0.050', '0.058'] 
-
-        # data_context = IdentifyingContext(epochs_name='laps', data_grain='per_epoch', title_prefix="Lap Per Epoch")
-        # concatenated_ripple_df = deepcopy(all_sessions_laps_df)
-        data_context = IdentifyingContext(epochs_name='laps', data_grain='per_time_bin', title_prefix="Lap Individual Time Bins")
-        concatenated_ripple_df = deepcopy(all_sessions_laps_time_bin_df)
-
-        # data_context = IdentifyingContext(epochs_name='PBE', data_grain='per_epoch', title_prefix="PBE Per Epoch")
-        # concatenated_ripple_df = deepcopy(all_sessions_ripple_df)
-        # data_context = IdentifyingContext(epochs_name='PBE', data_grain='per_time_bin', title_prefix="PBE Individual Time Bins")
-        # concatenated_ripple_df = deepcopy(all_sessions_ripple_time_bin_df)
-
-        # concatenated_ripple_df = deepcopy(all_sessions_simple_pearson_laps_df) # ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'ripple_idx', 'ripple_start_t', 'P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL', 'most_likely_decoder_index', 'start', 'stop', 'label', 'duration', 'long_LR_pf_peak_x_pearsonr', 'long_RL_pf_peak_x_pearsonr', 'short_LR_pf_peak_x_pearsonr', 'short_RL_pf_peak_x_pearsonr', 'best_decoder_index', 'session_name', 'time_bin_size', 'delta_aligned_start_t', 'is_user_annotated_epoch', 'is_valid_epoch', 'custom_replay_name', 'epoch_idx', 'long_best_pf_peak_x_pearsonr', 'short_best_pf_peak_x_pearsonr', 'wcorr_long_LR', 'wcorr_long_RL', 'wcorr_short_LR', 'wcorr_short_RL', 'long_best_wcorr', 'short_best_wcorr', 'wcorr_abs_diff', 'pearsonr_abs_diff']
-        # concatenated_ripple_df = deepcopy(all_sessions_laps_time_bin_df) # ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'ripple_idx', 'ripple_start_t', 'P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL', 'most_likely_decoder_index', 'start', 'stop', 'label', 'duration', 'long_LR_pf_peak_x_pearsonr', 'long_RL_pf_peak_x_pearsonr', 'short_LR_pf_peak_x_pearsonr', 'short_RL_pf_peak_x_pearsonr', 'best_decoder_index', 'session_name', 'time_bin_size', 'delta_aligned_start_t', 'is_user_annotated_epoch', 'is_valid_epoch', 'custom_replay_name', 'epoch_idx', 'long_best_pf_peak_x_pearsonr', 'short_best_pf_peak_x_pearsonr', 'wcorr_long_LR', 'wcorr_long_RL', 'wcorr_short_LR', 'wcorr_short_RL', 'long_best_wcorr', 'short_best_wcorr', 'wcorr_abs_diff', 'pearsonr_abs_diff']
-        # print(f'concatenated_ripple_df.columns: {list(concatenated_ripple_df.columns)}')
-        # concatenated_ripple_df
-
-        # variable_name = 'P_Long'
-        variable_name = 'P_Short' # Shows expected effect - short-only replay prior to delta and then split replays post-delta
-        # variable_name = 'P_LR'
-
-        y_baseline_level: float = 0.5 # for P(short), etc
-        # y_baseline_level: float = 0.0 # for wcorr, etc
-
-        # px_scatter_kwargs = {'x': 'delta_aligned_start_t', 'y': variable_name, 'color':"is_user_annotated_epoch", 'title': f"'{variable_name}'"} # , 'color': 'time_bin_size', 'range_y': [-1.0, 1.0], 'labels': {'session_name': 'Session', 'time_bin_size': 'tbin_size', 'is_user_annotated_epoch':'user_sel'}
-        px_scatter_kwargs = {'x': 'delta_aligned_start_t', 'y': variable_name, 'title': f"{data_context.get_description(subset_includelist=['title_prefix'])} - '{variable_name}'"} # , 'color': 'time_bin_size', 'range_y': [-1.0, 1.0], 'labels': {'session_name': 'Session', 'time_bin_size': 'tbin_size', 'is_user_annotated_epoch':'user_sel'}
-        px_scatter_kwargs['color'] = "time_bin_size"
-        # px_scatter_kwargs.pop('color')
-
-        concatenated_ripple_df['dummy_column_for_size'] = 1.0
-        px_scatter_kwargs['size'] = "dummy_column_for_size"
-        px_scatter_kwargs['size_max'] = 3
-        # px_scatter_kwargs['marker'] = dict(line=dict(width=0))
-        # Remove the white border around scatter points by setting line width to 0
-        # px_scatter_kwargs['line_width'] = 0  # <---- Correct way for Plotly Express
-
-        # px_scatter_kwargs.update(dict(marginal_x="histogram", marginal_y="rug"))
-
-        hist_kwargs = dict(color="time_bin_size")
-        # hist_kwargs = dict(color="is_user_annotated_epoch") # , histnorm='probability density'
-        # hist_kwargs.pop('color')
-        new_fig_laps, new_fig_laps_context = plotly_pre_post_delta_scatter(data_results_df=concatenated_ripple_df, out_scatter_fig=None, histogram_bins=histogram_bins,
-                                px_scatter_kwargs=px_scatter_kwargs, histogram_variable_name=variable_name, hist_kwargs=hist_kwargs, forced_range_y=None,
-                                time_delta_tuple=(earliest_delta_aligned_t_start, 0.0, latest_delta_aligned_t_end), legend_title_text=None, is_dark_mode=is_dark_mode)
-
-
-        new_fig_laps = new_fig_laps.update_layout(fig_size_kwargs)
-
-        if legend_groups_to_hide is not None:
-            # Collect all unique legend groups you want to hide
-            hidden_groups = set(legend_groups_to_hide)
-
-            # Iterate over traces and hide those in the specified legend groups
-            for trace in new_fig_laps.data:
-                if trace.legendgroup in hidden_groups:
-                    trace.visible = 'legendonly'
-                
-        # new_fig_laps.show()
-
-        _extras_output_dict = {}
-        if is_dark_mode:
-            _extras_output_dict["y_mid_line"] = new_fig_laps.add_hline(y=y_baseline_level, line=dict(color="rgba(0.8,0.8,0.8,.75)", width=2), row='all', col='all')
-        else:
-            _extras_output_dict["y_mid_line"] = new_fig_laps.add_hline(y=y_baseline_level, line=dict(color="rgba(0.2,0.2,0.2,.75)", width=2), row='all', col='all')
-
-
-        # fig_to_clipboard(new_fig_laps, **fig_size_kwargs)
-        new_fig_laps_context = new_fig_laps_context.adding_context_if_missing(**data_context.get_subset(subset_includelist=['epochs_name', 'data_grain']).to_dict(), num_sessions=num_sessions, plot_type='scatter+hist', comparison='pre-post-delta', variable_name=variable_name)
-        # figure_out_paths = save_plotly(a_fig=new_fig_laps, a_fig_context=new_fig_laps_context)
-        new_fig_laps
-
-
-
-@function_attributes(short_name=None, tags=['across-session', 'time_bin_size'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-07-15 00:00', related_items=[])
-def build_single_time_bin_size_dfs(all_sessions_all_scores_epochs_df, all_sessions_epochs_df, all_sessions_epochs_time_bin_df, target_time_bin_size: float, included_columns = ['delta_aligned_start_t', 'is_user_annotated_epoch', 'is_valid_epoch']):
-    """ Filters the epochs dataframe down to a single time_bin_size specified by `target_time_bin_size`. 
-     
-     from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import build_single_time_bin_size_dfs
-      
-     History: 2024-07-15 - Factored out of Across Session Notebook
-    """
-    from neuropy.utils.indexing_helpers import PandasHelpers
-
-    print(f'all_sessions_ripple_df.time_bin_size.unique(): {all_sessions_epochs_df.time_bin_size.unique()}')
-    single_time_bin_size_all_sessions_epochs_df = deepcopy(all_sessions_epochs_df[np.isclose(all_sessions_epochs_df['time_bin_size'], target_time_bin_size)])
-    print(f'np.shape(single_time_bin_size_all_sessions_ripple_df): {np.shape(single_time_bin_size_all_sessions_epochs_df)}')
-
-    print(f'all_sessions_ripple_time_bin_df.time_bin_size.unique(): {all_sessions_epochs_time_bin_df.time_bin_size.unique()}')
-    single_time_bin_size_all_sessions_epochs_time_bin_df = deepcopy(all_sessions_epochs_time_bin_df[np.isclose(all_sessions_epochs_time_bin_df['time_bin_size'], target_time_bin_size)])
-    print(f'np.shape(single_time_bin_size_all_sessions_ripple_time_bin_df): {np.shape(single_time_bin_size_all_sessions_epochs_time_bin_df)}')
-
-    # single_time_bin_size_all_sessions_ripple_time_bin_df
-    # single_time_bin_size_all_sessions_ripple_df # has ['ripple_start_t']
-    # all_sessions_all_scores_ripple_df
-
-    ## recover the important columns (user-annotation, epoch validity) from the newer `all_sessions_all_scores_ripple_df` for use in 'single_time_bin_size_all_sessions_ripple_df'
-    all_sessions_all_scores_epochs_df['delta_aligned_start_t'] = all_sessions_all_scores_epochs_df['delta_aligned_start_t'].astype(float)
-    single_time_bin_size_all_sessions_epochs_df['delta_aligned_start_t'] = single_time_bin_size_all_sessions_epochs_df['delta_aligned_start_t'].astype(float)
-
-    # Added 'delta_aligned_start_t' for the merge
-    single_time_bin_size_all_sessions_epochs_df = PandasHelpers.add_explicit_dataframe_columns_from_lookup_df(single_time_bin_size_all_sessions_epochs_df, all_sessions_all_scores_epochs_df[included_columns], join_column_name='delta_aligned_start_t')
-    single_time_bin_size_all_sessions_epochs_df.sort_values(by=['delta_aligned_start_t'], inplace=True) # Need to re-sort by timestamps once done
-    single_time_bin_size_all_sessions_epochs_df
-
-    single_time_bin_size_all_sessions_epochs_time_bin_df = PandasHelpers.add_explicit_dataframe_columns_from_lookup_df(single_time_bin_size_all_sessions_epochs_time_bin_df, all_sessions_all_scores_epochs_df[included_columns], join_column_name='delta_aligned_start_t')
-    single_time_bin_size_all_sessions_epochs_time_bin_df.sort_values(by=['t_bin_center'], inplace=True) # Need to re-sort by timestamps once done
-    
-    ## Add plotly helper columns:
-    for a_df in (all_sessions_all_scores_epochs_df, all_sessions_epochs_df, all_sessions_epochs_time_bin_df, single_time_bin_size_all_sessions_epochs_df, single_time_bin_size_all_sessions_epochs_time_bin_df):
-        a_df['pre_post_delta_category'] = 'post-delta'
-        a_df['pre_post_delta_category'][a_df['delta_aligned_start_t'] < 0.0] = 'pre-delta'
-
-    ## OUTPUTS: single_time_bin_size_all_sessions_ripple_df, single_time_bin_size_all_sessions_ripple_time_bin_df
-    return single_time_bin_size_all_sessions_epochs_df, single_time_bin_size_all_sessions_epochs_time_bin_df
 
 
 from functools import partial
-from pyphoplacecellanalysis.Pho2D.plotly.plotly_templates import PlotlyHelpers
-import plotly.io as pio
-import plotly.graph_objects as go
 from ipydatagrid import Expr, DataGrid, TextRenderer, BarRenderer # for use in DataFrameFilter
-from IPython.display import display, Javascript
+from IPython.display import Javascript
 import base64
 import solara # `pip install "solara[assets]`
 import json
 from neuropy.utils.mixins.AttrsClassHelpers import AttrsBasedClassHelperMixin, custom_define, serialized_field, serialized_attribute_field, non_serialized_field
 from neuropy.utils.mixins.HDF5_representable import HDF_DeserializationMixin, post_deserialize, HDF_SerializationMixin, HDFMixin
 from pyphocorehelpers.gui.Jupyter.simple_widgets import CheckBoxListWidget
-from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
-from neuropy.utils.result_context import DisplaySpecifyingIdentifyingContext
-from pyphocorehelpers.assertion_helpers import Assert
-from attrs import define, field, Factory
-from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorPlottingDatasource, LoadedPosteriorContainer
 import threading
 
 def _build_solera_file_download_widget(fig, filename="figure-image.png", label="Save Figure", get_png_bytes=None):
@@ -13895,10 +13000,6 @@ def _build_solera_file_download_widget(fig, filename="figure-image.png", label="
         get_png_bytes = _default_get_png_bytes
     return solara.FileDownload.widget(data=get_png_bytes, filename=filename, label=label, mime_type=mime_type, )
 
-@custom_define(slots=False, eq=False)
-class DataframeFilterPredicates(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
-    is_enabled: bool = serialized_attribute_field(default=True)
-    
 
 
 from enum import Enum, auto
@@ -14683,14 +13784,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         # self.button_download = widgets.Button(description="Download Image", icon='save')
         self.button_download = _build_solera_file_download_widget(fig=self.figure_widget, filename="figure-image.png", get_png_bytes=self._get_export_png_bytes)
         
-        # @solara.component
-        # def Page():
-        #     def get_data():
-        #         # I run in a thread, so I can do some heavy processing
-        #         time.sleep(3)
-        #         # I only get called when the download is requested
-        #         return "This is the content of the file"
-        #     solara.FileDownload(get_data, "solara-lazy-download.txt")
             
 
         self.filename_label = widgets.Label()
@@ -14731,14 +13824,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 
         ## Finish setup:
         self.on_widget_update_filename()  # Initialize filename and label
-        # Set up observers for figure changes
-        # self.figure_widget.layout.on_change(self.on_fig_layout_change, 'title', 'meta')
-        # Initialize the Output widget for JavaScript execution
-        # self.js_output = widgets.Output()
-
-
-        # self.button_copy.on_click(self._subfn_on_copy_button_click)
-        # self.button_download.on_click(self.on_download_button_click)
 
     # ==================================================================================================================== #
     # Widget Update Functions                                                                                              #
@@ -14897,13 +13982,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         from traitlets import Dict as TraitDict  # Import the Dict traitlet
 
 
-        # all_widgets_list = [
-        #         self.replay_name_widget, 
-        #         self.time_bin_size_widget, 
-        #         self.active_filter_predicate_selector_widget,
-        #         self.active_plot_df_name_selector_widget, 
-        #         self.active_plot_variable_name_widget
-        #     ])
 
         #TODO 2025-08-29 08:24: - [ ] Hardcoded defn of the df col names to assign metadata to the auto-created widgets (which don't have any):
         all_widgets_dict = {
@@ -15377,28 +14455,9 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                         self.selected_points[a_selected_event_session_context].append(a_start_t) # add to the selection points list
                         
             
-            # df_filter.output_widget.clear_output()
-            # with df_filter.output_widget:
-            #     print(f"Clicked point index: {ind}")
-            #     print(f'start_t, stop_t: {start_t}, {stop_t}')
-            #     print(f"session_name: {session_name}")
-            #     print(f"custom_replay_name: {custom_replay_name}")
-            #     print(f"time_bin_size: {time_bin_size}")
-                
             ## update selected points
             
 
-            # ## try to update the selected heatmap posterior:
-            # try:
-            #     ## try to update by start_t, stop_t
-            #     _heatmap_data = self.hover_posterior_data.get_posterior_data(session_name=session_name, custom_replay_name=custom_replay_name,
-            #                                                         a_decoder_name='long_LR', last_selected_idx=ind)
-                
-            #     # _plot_hoverred_heatmap_preview_posterior(df_filter=df_filter, last_selected_idx=ind) #TODO 2024-11-26 07:32: - [ ] does this work?
-            #     _plot_hoverred_heatmap_preview_posterior(df_filter=self, a_heatmap_img=_heatmap_data)
-
-            # except Exception as e:
-            #     print(f'encountered exception when trying to call `_plot_hoverred_heatmap_preview_posterior(..., last_selected_idx={ind}, start_t: {start_t}, stop_t: {stop_t}). Error {e}. Skipping.')
                                     
         else:
             ## no selection:
@@ -15875,26 +14934,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         merged_predicate_operations_df: pd.DataFrame = predicate_operations_df_dict.get(self.active_plot_df_name, None)
         assert (merged_predicate_operations_df is not None), f'self.active_plot_df_name: "{self.active_plot_df_name}" is not in predicate_operations_df_dict, predicate_operations_df_dict.keys(): {list(predicate_operations_df_dict.keys())}. Have to build weird merged dict!'
 
-        # if (merged_predicate_operations_df is None):
-        #     print(f'ERROR: self.active_plot_df_name: "{self.active_plot_df_name}" is not in predicate_operations_df_dict, predicate_operations_df_dict.keys(): {list(predicate_operations_df_dict.keys())}. Have to build weird merged dict!')
-        #     ## INPUTS: predicate_operations_df_dict
-        #     # print(list(predicate_operations_df_dict.keys())) # ['filtered_all_sessions_ripple_time_bin_df', 'filtered_all_sessions_laps_time_bin_df']
-        #     # [k.removeprefix('filtered_all_sessions_').removesuffix('_time_bin_df') for k in list(predicate_operations_df_dict.keys())] # ['ripple', 'laps']
-        #     predicate_operations_df_keys_to_shortkeys_dict: Dict[str, str] = {k:k.removeprefix('filtered_all_sessions_').removesuffix('_time_bin_df') for k in list(predicate_operations_df_dict.keys())} # ['ripple', 'laps']
-        #     predicate_operations_df_keys_to_shortkeys_dict
-
-        #     merged_predicate_operations_df = []
-        #     # predicate_operations_df = pd.concat([df for name, df in predicate_operations_df_dict.items()])
-        #     # predicate_operations_df
-
-        #     for a_df_name, df in predicate_operations_df_dict.items():
-        #         a_short_key: str = predicate_operations_df_keys_to_shortkeys_dict[a_df_name]
-        #         for a_row in df.itertuples():
-        #             # replacement_idx: str = f"{name}_{a_row[0]}" # "filtered_all_sessions_ripple_time_bin_df_time_bin_size"
-        #             replacement_idx: str = f"{a_short_key}|{a_row[0]}" # "ripple_time_bin_size"
-        #             merged_predicate_operations_df.append((replacement_idx, *a_row[1:]))
-
-        #     merged_predicate_operations_df: pd.DataFrame = pd.DataFrame.from_records(merged_predicate_operations_df, columns=['predicate_name', 'n_predicate_true_rows', 'n_remaining_rows', 'n_pred_filtered_rows', 'n_cum_filtered_rows'])
         ## OUTPUTS: merged_predicate_operations_df
 
         return merged_predicate_operations_df
@@ -16098,17 +15137,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         for k, a_df in self.filtered_df_dict.items():
             user_ns[k] = a_df
 
-        # # Update ripple DataFrames
-        # user_ns['filtered_all_sessions_ripple_df'] = self.filtered_all_sessions_ripple_df
-        # user_ns['filtered_all_sessions_ripple_time_bin_df'] = self.filtered_all_sessions_ripple_time_bin_df
-        # user_ns['filtered_all_sessions_MultiMeasure_ripple_df'] = self.filtered_all_sessions_MultiMeasure_ripple_df
-        # user_ns['filtered_all_sessions_all_scores_ripple_df'] = self.filtered_all_sessions_all_scores_ripple_df
-        
-        # # Update laps DataFrames
-        # user_ns['filtered_all_sessions_laps_df'] = self.filtered_all_sessions_laps_df
-        # user_ns['filtered_all_sessions_laps_time_bin_df'] = self.filtered_all_sessions_laps_time_bin_df
-        # user_ns['filtered_all_sessions_MultiMeasure_laps_df'] = self.filtered_all_sessions_MultiMeasure_laps_df
-
     # Update instance values from a dictionary
     def update_instance_from_dict(self, update_dict):
         # Filter the dictionary to match only fields in the class
@@ -16121,29 +15149,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         # return evolve(self, **filtered_dict)
 
 
-    # Accessor methods for the filtered DataFrames _______________________________________________________________________ #
-    # # Accessor methods for ripple DataFrames
-    # def get_filtered_all_sessions_ripple_df(self):
-    #     return self.filtered_all_sessions_ripple_df
-    
-    # def get_filtered_all_sessions_ripple_time_bin_df(self):
-    #     return self.filtered_all_sessions_ripple_time_bin_df
-    
-    # def get_filtered_all_sessions_MultiMeasure_ripple_df(self):
-    #     return self.filtered_all_sessions_MultiMeasure_ripple_df
-    
-    # def get_filtered_all_sessions_all_scores_ripple_df(self):
-    #     return self.filtered_all_sessions_all_scores_ripple_df
-    
-    # # Accessor methods for laps DataFrames
-    # def get_filtered_all_sessions_laps_df(self):
-    #     return self.filtered_all_sessions_laps_df
-    
-    # def get_filtered_all_sessions_laps_time_bin_df(self):
-    #     return self.filtered_all_sessions_laps_time_bin_df
-    
-    # def get_filtered_all_sessions_MultiMeasure_laps_df(self):
-    #     return self.filtered_all_sessions_MultiMeasure_laps_df
 
 
     @classmethod
@@ -16263,17 +15268,6 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
             attrs = store.get_storer('all_sessions_ripple_df').attrs
             scalar_attrs = json.loads(attrs.scalar_attrs)
 
-            # Create a new instance with loaded data
-            # instance = cls(
-            #     all_sessions_ripple_df=dataframes.get('all_sessions_ripple_df', None),
-            #     all_sessions_ripple_time_bin_df=dataframes.get('all_sessions_ripple_time_bin_df', None),
-            #     all_sessions_MultiMeasure_ripple_df=dataframes.get('all_sessions_MultiMeasure_ripple_df', None),
-            #     all_sessions_all_scores_ripple_df=dataframes.get('all_sessions_all_scores_ripple_df', None),
-            #     all_sessions_laps_df=dataframes.get('all_sessions_laps_df', None),
-            #     all_sessions_laps_time_bin_df=dataframes.get('all_sessions_laps_time_bin_df', None),
-            #     all_sessions_MultiMeasure_laps_df=dataframes.get('all_sessions_MultiMeasure_laps_df', None),
-            #     additional_filter_predicates={}  # Functions can't be serialized
-            # )
 
 
             instance = cls(
@@ -16655,203 +15649,11 @@ class PhoPublicationFigureHelper:
 
 
 
-
-# ==================================================================================================================================================================================================================================================================================== #
-# 2026-09-22 Figure Testing                                                                                                                                                                                                                                                            #
-# ==================================================================================================================================================================================================================================================================================== #
-
-@function_attributes(short_name=None, tags=['UNFINISHED'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-09-24 16:44', related_items=[])
-def _plot_recreated_figure():
-    """ aimed to set the Plotly figure fonts/export sizes to match those of a reference .pdf
-
-        from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import _plot_recreated_figure
-
-        new_fig = _plot_recreated_figure()
-        new_fig
-
-    """
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-    import numpy as np
-
-    # --- FORMATTING PARAMETERS (Adjust these based on exact PDF measurements) ---
-    FONT_FAMILY = "Arial, sans-serif"
-    TITLE_FONT_SIZE = 18
-    AXIS_TITLE_FONT_SIZE = 14
-    TICK_FONT_SIZE = 12
-    ANNOTATION_FONT_SIZE = 14
-
-    COLOR_LONG = "#1f77b4"  # Muted Blue
-    COLOR_SHORT = "#ff7f0e" # Safety Orange
-
-    # --- DUMMY DATA GENERATION (Replace with your actual data) ---
-    np.random.seed(42)
-    n_points = 2000
-
-    # Generating "Delta-aligned Event Time" (-1000 to 1000)
-    x_time = np.random.normal(loc=0, scale=400, size=n_points)
-    x_time = np.clip(x_time, -1000, 1000)
-
-    # Generating "Probability of Short Track" (0 to 1)
-    y_prob = np.random.uniform(0, 1, size=n_points)
-
-    # Simulating categories based on legend "Long Short"
-    categories = np.where(np.random.rand(n_points) > 0.5, 'Long', 'Short')
-
-    # Separate data for plotting
-    x_long = x_time[categories == 'Long']
-    y_long = y_prob[categories == 'Long']
-    x_short = x_time[categories == 'Short']
-    y_short = y_prob[categories == 'Short']
-
-    # --- FIGURE INITIALIZATION ---
-    # Creating a Joint Plot layout (Main scatter, Top Histogram, Right Histogram)
-    fig = make_subplots(
-        rows=2, cols=2,
-        row_heights=[0.2, 0.8], # Top histogram takes 20% height, main plot 80%
-        column_widths=[0.8, 0.2], # Main plot takes 80% width, right histogram 20%
-        horizontal_spacing=0.02,
-        vertical_spacing=0.02,
-        shared_xaxes=True,
-        shared_yaxes=True
-    )
-
-    # --- ADDING TRACES ---
-
-    # 1. Main Scatter Plot (Row 2, Col 1)
-    fig.add_trace(
-        go.Scatter(
-            x=x_long, y=y_long, mode='markers',
-            name='Long', marker=dict(color=COLOR_LONG, size=4, opacity=0.6),
-            showlegend=True
-        ),
-        row=2, col=1
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=x_short, y=y_short, mode='markers',
-            name='Short', marker=dict(color=COLOR_SHORT, size=4, opacity=0.6),
-            showlegend=True
-        ),
-        row=2, col=1
-    )
-
-    # 2. Top Marginal Histogram (Row 1, Col 1)
-    fig.add_trace(
-        go.Histogram(
-            x=x_time,
-            marker_color='gray',
-            showlegend=False,
-            xbins=dict(start=-1000, end=1000, size=50)
-        ),
-        row=1, col=1
-    )
-
-    # 3. Right Marginal Histogram (Row 2, Col 2)
-    fig.add_trace(
-        go.Histogram(
-            y=y_prob,
-            marker_color='gray',
-            showlegend=False,
-            ybins=dict(start=0, end=1, size=0.05)
-        ),
-        row=2, col=2
-    )
-
-    # --- AXIS FORMATTING ---
-
-    # Main X-Axis (Delta-aligned Event Time)
-    fig.update_xaxes(
-        title_text="Delta-aligned Event Time (seconds)",
-        title_font=dict(size=AXIS_TITLE_FONT_SIZE, family=FONT_FAMILY),
-        tickvals=[-1000, -500, 0, 500, 1000],
-        tickfont=dict(size=TICK_FONT_SIZE, family=FONT_FAMILY),
-        range=[-1050, 1050],
-        showgrid=True, gridcolor='lightgray',
-        row=2, col=1
-    )
-
-    # Main Y-Axis (Probability of Short Track)
-    fig.update_yaxes(
-        title_text="Probability of Short Track",
-        title_font=dict(size=AXIS_TITLE_FONT_SIZE, family=FONT_FAMILY),
-        tickvals=[0, 0.5, 1],
-        tickfont=dict(size=TICK_FONT_SIZE, family=FONT_FAMILY),
-        range=[-0.05, 1.05],
-        showgrid=True, gridcolor='lightgray',
-        row=2, col=1
-    )
-
-    # Top Histogram Y-Axis (# Events: 0, 500, 1000, 1500)
-    fig.update_yaxes(
-        title_text="# Events",
-        title_font=dict(size=AXIS_TITLE_FONT_SIZE, family=FONT_FAMILY),
-        tickvals=[0, 500, 1000, 1500],
-        tickfont=dict(size=TICK_FONT_SIZE, family=FONT_FAMILY),
-        range=[0, 1600],
-        row=1, col=1
-    )
-
-    # Right Histogram X-Axis (# Events: 0, 200, 400, 600, 800)
-    fig.update_xaxes(
-        title_text="# Events",
-        title_font=dict(size=AXIS_TITLE_FONT_SIZE, family=FONT_FAMILY),
-        tickvals=[0, 200, 400, 600, 800],
-        tickfont=dict(size=TICK_FONT_SIZE, family=FONT_FAMILY),
-        range=[0, 850],
-        row=2, col=2
-    )
-
-    # --- ANNOTATIONS & LAYOUT ---
-
-    # Add a vertical line at delta time = 0
-    fig.add_vline(x=0, line_width=1.5, line_dash="dash", line_color="black", row=2, col=1)
-    fig.add_vline(x=0, line_width=1.5, line_dash="dash", line_color="black", row=1, col=1)
-
-    # Annotations for "pre-Δ" and "post-Δ" (same symbols as Figure 2 publication xticklabels)
-    fig.add_annotation(
-        x=-500, y=1.02, xref="x", yref="y domain",
-        text="pre-Δ", showarrow=False,
-        font=dict(size=ANNOTATION_FONT_SIZE, family=FONT_FAMILY, color="black")
-    )
-    fig.add_annotation(
-        x=500, y=1.02, xref="x", yref="y domain",
-        text="post-Δ", showarrow=False,
-        font=dict(size=ANNOTATION_FONT_SIZE, family=FONT_FAMILY, color="black")
-    )
-
-    # Final Layout Updates
-    fig.update_layout(
-        title=dict(
-            text="Short-track Decoded Likelihood during PBEs",
-            font=dict(size=TITLE_FONT_SIZE, family=FONT_FAMILY),
-            x=0.5, # Center the title
-            y=0.98
-        ),
-        legend=dict(
-            title=dict(text="Track Type", font=dict(family=FONT_FAMILY)),
-            font=dict(size=TICK_FONT_SIZE, family=FONT_FAMILY),
-            x=0.85, y=0.85, # Position legend inside the top right of main plot
-            bgcolor="rgba(255, 255, 255, 0.8)",
-            bordercolor="black",
-            borderwidth=1
-        ),
-        plot_bgcolor="white",
-        paper_bgcolor="white",
-        width=900,
-        height=700,
-        margin=dict(l=80, r=40, t=80, b=80)
-    )
-
-    return fig
-
-
 # ==================================================================================================================================================================================================================================================================================== #
 # 2026-10-14 - Analysis of LdC effect on Post-Delta Bars in Figure 2                                                                                                                                                                                                                   #
 # ==================================================================================================================================================================================================================================================================================== #
 
 ## INPUTS: pbe, across_session_inst_fr_computation_dict
-from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.LongShortTrackComputations import InstantaneousSpikeRateGroupsComputation, SpikeRateTrends ## for `Figure2Extended`
 
 @metadata_attributes(short_name=None, tags=['LdC', 'Long/Short', 'SdC', 'PostDelta', 'figure2'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-10-14 15:34', related_items=[])
 class Figure2Extended:
