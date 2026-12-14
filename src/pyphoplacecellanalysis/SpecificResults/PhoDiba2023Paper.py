@@ -18258,7 +18258,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
     if (not np.any(flick)) and (len(jump_splits) == 0):
         stage_specs = [s for s in stage_specs if s[0] != 'flick_jump']
     ## END if (not np.any(flick)) and (len(jump_splits) == 0)...
-    stage_specs = [(chr(ord('A') + i),) + s for i, s in enumerate(stage_specs)]
+    stage_specs = [(f'{i + 1})',) + s for i, s in enumerate(stage_specs)]
 
     pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
     title_fs = float(pub_style.title_font_size)
@@ -18306,7 +18306,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             ## END if stage_key in ('flick_jump', 'stat', 'kept')...
             if show_heatmap:
                 ax.imshow(posterior, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0, extent=heatmap_extent, zorder=0)
-            # Default sequence_position_hlines zorder is -1 (under washes); raise above posterior heatmap on A/B
+            # Default sequence_position_hlines zorder is -1 (under washes); raise above posterior heatmap on 1)/2)
             # Default hline linewidth is 4; use half thickness for this schematic
             hlines_kwargs = dict(linewidth=2, zorder=(12 if show_heatmap else -1))
             # Draw full MAP (keeps Δ arrows coherent on mid stages); overpaint cumulative exclusions grey below
