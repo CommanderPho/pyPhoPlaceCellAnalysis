@@ -343,7 +343,7 @@ class SpyglassClusterlessDecoder(SerializedAttributesAllowBlockSpecifyingClass, 
         return self._resolved_params().resolved_position_variable_names(self.pf)
 
 
-    def decode(self, unit_specific_time_binned_spike_counts=None, time_bin_size: Optional[float] = None, output_flat_versions=False, debug_print=True, spike_times=None, spike_waveform_features=None, position_info=None, decoding_interval=None, encoding_interval=None):
+    def decode(self, unit_specific_time_binned_spike_counts=None, time_bin_size: Optional[float] = None, output_flat_versions=False, debug_print=False, spike_times=None, spike_waveform_features=None, position_info=None, decoding_interval=None, encoding_interval=None):
         """Decode clusterless waveform features via non_local_detector; does not alter internal decoder state.
 
         ``unit_specific_time_binned_spike_counts`` is intentionally ignored. Pass spike_times / spike_waveform_features

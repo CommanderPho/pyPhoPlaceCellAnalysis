@@ -5732,7 +5732,7 @@ def _do_custom_decode_epochs(global_spikes_df: pd.DataFrame, global_measured_pos
     
     """
     ## INPUTS: global_spikes_df, train_lap_specific_pf1D_Decoder_dict, test_epochs_dict, laps_decoding_time_bin_size
-    decoder_result: DecodedFilterEpochsResult = pfND_Decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(epochs_to_decode_df), decoding_time_bin_size=decoding_time_bin_size, debug_print=debug_print)
+    decoder_result: DecodedFilterEpochsResult = pfND_Decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(epochs_to_decode_df), decoding_time_bin_size=decoding_time_bin_size, debug_print=False) # never forward high-level debug_print into per-epoch decode (dumps posteriors / shapes per epoch)
     ## Mask low-firing bins (insufficient unique aclus / spikes) so they don't confound lap position-decoding performance — same gate as PBEs:
     ## Clip spikes to filter_epochs first so overhanging spanning bins past epoch.stop (which decode_specific_epochs also clips) cannot be marked active by post-epoch spikes.
     is_time_bin_active_list: Optional[List[NDArray]] = None

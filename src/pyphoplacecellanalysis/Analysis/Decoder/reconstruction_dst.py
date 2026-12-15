@@ -397,7 +397,7 @@ class BayesianPlacemapPositionDecoderDST(BayesianPlacemapPositionDecoder):
     @function_attributes(short_name='decode', tags=['MAIN', 'decode', 'DST', 'pure'], input_requires=[], output_provides=[], creation_date='2026-07-23 06:07',
         uses=['self.compute_posterior', 'BayesianPlacemapPositionDecoder.perform_compute_most_likely_positions'],
         used_by=['BayesianPlacemapPositionDecoder.hyper_perform_decode', 'BayesianPlacemapPositionDecoder._perform_decoding_specific_epochs'])
-    def decode(self, unit_specific_time_binned_spike_counts, time_bin_size: float, output_flat_versions=False, debug_print=True):
+    def decode(self, unit_specific_time_binned_spike_counts, time_bin_size: float, output_flat_versions=False, debug_print=False):
         """DST decode: same contract as parent ``BayesianPlacemapPositionDecoder.decode``, but uses ``compute_posterior`` (Shafer discounting) instead of Zhang Bayesian.
 
         Inputs:

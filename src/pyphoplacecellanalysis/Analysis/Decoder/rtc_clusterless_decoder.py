@@ -254,7 +254,7 @@ class ClusterlessRTCPositionDecoder(SerializedAttributesAllowBlockSpecifyingClas
 
     def decode(self,
                 unit_specific_time_binned_spike_counts,
-                time_bin_size: float, output_flat_versions=False, debug_print=True, multiunits=None, rtc_time=None, is_compute_acausal=True, use_gpu=None):
+                time_bin_size: float, output_flat_versions=False, debug_print=False, multiunits=None, rtc_time=None, is_compute_acausal=True, use_gpu=None):
         """Decode clusterless multiunits via RTC; does not alter internal decoder state.
 
         Accepts multiunits with shape (n_time, n_marks, n_electrodes) as the first argument or via multiunits=.

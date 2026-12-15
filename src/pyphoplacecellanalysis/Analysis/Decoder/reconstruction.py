@@ -3133,7 +3133,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
     @function_attributes(short_name='decode', tags=['MAIN', 'decode', 'pure'], input_requires=[], output_provides=[], creation_date='2023-03-23 19:10',
         uses=['BayesianPlacemapPositionDecoder.perform_compute_most_likely_positions', 'ZhangReconstructionImplementation.neuropy_bayesian_prob'],
         used_by=['BayesianPlacemapPositionDecoder.perform_decode_specific_epochs'])
-    def decode(self, unit_specific_time_binned_spike_counts, time_bin_size:float, output_flat_versions=False, debug_print=True):
+    def decode(self, unit_specific_time_binned_spike_counts, time_bin_size:float, output_flat_versions=False, debug_print=False):
         """ decodes the neural activity from its internal placefields, returning its posterior and the predicted position 
         Does not alter the internal state of the decoder (doesn't change internal most_likely_positions or posterior, etc)
         
@@ -3607,8 +3607,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         is_3D_decoder = (not is_1D_decoder and most_likely_positions.shape[1] == 3) # check if we're dealing with a 3D decoder
         if debug_print:
             print(f'perform_build_marginals(...): is_1D_decoder: {is_1D_decoder}, is_3D_decoder: {is_3D_decoder}')
-            print(f"\t{p_x_given_n = }\n\t{most_likely_positions = }")
-            print(f"\t{np.shape(p_x_given_n) = }\n\t{np.shape(most_likely_positions) = }")
+            print(f"\t{np.shape(p_x_given_n) = }\n\t{np.shape(most_likely_positions) = }") # shapes only — never dump full posteriors (GL batch log blowup)
 
         # p_x_given_n_shape = np.shape(p_x_given_n)
 
