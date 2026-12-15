@@ -3887,7 +3887,8 @@ class PrePostDeltaDistributionComparison:
         return outputs
 
 
-    @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'mode-ratio'], input_requires=[], output_provides=[], uses=[], used_by=['compute_ordinal_mode_shift'], creation_date='2026-10-28 07:30', related_items=[])    @classmethod
+    @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'mode-ratio'], input_requires=[], output_provides=[], uses=[], used_by=['compute_ordinal_mode_shift'], creation_date='2026-10-28 07:30', related_items=[])
+    @classmethod
     def compute_mode_ratio(cls, df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', low_threshold: float = 0.25, high_threshold: float = 0.75) -> pd.DataFrame:
         """ computes the ratio of >25% quantile and <75% quantile (the histogram's modes)
 
