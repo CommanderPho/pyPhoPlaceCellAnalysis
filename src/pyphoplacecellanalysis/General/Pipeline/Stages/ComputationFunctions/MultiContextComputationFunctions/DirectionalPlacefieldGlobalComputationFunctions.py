@@ -2628,45 +2628,62 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         return self.all_directional_ripple_filter_epochs_decoder_result.decoding_time_bin_size
 
     # *epoch_bins_marginals_df _____________________________________________________________________________________________ #
+    @classmethod
+    def _build_all_epoch_bins_marginals_df(cls, directional_marginals_tuple, track_identity_marginals_tuple, non_marginalized_decoder_marginals_tuple, epoch_idx_col_name: str, epoch_start_t_col_name: str, epoch_start_t_values) -> pd.DataFrame:
+        """ Per-epoch marginals: true decoder joints, then direction and track-identity marginals.
+
+        Column order matches `DecodedFilterEpochsResult.perform_compute_marginals`: context names (`long_LR`, `long_RL`, `short_LR`, `short_RL`), then `P_LR`/`P_RL`, then `P_Long`/`P_Short`.
+
+        """
+        _non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, _most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df = non_marginalized_decoder_marginals_tuple
+        _directional_marginals, directional_all_epoch_bins_marginal, _most_likely_direction_from_decoder, _is_most_likely_direction_LR_dir = directional_marginals_tuple
+        _track_identity_marginals, track_identity_all_epoch_bins_marginal, _most_likely_track_identity_from_decoder, _is_most_likely_track_identity_Long = track_identity_marginals_tuple
+
+        marginal_parts = [non_marginalized_decoder_all_epoch_bins_marginal]
+        column_names = list(non_marginalized_decoder_all_epoch_bins_decoder_probs_df.columns)
+        if directional_all_epoch_bins_marginal is not None:
+            marginal_parts.append(directional_all_epoch_bins_marginal)
+            column_names.extend(['P_LR', 'P_RL'])
+        if track_identity_all_epoch_bins_marginal is not None:
+            marginal_parts.append(track_identity_all_epoch_bins_marginal)
+            column_names.extend(['P_Long', 'P_Short'])
+        marginals_df = pd.DataFrame(np.hstack(marginal_parts), columns=column_names)
+        marginals_df[epoch_idx_col_name] = np.asarray(marginals_df.index)
+        marginals_df[epoch_start_t_col_name] = np.asarray(epoch_start_t_values)
+        ## ensure we have the generic columns too (duplicated):
+        if (epoch_idx_col_name != 'epoch_idx') and ('epoch_idx' not in marginals_df.columns):
+            marginals_df['epoch_idx'] = marginals_df[epoch_idx_col_name]
+        if (epoch_start_t_col_name != 'epoch_start_t') and ('epoch_start_t' not in marginals_df.columns):
+            marginals_df['epoch_start_t'] = marginals_df[epoch_start_t_col_name]
+        return marginals_df
+
+
     @property
     def laps_all_epoch_bins_marginals_df(self) -> pd.DataFrame:
         """ same quantities computed by `compute_and_export_marginals_df_csvs(...)` 
         the `*_all_epoch_bins_marginals_df` has a row per epoch. 
 
+        Includes true decoder joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) plus marginalized `P_LR`/`P_RL`/`P_Long`/`P_Short`.
+
         all_epoch_bins_marginal
 
         """
-        laps_directional_marginals, laps_directional_all_epoch_bins_marginal, laps_most_likely_direction_from_decoder, laps_is_most_likely_direction_LR_dir  = self.laps_directional_marginals_tuple
-        laps_track_identity_marginals, laps_track_identity_all_epoch_bins_marginal, laps_most_likely_track_identity_from_decoder, laps_is_most_likely_track_identity_Long = self.laps_track_identity_marginals_tuple
-
-        laps_marginals_df = pd.DataFrame(np.hstack((laps_directional_all_epoch_bins_marginal, laps_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-        laps_marginals_df['lap_idx'] = np.asarray(laps_marginals_df.index)
-        laps_marginals_df['lap_start_t'] = np.asarray(self.laps_epochs_df['start'])
-        
-        ## ensure we have the generic columns too (duplicated):
-        laps_marginals_df['epoch_idx'] = laps_marginals_df['lap_idx']
-        laps_marginals_df['epoch_start_t'] = laps_marginals_df['lap_start_t']
-
-        return laps_marginals_df
+        if self.laps_non_marginalized_decoder_marginals_tuple is None:
+            (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple), _laps_marginals_df = self.all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
+                                                                                                                                                                 additional_transfer_column_names=['start','stop','label','duration','lap_id','lap_dir'])
+        return self._build_all_epoch_bins_marginals_df(self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', epoch_start_t_values=self.laps_epochs_df['start'])
 
     @property
     def ripple_all_epoch_bins_marginals_df(self) -> pd.DataFrame:
         """ same quantities computed by `compute_and_export_marginals_df_csvs(...)` 
-        the `*_all_epoch_bins_marginals_df` has a row per epoch. 
+        the `*_all_epoch_bins_marginals_df` has a row per epoch.
+
+        Includes true decoder joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) plus marginalized `P_LR`/`P_RL`/`P_Long`/`P_Short`.
         """
-        ripple_directional_marginals, ripple_directional_all_epoch_bins_marginal, ripple_most_likely_direction_from_decoder, ripple_is_most_likely_direction_LR_dir  = self.ripple_directional_marginals_tuple
-        ripple_track_identity_marginals, ripple_track_identity_all_epoch_bins_marginal, ripple_most_likely_track_identity_from_decoder, ripple_is_most_likely_track_identity_Long = self.ripple_track_identity_marginals_tuple
-
-        ## Ripple marginals_df:
-        ripple_marginals_df = pd.DataFrame(np.hstack((ripple_directional_all_epoch_bins_marginal, ripple_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-        ripple_marginals_df['ripple_idx'] = np.asarray(ripple_marginals_df.index)
-        ripple_marginals_df['ripple_start_t'] = np.asarray(self.ripple_epochs_df['start'])
-        
-        ## ensure we have the generic columns too (duplicated):
-        ripple_marginals_df['epoch_idx'] = ripple_marginals_df['ripple_idx']
-        ripple_marginals_df['epoch_start_t'] = ripple_marginals_df['ripple_start_t']
-
-        return ripple_marginals_df
+        if self.ripple_non_marginalized_decoder_marginals_tuple is None:
+            (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple), _ripple_marginals_df = self.all_directional_ripple_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t',
+                                                                                                                                                                 additional_transfer_column_names=['start','stop','label','duration'])
+        return self._build_all_epoch_bins_marginals_df(self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', epoch_start_t_values=self.ripple_epochs_df['start'])
 
     # *time_bin_marginals_df _____________________________________________________________________________________________ #
     @property
@@ -2718,8 +2735,10 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         if marginals_needs_purge:
             self.laps_directional_marginals_tuple = None
             self.laps_track_identity_marginals_tuple = None
+            self.laps_non_marginalized_decoder_marginals_tuple = None
             self.ripple_directional_marginals_tuple = None
             self.ripple_track_identity_marginals_tuple = None
+            self.ripple_non_marginalized_decoder_marginals_tuple = None
 
 
     def perform_compute_marginals(self):
@@ -2729,15 +2748,15 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         Requires: self.all_directional_laps_filter_epochs_decoder_result, self.all_directional_ripple_filter_epochs_decoder_result
 
         Updates: 
-        (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple
-        self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple
+        (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple)
+        (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple)
         """
         # Computes and initializes the marginal properties:        
         if self.all_directional_laps_filter_epochs_decoder_result is not None:
-            (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple), laps_marginals_df = self.all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
+            (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple), laps_marginals_df = self.all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
                                                                                                                                                                  additional_transfer_column_names=['start','stop','label','duration','lap_id','lap_dir'])
         if self.all_directional_ripple_filter_epochs_decoder_result is not None:
-            (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, ripple_non_marginalized_decoder_marginals_tuple), ripple_marginals_df = self.all_directional_ripple_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t',
+            (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple), ripple_marginals_df = self.all_directional_ripple_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t',
                                                                                                                                                                  additional_transfer_column_names=['start','stop','label','duration'])
 
         
@@ -2940,64 +2959,31 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
                 if known_named_decoding_epochs_type == 'laps':
                     # Case: Per-epoch laps marginals
                     # Compute the marginals from the result
-                    (laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**additional_column_kwargs)
-                    
-                    # Expanded implementation of build_laps_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, laps_most_likely_direction_from_decoder, laps_is_most_likely_direction_LR_dir = laps_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, laps_most_likely_track_identity_from_decoder, laps_is_most_likely_track_identity_Long = laps_track_identity_marginals_tuple
-
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['lap_idx'] = np.asarray(epoch_marginals_df.index)
-                    epoch_marginals_df['lap_start_t'] = np.asarray(ensure_dataframe(a_result.filter_epochs)['start'])
-                    ## ensure we have the generic columns too (duplicated):
-                    epoch_marginals_df['epoch_idx'] = epoch_marginals_df['lap_idx']
-                    epoch_marginals_df['epoch_start_t'] = epoch_marginals_df['lap_start_t']                    
-
+                    (laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**additional_column_kwargs)
+                    # Same columns as `laps_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
                 elif known_named_decoding_epochs_type == 'pbe':
                     # Case: Per-epoch PBE/ripple marginals
                     # Compute the marginals from the result
-                    (ripple_directional_marginals_tuple, ripple_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**additional_column_kwargs)
-                    
-                    # Expanded implementation of build_ripple_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, ripple_most_likely_direction_from_decoder, ripple_is_most_likely_direction_LR_dir = ripple_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, ripple_most_likely_track_identity_from_decoder, ripple_is_most_likely_track_identity_Long = ripple_track_identity_marginals_tuple
+                    (ripple_directional_marginals_tuple, ripple_track_identity_marginals_tuple, ripple_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**additional_column_kwargs)
+                    # Same columns as `ripple_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(ripple_directional_marginals_tuple, ripple_track_identity_marginals_tuple, ripple_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['ripple_idx'] = np.asarray(epoch_marginals_df.index)
-                    epoch_marginals_df['ripple_start_t'] = np.asarray(ensure_dataframe(a_result.filter_epochs)['start'])
-                    ## ensure we have the generic columns too (duplicated):
-                    epoch_marginals_df['epoch_idx'] = epoch_marginals_df['ripple_idx']
-                    epoch_marginals_df['epoch_start_t'] = epoch_marginals_df['ripple_start_t']
-
-                    
                 elif known_named_decoding_epochs_type == 'global':
                     # Case: Per-epoch global marginals
                     # Compute the marginals from the result
-                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**additional_column_kwargs)
-                    
-                    # Expanded implementation of build_epoch_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, epoch_most_likely_direction_from_decoder, epoch_is_most_likely_direction_LR_dir = epoch_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, epoch_most_likely_track_identity_from_decoder, epoch_is_most_likely_track_identity_Long = epoch_track_identity_marginals_tuple
+                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**additional_column_kwargs)
+                    # Same columns as `*_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='epoch_idx', epoch_start_t_col_name='epoch_start_t', epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['epoch_idx'] = np.asarray(epoch_marginals_df.index)
-                    epoch_marginals_df['epoch_start_t'] = np.asarray(ensure_dataframe(a_result.filter_epochs)['start'])
-                    
                 elif known_named_decoding_epochs_type in ('replay', 'ripple', 'non_pbe', 'non_pbe_endcaps'):
                     # Case: Per-epoch any marginals
                     # Compute the marginals from the result                    
                     overrides_dict = dict(epoch_idx_col_name=epoch_idx_col_name, epoch_start_t_col_name=epoch_start_t_col_name, additional_transfer_column_names=additional_transfer_column_names)
-                    
-                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**(additional_column_kwargs | overrides_dict))
-                    
-                    # Expanded implementation of build_epoch_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, epoch_most_likely_direction_from_decoder, epoch_is_most_likely_direction_LR_dir = epoch_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, epoch_most_likely_track_identity_from_decoder, epoch_is_most_likely_track_identity_Long = epoch_track_identity_marginals_tuple
-
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['epoch_idx'] = np.asarray(epoch_marginals_df.index)
-                    epoch_marginals_df['epoch_start_t'] = np.asarray(ensure_dataframe(a_result.filter_epochs)['start'])
+                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**(additional_column_kwargs | overrides_dict))
+                    # Same columns as `*_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name=epoch_idx_col_name, epoch_start_t_col_name=epoch_start_t_col_name, epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
                 else:
                     raise ValueError(f"Unexpected value for known_named_decoding_epochs_type: {known_named_decoding_epochs_type}")
@@ -8306,28 +8292,43 @@ def compute_weighted_correlations(decoder_decoded_epochs_result_dict: Dict[types
 # ==================================================================================================================== #
 
 ## INPUTS: laps_all_epoch_bins_marginals_df, radon_transform_merged_df
-def _compute_nonmarginalized_decoder_prob(an_all_epoch_bins_marginals_df: pd.DataFrame) ->  pd.DataFrame:
-    """ Convert from the marginalized Long/Short probabilities back to the individual 1D decoder probability.
+def _compute_nonmarginalized_decoder_prob(an_all_epoch_bins_marginals_df: pd.DataFrame) -> pd.DataFrame:
+    """ Attach per-decoder probabilities and `most_likely_decoder_index`.
 
-    2026-12-15 - "This assumes direction ⊥ track"
+    Prefers true Pseudo2D joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) and aliases them to `P_Long_LR`, `P_Long_RL`, `P_Short_LR`, `P_Short_RL`.
+    If those joints are absent but the `P_Long_*` columns already exist, only the index is computed.
+    Legacy only: product of direction and track marginals. That assumes direction ⊥ track and is not the true joint.
+
+    All-zero or all-NaN probability rows get a missing `most_likely_decoder_index` (not index 0).
+    array([182, 281, 349], dtype=int64) - row 182: `182	0.0	0.0	0.0	0.0	182	761.2960146963596	0.0	0.0	0.0	0.0`, row 281: `281	0.0	0.0	0.0	0.0	281	1221.8660240046447	0.0	0.0	0.0	0.0`
 
     """
+    joint_col_names = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+    p_decoder_col_names = ['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']
+
+    def _subfn_most_likely_decoder_index(probs: np.ndarray, index) -> pd.Series:
+        is_invalid = np.isnan(probs).all(axis=1) | (np.nansum(np.abs(probs), axis=1) <= 0.0)
+        most_likely_decoder_index = pd.Series(pd.NA, index=index, dtype='Int64')
+        valid = np.logical_not(is_invalid)
+        if np.any(valid):
+            most_likely_decoder_index.loc[index[valid]] = np.nanargmax(probs[valid], axis=1).astype(int)
+        return most_likely_decoder_index
+
     ## Get the probability of each decoder:
     a_marginals_df = deepcopy(an_all_epoch_bins_marginals_df)
-    a_marginals_df['P_Long_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Long']
-    a_marginals_df['P_Long_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Long']
-    a_marginals_df['P_Short_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Short']
-    a_marginals_df['P_Short_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Short']
-    assert np.allclose(a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].dropna().sum(axis=1), 1.0) # why are there NaN rows? All four decoders have NaN values for these rows.
-    # # an_arr = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].dropna().sum(axis=1)
-    # an_arr = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].sum(axis=1)
-    # invalid_idxs = np.where(np.logical_not(np.isclose(an_arr, 1.0, equal_nan=True)))[0] # , rtol=0.000000001, atol=0.0
-
-    # array([182, 281, 349], dtype=int64) - row 182: `182	0.0	0.0	0.0	0.0	182	761.2960146963596	0.0	0.0	0.0	0.0`, row 281: `281	0.0	0.0	0.0	0.0	281	1221.8660240046447	0.0	0.0	0.0	0.0`
-
-    # Get the column name with the maximum value for each row
-    # a_marginals_df['most_likely_decoder_index'] = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].idxmax(axis=1)
-    a_marginals_df['most_likely_decoder_index'] = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].apply(lambda row: np.argmax(row.values), axis=1)
+    if all((a_col in a_marginals_df.columns) for a_col in joint_col_names):
+        a_marginals_df[p_decoder_col_names] = a_marginals_df[joint_col_names].to_numpy(dtype=float)
+        prob_col_names = joint_col_names
+    elif all((a_col in a_marginals_df.columns) for a_col in p_decoder_col_names):
+        prob_col_names = p_decoder_col_names
+    else:
+        ## Legacy approximation: assumes direction ⊥ track. Real Pseudo2D joints often violate that (e.g. mass only on long_LR + short_RL).
+        a_marginals_df['P_Long_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Long']
+        a_marginals_df['P_Long_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Long']
+        a_marginals_df['P_Short_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Short']
+        a_marginals_df['P_Short_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Short']
+        prob_col_names = p_decoder_col_names
+    a_marginals_df['most_likely_decoder_index'] = _subfn_most_likely_decoder_index(a_marginals_df[prob_col_names].to_numpy(dtype=float), a_marginals_df.index)
     return a_marginals_df
 
 
@@ -8421,10 +8422,10 @@ def _subfn_compute_complete_df_metrics(directional_merged_decoders_result: "Dire
             a_merged_df['start'] = deepcopy(a_first_df['start'])
 
     # The output CSVs have the base columns from the `ripple_all_epoch_bins_marginals_df`, which is a bit surprising
-    ## why is this even needed? The `directional_merged_decoders_result.laps_all_epoch_bins_marginals_df` come in with the marginals but not the original non-marginalized P_decoder values. 
+    ## `*_all_epoch_bins_marginals_df` already carries true joints (`long_LR`, ...). This aliases them to `P_Long_LR`, ... and sets `most_likely_decoder_index` from those joints (legacy product only if joints are absent).
     ## Get the 1D decoder probabilities explicitly and add them as columns to the dfs:
-    _laps_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.laps_all_epoch_bins_marginals_df)) # incomming df has columns: ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'lap_idx', 'lap_start_t']
-    _ripple_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.ripple_all_epoch_bins_marginals_df)) # incomming ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'ripple_idx', 'ripple_start_t']
+    _laps_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.laps_all_epoch_bins_marginals_df)) # incoming df has columns: ['long_LR', 'long_RL', 'short_LR', 'short_RL', 'P_LR', 'P_RL', 'P_Long', 'P_Short', 'lap_idx', 'lap_start_t']
+    _ripple_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.ripple_all_epoch_bins_marginals_df)) # incoming ['long_LR', 'long_RL', 'short_LR', 'short_RL', 'P_LR', 'P_RL', 'P_Long', 'P_Short', 'ripple_idx', 'ripple_start_t']
     
     ## Merge in the RadonTransform df:
     # _mergev_laps_metric_merged_df: pd.DataFrame = deepcopy(_laps_all_epoch_bins_marginals_df).join(deepcopy(laps_metric_merged_df)) #TODO 2025-01-02 13:12: - [ ] !!PITFALL!! `df.join(...)` always seems to mess things up, is this where the problems are happening?
