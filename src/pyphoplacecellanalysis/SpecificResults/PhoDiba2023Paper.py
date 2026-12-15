@@ -16776,7 +16776,7 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
     centers_a = 0.5 * (edges_a[:-1] + edges_a[1:])
     pli_fail_a = np.asarray(score_a < cutoff, dtype=bool)
 
-    # Panels B–D follow the same long_RL trace as panel A (this epoch has no flicker, jump, or stationary dwell on that decoder).
+    # Panels B–D follow the same long_RL trace as panel A (this epoch has no blip, jump, or stationary dwell on that decoder).
     example_dec = panel_a_dec
     gap_dec = example_dec
     kept_gap_runs = _subfn_kept(recomputed_df, example_dec).sort_values('start_bin')
@@ -16881,7 +16881,7 @@ def plot_heuristic_v2_subsequence_schematic(save_path: Optional[Union[str, Path]
                 gap_bins = np.arange(int(left_bin) + 1, int(right_bin))
                 if len(gap_bins) > 0:
                     if reason is not None:
-                        is_hole = bool(np.any(np.isin(np.asarray(reason, dtype=object)[gap_bins], ('intr', 'pli', 'stat', 'flick'))))
+                        is_hole = bool(np.any(np.isin(np.asarray(reason, dtype=object)[gap_bins], ('intr', 'pli', 'stat', 'blip'))))
                     else:
                         is_hole = bool(np.all(np.asarray(score)[gap_bins] < cutoff))
                 else:
@@ -17144,7 +17144,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
     raw = np.asarray(dbg['raw_map_by_decoder'][dec], dtype=float).reshape(-1)
     score = np.asarray(dbg['score_by_decoder'][dec], dtype=float).reshape(-1)
     reason = np.asarray(dbg['reason_by_decoder'][dec], dtype=object).reshape(-1)
-    flick = np.asarray(dbg.get('flick_by_decoder', {}).get(dec, np.zeros_like(raw, dtype=bool)), dtype=bool).reshape(-1)
+    blip = np.asarray(dbg.get('blip_by_decoder', {}).get(dec, np.zeros_like(raw, dtype=bool)), dtype=bool).reshape(-1)
     stationary = np.asarray(dbg.get('stationary_by_decoder', {}).get(dec, np.zeros_like(raw, dtype=bool)), dtype=bool).reshape(-1)
     intrusion = np.asarray(dbg.get('intrusion_by_decoder', {}).get(dec, np.zeros_like(raw, dtype=bool)), dtype=bool).reshape(-1)
     jump_splits = list(dbg.get('jump_splits_by_decoder', {}).get(dec, []) or [])
@@ -17177,18 +17177,18 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
 
     # Cumulative stage masks: once a bin fails a gate it stays excluded downstream (matches v2 gated_map).
     # wash_mask: grey bars; new_excl: red bin-index at this stage; prior exclusions omit numbers later.
-    # Omit flick/jump panel when this decoder has neither (no-op for the series).
+    # Omit blip/jump panel when this decoder has neither (no-op for the series).
     _none = np.zeros((n_t,), dtype=bool)
     stage_specs = [
         ('raw', 'Single 1D Decoder Position Poster with most-likely position', _none, _none, _none, [], 'Decoded posterior with most-likely position overlay'),
         ('pli', 'Excluding low-evidence time bins', pli_fail, pli_fail, _none, ['pli', 'spk', 'mass'], 'Excluding non-position-like (pli) and low firing time bins'),
-        ('flick_jump', 'Flickers removed; jumps marked', pli_fail | flick, flick & (~pli_fail), pli_fail, ['pli', 'spk', 'mass', 'flick'], 'Off-path flickers removed; yellow marks jump splits'),
-        ('stat', 'Stationary stretches removed', pli_fail | flick | stationary, stationary & (~(pli_fail | flick)), pli_fail | flick, ['pli', 'spk', 'mass', 'flick', 'stat'], 'Prolonged near-stationary stretches removed'),
-        ('kept', 'Intrusions removed. The remainder are the subsequence time bins', (~kept_mask), (~kept_mask) & (~(pli_fail | flick | stationary)), pli_fail | flick | stationary, ['pli', 'spk', 'mass', 'flick', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
+        ('blip_jump', 'Blips removed; jumps marked', pli_fail | blip, blip & (~pli_fail), pli_fail, ['pli', 'spk', 'mass', 'blip'], 'Off-path blips removed; yellow marks jump splits'),
+        ('stat', 'Stationary stretches removed', pli_fail | blip | stationary, stationary & (~(pli_fail | blip)), pli_fail | blip, ['pli', 'spk', 'mass', 'blip', 'stat'], 'Prolonged near-stationary stretches removed'),
+        ('kept', 'Intrusions removed. The remainder are the subsequence time bins', (~kept_mask), (~kept_mask) & (~(pli_fail | blip | stationary)), pli_fail | blip | stationary, ['pli', 'spk', 'mass', 'blip', 'stat', 'intr', 'short', 'trv', 'dur', 'disp', 'fit'], 'Kept members (▲); prior exclusions and rejects stay grey'),
     ]
-    if (not np.any(flick)) and (len(jump_splits) == 0):
-        stage_specs = [s for s in stage_specs if s[0] != 'flick_jump']
-    ## END if (not np.any(flick)) and (len(jump_splits) == 0)...
+    if (not np.any(blip)) and (len(jump_splits) == 0):
+        stage_specs = [s for s in stage_specs if s[0] != 'blip_jump']
+    ## END if (not np.any(blip)) and (len(jump_splits) == 0)...
     stage_specs = [(f'{i + 1})',) + s for i, s in enumerate(stage_specs)]
 
     pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=True)
@@ -17226,15 +17226,15 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             is_final = (stage_key == 'kept')
             show_heatmap = (stage_key in ('raw', 'pli'))
             hide_arrows = True  # omit Position Δ arrows on all panels
-            show_bin_numbers = (stage_key in ('pli', 'flick_jump', 'stat', 'kept'))  # newly-excluded → red outline; prior → omitted
+            show_bin_numbers = (stage_key in ('pli', 'blip_jump', 'stat', 'kept'))  # newly-excluded → red outline; prior → omitted
             direction_changes = np.zeros((n_t,), dtype=bool)
-            if stage_key in ('flick_jump', 'stat', 'kept'):
+            if stage_key in ('blip_jump', 'stat', 'kept'):
                 for jump_bin, _delta in jump_splits:
                     jb = int(jump_bin)
                     if 0 <= jb < n_t:
                         direction_changes[jb] = True
                 ## END for jump_bin, _delta in jump_splits...
-            ## END if stage_key in ('flick_jump', 'stat', 'kept')...
+            ## END if stage_key in ('blip_jump', 'stat', 'kept')...
             if show_heatmap:
                 ax.imshow(posterior, origin='lower', aspect='auto', interpolation='nearest', cmap='gray_r', vmin=0.0, extent=heatmap_extent, zorder=0)
             # Default sequence_position_hlines zorder is -1 (under washes); raise above posterior heatmap on 1)/2)
@@ -17244,13 +17244,13 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
             grey_mask = np.asarray(wash_mask, dtype=bool)
             SubsequencesPartitioningResult._debug_plot_time_bins_multiple(positions_list=[raw.copy()], num=f'v2_map_steps_{letter}', ax=ax, is_intrusion=None, direction_changes=direction_changes, enable_position_difference_indicators=(not hide_arrows), main_sequence_position_dots_kwargs=dict(should_skip=True), subsequence_relative_bin_idx_labels_kwargs=dict(should_skip=True), split_vlines_kwargs=dict(should_skip=True), intrusion_time_bin_shading_kwargs=dict(should_skip=True), sequence_position_hlines_kwargs=hlines_kwargs, **common_plot_kwargs)
             # Persist prior-stage washes (PLI stays washed downstream, etc.)
-            if stage_key in ('pli', 'flick_jump', 'stat', 'kept'):
+            if stage_key in ('pli', 'blip_jump', 'stat', 'kept'):
                 _subfn_wash(ax, pli_fail, color_dict.get('pli', '#9467bd'), alpha=0.18, zorder=1.5)
-            if stage_key in ('flick_jump', 'stat', 'kept'):
-                _subfn_wash(ax, flick, color_dict.get('flick', '#e377c2'), alpha=0.20, zorder=1.5)
+            if stage_key in ('blip_jump', 'stat', 'kept'):
+                _subfn_wash(ax, blip, color_dict.get('blip', '#e377c2'), alpha=0.20, zorder=1.5)
             if stage_key in ('stat', 'kept'):
                 _subfn_wash(ax, stationary, color_dict.get('stat', '#ff7f0e'), alpha=0.18, zorder=1.5)
-            if stage_key == 'flick_jump':
+            if stage_key == 'blip_jump':
                 for jump_bin, delta_cm in jump_splits:
                     jb = int(jump_bin)
                     if 0 <= jb < n_t:
@@ -17268,7 +17268,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
                     members = np.asarray(run.get('_member_bins', np.arange(sb, eb + 1)), dtype=int)
                     ax.scatter(members.astype(float) + 0.5, raw[members], marker='^', s=90, facecolors='C0', edgecolors='black', linewidths=1.5, zorder=25)
                 ## END for run in kept_runs...
-            ## END if stage_key == 'flick_jump'...
+            ## END if stage_key == 'blip_jump'...
             if stage_key != 'raw':
                 grey_idx = np.flatnonzero(grey_mask & np.isfinite(raw))
                 if len(grey_idx) > 0:
@@ -17299,7 +17299,7 @@ def plot_heuristic_v2_map_step_figure(save_path: Optional[Union[str, Path]] = No
 
         ax_leg = fig.add_axes([legend_left, 0.18, 0.24, 0.70])
         ax_leg.axis('off')
-        present_codes = [c for c in ['pli', 'stat', 'short', 'trv', 'intr', 'flick', 'spk', 'mass', 'dur', 'disp', 'fit'] if np.any(reason == c)]
+        present_codes = [c for c in ['pli', 'stat', 'short', 'trv', 'intr', 'blip', 'spk', 'mass', 'dur', 'disp', 'fit'] if np.any(reason == c)]
         handles = [
             Line2D([0], [0], color='C0', linewidth=2, solid_capstyle='butt', label='Decoded position (per time bin)'),
             Line2D([0], [0], marker='$0$', color='none', markeredgecolor='C0', markerfacecolor='black', markersize=9, label='Subsequence-relative bin index'),

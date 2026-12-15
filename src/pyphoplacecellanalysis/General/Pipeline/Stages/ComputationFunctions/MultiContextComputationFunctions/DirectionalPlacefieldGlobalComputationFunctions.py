@@ -2658,6 +2658,35 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         return marginals_df
 
 
+    def _ensure_epoch_marginals_tuples(self, epoch_kind: str) -> None:
+        """ Recompute directional, track-identity, and non-marginalized tuples when any is missing.
+
+        epoch_kind: 'laps' or 'ripple'. Raises ValueError if the corresponding decoder result is absent.
+        """
+        if epoch_kind == 'laps':
+            directional_attr, track_attr, non_marginalized_attr = 'laps_directional_marginals_tuple', 'laps_track_identity_marginals_tuple', 'laps_non_marginalized_decoder_marginals_tuple'
+            decoder_result_attr = 'all_directional_laps_filter_epochs_decoder_result'
+            compute_marginals_kwargs = dict(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', additional_transfer_column_names=['start','stop','label','duration','lap_id','lap_dir'])
+        elif epoch_kind == 'ripple':
+            directional_attr, track_attr, non_marginalized_attr = 'ripple_directional_marginals_tuple', 'ripple_track_identity_marginals_tuple', 'ripple_non_marginalized_decoder_marginals_tuple'
+            decoder_result_attr = 'all_directional_ripple_filter_epochs_decoder_result'
+            compute_marginals_kwargs = dict(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', additional_transfer_column_names=['start','stop','label','duration'])
+        else:
+            raise ValueError(f"epoch_kind must be 'laps' or 'ripple', got: {epoch_kind!r}")
+
+        if all((getattr(self, an_attr) is not None) for an_attr in (directional_attr, track_attr, non_marginalized_attr)):
+            return
+
+        a_decoder_result = getattr(self, decoder_result_attr)
+        if a_decoder_result is None:
+            raise ValueError(f"Cannot compute {epoch_kind} epoch-bin marginals: {decoder_result_attr} is None (and at least one of {directional_attr}, {track_attr}, {non_marginalized_attr} is missing).")
+
+        (directional_tuple, track_tuple, non_marginalized_tuple), _marginals_df = a_decoder_result.compute_marginals(**compute_marginals_kwargs)
+        setattr(self, directional_attr, directional_tuple)
+        setattr(self, track_attr, track_tuple)
+        setattr(self, non_marginalized_attr, non_marginalized_tuple)
+
+
     @property
     def laps_all_epoch_bins_marginals_df(self) -> pd.DataFrame:
         """ same quantities computed by `compute_and_export_marginals_df_csvs(...)` 
@@ -2668,9 +2697,7 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         all_epoch_bins_marginal
 
         """
-        if self.laps_non_marginalized_decoder_marginals_tuple is None:
-            (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple), _laps_marginals_df = self.all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
-                                                                                                                                                                 additional_transfer_column_names=['start','stop','label','duration','lap_id','lap_dir'])
+        self._ensure_epoch_marginals_tuples('laps')
         return self._build_all_epoch_bins_marginals_df(self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', epoch_start_t_values=self.laps_epochs_df['start'])
 
     @property
@@ -2680,9 +2707,7 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
 
         Includes true decoder joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) plus marginalized `P_LR`/`P_RL`/`P_Long`/`P_Short`.
         """
-        if self.ripple_non_marginalized_decoder_marginals_tuple is None:
-            (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple), _ripple_marginals_df = self.all_directional_ripple_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t',
-                                                                                                                                                                 additional_transfer_column_names=['start','stop','label','duration'])
+        self._ensure_epoch_marginals_tuples('ripple')
         return self._build_all_epoch_bins_marginals_df(self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', epoch_start_t_values=self.ripple_epochs_df['start'])
 
     # *time_bin_marginals_df _____________________________________________________________________________________________ #

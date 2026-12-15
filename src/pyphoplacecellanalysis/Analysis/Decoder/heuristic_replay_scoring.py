@@ -148,9 +148,9 @@ def _fit_line_py(ts: List[float], xs: List[float]) -> Optional[Tuple[float, floa
     return slope, (mx - slope * mt)
 
 
-@function_attributes(short_name=None, tags=['intrusion', 'flicker', 'trajectory', 'shared'], input_requires=[], output_provides=[], uses=['_fit_line_py'], used_by=['SubsequencesPartitioningResult._partition_merge_and_enforce_fixed', 'SpatialSubsequenceExtraction._v2_runs_for_decoder'], creation_date='2026-12-10 18:00', related_items=['hysteresis_monotone_legs'])
+@function_attributes(short_name=None, tags=['intrusion', 'blip', 'trajectory', 'shared'], input_requires=[], output_provides=[], uses=['_fit_line_py'], used_by=['SubsequencesPartitioningResult._partition_merge_and_enforce_fixed', 'SpatialSubsequenceExtraction._v2_runs_for_decoder'], creation_date='2026-12-10 18:00', related_items=['hysteresis_monotone_legs'])
 def detect_off_path_intrusions(x_vals: NDArray, t_vals: NDArray, same_thresh_cm: float, max_ignore_bins: int, n_flank_bins: int = 3) -> NDArray:
-    """Bool mask over finite positions ``x_vals`` (bin times ``t_vals``) marking short off-path excursions ("flickers").
+    """Bool mask over finite positions ``x_vals`` (bin times ``t_vals``) marking short off-path excursions ("blips").
 
     A run of ``k <= max_ignore_bins`` interior bins is an intrusion when all of these hold:
         1. A line through up to ``n_flank_bins`` non-intrusion bins on each side fits those flanks within ``same_thresh_cm``.
@@ -1386,7 +1386,7 @@ class SubsequencesPartitioningResult(ComputedResult):
     def _intrusion_flat_mask(self) -> Optional[NDArray]:
         """Per-bin ``is_intrusion`` mask (length ``n_flat_position_bins``), or None before partitioning.
 
-        Non-legacy: off-path flickers plus bins of short pieces that were actually bridged (stored by ``_partition_merge_and_enforce_fixed``).
+        Non-legacy: off-path blips plus bins of short pieces that were actually bridged (stored by ``_partition_merge_and_enforce_fixed``).
         Legacy (or objects computed before 2026-12-10): every pre-merge piece of ``<= max_ignore_bins`` bins, bridged or not.
         """
         stored = getattr(self, '_intrusion_flat_mask_arr', None)
@@ -1401,11 +1401,11 @@ class SubsequencesPartitioningResult(ComputedResult):
     def _partition_merge_and_enforce_fixed(self, debug_print=False, enable_debug_step_logging: bool=True):
         """Non-legacy partition/merge/jump enforcement. Fixes F6 and F8-F11 of the 2026-12-10 evaluation; uses only ``same_thresh``, ``max_ignore_bins``, ``max_jump_distance_cm``.
 
-        1. Off-path flickers (``detect_off_path_intrusions``, <= ``max_ignore_bins`` bins) are intrusions and do not take part in direction splitting (F8).
+        1. Off-path blips (``detect_off_path_intrusions``, <= ``max_ignore_bins`` bins) are intrusions and do not take part in direction splitting (F8).
         2. Direction splits come from ``hysteresis_monotone_legs`` on the remaining finite positions: a reversal splits once the path retreats more
            than ``same_thresh`` from its running extremum, even in small steps (F6, F7). Split = first bin after the extremum.
         3. Short pieces (<= ``max_ignore_bins`` bins) between two same-direction flanks are bridged, repeated until nothing changes (F9). Only bridged
-           pieces and flickers are intrusions (F10). The bridge jump is measured between the flanks' nearest non-intrusion bins.
+           pieces and blips are intrusions (F10). The bridge jump is measured between the flanks' nearest non-intrusion bins.
         4. Every merged subsequence is split wherever consecutive non-intrusion positions jump more than ``max_jump_distance_cm`` (F11).
         Sets the same attributes as the legacy path, plus ``_intrusion_flat_mask_arr``.
         """
@@ -1428,7 +1428,7 @@ class SubsequencesPartitioningResult(ComputedResult):
         if len(finite_idx) >= 3:
             is_intr[finite_idx[detect_off_path_intrusions(pos[finite_idx], t_all[finite_idx], same_thresh_cm=same_thresh, max_ignore_bins=max_ignore)]] = True
 
-        ## 2. hysteresis direction splits on finite, non-flicker bins:
+        ## 2. hysteresis direction splits on finite, non-blip bins:
         clean_idx = np.flatnonzero(np.isfinite(pos) & (~is_intr))
         split_indicies: List[int] = []
         low_mag: List[int] = []
@@ -1920,7 +1920,7 @@ class SubsequencesPartitioningResult(ComputedResult):
             split_lengths = np.array([len(v) for v in self.split_positions_arrays], dtype=np.int64)
             orig_subsequence_idx = np.repeat(np.arange(len(self.split_positions_arrays), dtype=np.int64), split_lengths)
             columns['orig_subsequence_idx'] = orig_subsequence_idx
-            columns['is_intrusion'] = self._intrusion_flat_mask() ## legacy: any short pre-merge piece; non-legacy: flickers + bridged pieces only
+            columns['is_intrusion'] = self._intrusion_flat_mask() ## legacy: any short pre-merge piece; non-legacy: blips + bridged pieces only
 
         # Assign merged subsequence indices
         if self.merged_split_positions_arrays is not None:
@@ -2983,7 +2983,7 @@ class SpatialSubsequenceExtraction:
         same_thresh_cm=10.7, max_jump_distance_cm=60.0, max_ignore_bins=2, max_stationary_bins=4, min_moving_bins=3, max_bridge_bins=2)
     ## Per-bin reason codes recorded in `debug['reason_by_decoder']` (first failure wins):
     BIN_REASON_DESCRIPTIONS: ClassVar[Dict[str, str]] = {'pli': 'PLI score below gate (or empty column)', 'stat': 'stationary: stays within same_thresh_cm for more than max_stationary_bins bins', 'short': 'run shorter than min_moving_bins', 'trv': 'run travel <= same_thresh_cm (v1: path length; v2: span)', 'intr': 'bridged hole/intrusion inside kept run', 'kept': 'member of a kept run',
-        'spk': 'too few spikes / active cells in bin (v2, optional gate)', 'mass': 'decoder share of the pseudo2D posterior below min_mass_share (v2, optional gate)', 'flick': 'short off-path excursion outside any kept run (v2)', 'dur': 'run shorter than min_duration_s (v2, optional gate)', 'disp': 'run net displacement < min_displacement_cm (v2, optional gate)', 'fit': 'run |linear-fit R| < min_abs_linear_fit_r (v2, optional gate)'}
+        'spk': 'too few spikes / active cells in bin (v2, optional gate)', 'mass': 'decoder share of the pseudo2D posterior below min_mass_share (v2, optional gate)', 'blip': 'short off-path excursion outside any kept run (v2)', 'dur': 'run shorter than min_duration_s (v2, optional gate)', 'disp': 'run net displacement < min_displacement_cm (v2, optional gate)', 'fit': 'run |linear-fit R| < min_abs_linear_fit_r (v2, optional gate)'}
     ## `algorithm='v2'` output adds these columns after the v1 ones:
     SPATIAL_SUBSEQUENCE_COLUMNS_V2: ClassVar[List[str]] = SPATIAL_SUBSEQUENCE_COLUMNS + ['displacement_cm', 'span_cm', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant', 'redundant_with', 'algorithm']
     ## `algorithm='v2'` defaults. v2 uses the same eleven parameters as v1 (with the same meanings); every v2-only key below is optional and OFF (None) by default:
@@ -3269,8 +3269,7 @@ class SpatialSubsequenceExtraction:
 
     @classmethod
     def _v2_find_intrusions(cls, x_vals: NDArray, t_vals: NDArray, same_thresh_cm: float, max_ignore_bins: int, n_flank_bins: int = 3) -> NDArray:
-        """Bool mask over the finite bins of one bridged segment: short off-path excursions ("flickers"). See ``detect_off_path_intrusions`` (shared with the raw partition)."""
-        return detect_off_path_intrusions(x_vals, t_vals, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), n_flank_bins=int(n_flank_bins))
+        """Bool mask over the finite bins of one bridged segment: short off-path excursions ("blips"). See ``detect_off_path_intrusions`` (shared with the raw partition)."""        return detect_off_path_intrusions(x_vals, t_vals, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), n_flank_bins=int(n_flank_bins))
 
 
     @classmethod
@@ -3364,19 +3363,19 @@ class SpatialSubsequenceExtraction:
         reason_out: Optional[NDArray] = None, jump_splits_out: Optional[List[Tuple[int, float]]] = None, pli_score: Optional[NDArray] = None) -> Tuple[List[Dict[str, Any]], NDArray, NDArray, NDArray]:
         """v2 per-decoder pass on an evidence-gated MAP (NaN where gated out). Steps, in order:
             1. Bridge NaN holes of ``<= max_bridge_bins`` bins (``_finite_segments``, as v1).
-            2. Off-path flickers of ``<= max_ignore_bins`` bins (``detect_off_path_intrusions``) are removed from the path -> ``'flick'``.
+            2. Off-path blips of ``<= max_ignore_bins`` bins (``detect_off_path_intrusions``) are removed from the path -> ``'blip'``.
             3. Break between consecutive remaining bins where ``|dx| > max_jump_distance_cm`` (optionally also above ``max_speed_cm_per_s``).
             4. Remove stationary stretches: range ``<= same_thresh_cm`` for more than ``max_stationary_bins`` bins (holes count) -> ``'stat'``; splits the piece.
             5. Split into monotone legs by hysteresis on the running extremum (``hysteresis_monotone_legs``).
             6. Keep a leg with ``>= min_moving_bins`` bins (``'short'``) whose span exceeds ``same_thresh_cm`` (``'trv'``), then the optional gates (``'dur'``/``'disp'``/``'fit'``).
-        Returns ``(runs, intrusion, stationary, flick)`` with bool masks of length ``n_t``: ``intrusion`` is True on holes and flickers inside kept runs (as v1),
-        ``stationary`` on removed dwell bins, ``flick`` on flickers outside any kept run. ``reason_out`` gets the codes above plus ``'intr'``/``'kept'``.
+        Returns ``(runs, intrusion, stationary, blip)`` with bool masks of length ``n_t``: ``intrusion`` is True on holes and blips inside kept runs (as v1),
+        ``stationary`` on removed dwell bins, ``blip`` on blips outside any kept run. ``reason_out`` gets the codes above plus ``'intr'``/``'kept'``.
         """
         gated_map = np.asarray(gated_map, dtype=float)
         n_t = int(len(gated_map))
         intrusion = np.zeros((n_t,), dtype=bool)
         stationary = np.zeros((n_t,), dtype=bool)
-        flick = np.zeros((n_t,), dtype=bool)
+        blip = np.zeros((n_t,), dtype=bool)
         runs: List[Dict[str, Any]] = []
         thresh = float(params['same_thresh_cm'])
         min_bins = int(params['min_moving_bins'])
@@ -3432,7 +3431,7 @@ class SpatialSubsequenceExtraction:
             span_bins = np.arange(start_bin, end_bin + 1)
             non_member = span_bins[~np.isin(span_bins, run_idx)]
             intrusion[non_member] = True
-            flick[non_member] = False
+            blip[non_member] = False
             _subfn_set_reason(non_member, 'intr')
             _subfn_set_reason(run_idx, 'kept')
             if direction == 0:
@@ -3468,10 +3467,10 @@ class SpatialSubsequenceExtraction:
                 continue
             ## Finite bins default to 'short' until a step or gate claims them:
             _subfn_set_reason(seg_idx, 'short')
-            is_flick = cls._v2_find_intrusions(gated_map[seg_idx], time_centers[seg_idx], same_thresh_cm=thresh, max_ignore_bins=int(params['max_ignore_bins']))
-            flick[seg_idx[is_flick]] = True
-            _subfn_set_reason(seg_idx[is_flick], 'flick')
-            clean_idx = seg_idx[~is_flick]
+            is_blip = cls._v2_find_intrusions(gated_map[seg_idx], time_centers[seg_idx], same_thresh_cm=thresh, max_ignore_bins=int(params['max_ignore_bins']))
+            blip[seg_idx[is_blip]] = True
+            _subfn_set_reason(seg_idx[is_blip], 'blip')
+            clean_idx = seg_idx[~is_blip]
             for jump_piece in cls._v2_split_on_jumps(clean_idx, gated_map[clean_idx], time_centers[clean_idx], max_jump_distance_cm=float(params['max_jump_distance_cm']), max_speed_cm_per_s=params.get('max_speed_cm_per_s', None), jump_splits_out=jump_splits_out):
                 is_stat = cls._v2_stationary_mask(gated_map[jump_piece], time_edges[jump_piece], time_edges[jump_piece + 1], same_thresh_cm=thresh, max_stationary_duration_s=max_stat_dur)
                 stationary[jump_piece[is_stat]] = True
@@ -3489,7 +3488,7 @@ class SpatialSubsequenceExtraction:
             ## END for jump_piece in cls._v2_split_on_jumps(...)...
         ## END for seg_start, seg_end in cls._finite_segments(...)...
 
-        return runs, intrusion, stationary, flick
+        return runs, intrusion, stationary, blip
 
 
     @classmethod
@@ -3582,7 +3581,7 @@ class SpatialSubsequenceExtraction:
         reason_by_decoder: Dict[str, NDArray] = {}
         jump_splits_by_decoder: Dict[str, List[Tuple[int, float]]] = {}
         evidence_by_decoder: Dict[str, Dict[str, NDArray]] = {}
-        flick_by_decoder: Dict[str, NDArray] = {}
+        blip_by_decoder: Dict[str, NDArray] = {}
         runs: List[Dict[str, Any]] = []
         for decoder_name in decoder_names:
             posterior = np.asarray(posterior_by_decoder[decoder_name], dtype=float)
@@ -3603,9 +3602,9 @@ class SpatialSubsequenceExtraction:
             if (decoder_track_length_by_decoder is not None) and (decoder_name in decoder_track_length_by_decoder):
                 track_len = decoder_track_length_by_decoder[decoder_name]
             jump_splits: List[Tuple[int, float]] = []
-            dec_runs, intrusion, stationary, flick = cls._v2_runs_for_decoder(decoder_name, gated, x_edges, edges, centers, parent_epoch_stop=float(parent_epoch_stop), params=params, decoder_track_length=track_len, evidence=evidence, reason_out=reason, jump_splits_out=jump_splits, pli_score=score)
+            dec_runs, intrusion, stationary, blip = cls._v2_runs_for_decoder(decoder_name, gated, x_edges, edges, centers, parent_epoch_stop=float(parent_epoch_stop), params=params, decoder_track_length=track_len, evidence=evidence, reason_out=reason, jump_splits_out=jump_splits, pli_score=score)
             gated_debug = gated.copy()
-            gated_debug[stationary | flick | intrusion] = np.nan
+            gated_debug[stationary | blip | intrusion] = np.nan
             score_by_decoder[decoder_name] = score
             raw_map_by_decoder[decoder_name] = raw_map
             gated_by_decoder[decoder_name] = gated_debug
@@ -3616,7 +3615,7 @@ class SpatialSubsequenceExtraction:
             reason_by_decoder[decoder_name] = reason
             jump_splits_by_decoder[decoder_name] = jump_splits
             evidence_by_decoder[decoder_name] = evidence
-            flick_by_decoder[decoder_name] = flick
+            blip_by_decoder[decoder_name] = blip
             runs.extend(dec_runs)
         ## END for decoder_name in decoder_names...
 
@@ -3663,7 +3662,7 @@ class SpatialSubsequenceExtraction:
                 'decoder_names': decoder_names,
                 'epoch_idx': int(epoch_idx),
                 'algorithm': 'v2',
-                'flick_by_decoder': flick_by_decoder,
+                'blip_by_decoder': blip_by_decoder,
                 'runs': [{k: v for k, v in r.items()} for r in runs],
                 'params': dict(params, position_like_score_cutoff=float(position_like_score_cutoff), resolved_max_stationary_duration_s=cls._v2_resolve_max_stationary_duration_s(params, edges)),
             }
@@ -5261,9 +5260,9 @@ class SpatialSubsequenceExtraction:
                 ax.scatter(t_idx[stationary], raw_map[stationary], s=12, c='0.6', marker='o', linewidths=0, zorder=2, label='stationary')
             if np.any(intrusion):
                 ax.scatter(t_idx[intrusion], np.where(np.isfinite(raw_map[intrusion]), raw_map[intrusion], np.nanmean(raw_map)), s=18, c='crimson', marker='x', linewidths=0.7, zorder=3, label='intrusion')
-            flick = np.asarray(debug.get('flick_by_decoder', {}).get(name, np.zeros((n_t,), dtype=bool)), dtype=bool)
-            if np.any(flick):
-                ax.scatter(t_idx[flick], raw_map[flick], s=16, c='#e377c2', marker='D', linewidths=0, zorder=3, label='flicker (outside runs)')
+            blip = np.asarray(debug.get('blip_by_decoder', {}).get(name, np.zeros((n_t,), dtype=bool)), dtype=bool)
+            if np.any(blip):
+                ax.scatter(t_idx[blip], raw_map[blip], s=16, c='#e377c2', marker='D', linewidths=0, zorder=3, label='blip (outside runs)')
             if np.any(kept):
                 ax.plot(t_idx[kept], debug['gated_map_by_decoder'][name][kept], color=cls.DECODER_COLOR_DICT.get(name, 'C0'), linewidth=1.4, marker='o', markersize=3.0, markeredgewidth=0, zorder=4, label='kept MAP')
             ax.set_ylabel(cls.DECODER_DISPLAY_NAME_DICT.get(name, name), fontsize=7, color=cls.DECODER_COLOR_DICT.get(name, 'black'))
@@ -5273,7 +5272,7 @@ class SpatialSubsequenceExtraction:
         ## END for ax, name in zip(map_axes, names)...
 
         if is_v2:
-            map_axes[0].set_title('3. MAP after the PLI gate (+ optional evidence gates) with flickers removed (gray = stationary, red x = hole/flicker inside a kept run, pink = flicker outside runs)')
+            map_axes[0].set_title('3. MAP after the PLI gate (+ optional evidence gates) with blips removed (gray = stationary, red x = hole/blip inside a kept run, pink = blip outside runs)')
         else:
             map_axes[0].set_title('3. MAP after the position-like gate (gray = long stationary, red x = intrusion)')
         ## Legend outside the first MAP axes so it does not steal row height / compress the trace.

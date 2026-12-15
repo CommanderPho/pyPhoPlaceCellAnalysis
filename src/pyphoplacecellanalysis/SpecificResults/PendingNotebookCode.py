@@ -8702,7 +8702,7 @@ class SpatialSubsequencePosthocExplorer:
         'max_bridge_bins': 'max NaN hole kept inside a segment, and max gap that still joins decoders into one joint',
     }
     BIN_REASON_COLOR_DICT = {'pli': '#9467bd', 'stat': '#ff7f0e', 'short': '#17becf', 'trv': '#bcbd22', 'intr': 'red',
-        'flick': '#e377c2', 'spk': '#8c564b', 'mass': '#7f7f7f', 'dur': '#2ca02c', 'disp': '#1f77b4', 'fit': '#d62728'} ## last six: v2-only codes (see SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS)
+        'blip': '#e377c2', 'spk': '#8c564b', 'mass': '#7f7f7f', 'dur': '#2ca02c', 'disp': '#1f77b4', 'fit': '#d62728'} ## last six: v2-only codes (see SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS)
 
 
     @classmethod
@@ -9197,7 +9197,7 @@ class SpatialSubsequencePosthocExplorer:
             present = set()
             for reason_arr in subsequence_debug.get('reason_by_decoder', {}).values():
                 present.update(str(v) for v in np.asarray(reason_arr, dtype=object).reshape(-1))
-            legend_codes += [k for k in ['flick', 'spk', 'mass', 'dur', 'disp', 'fit'] if k in present]
+            legend_codes += [k for k in ['blip', 'spk', 'mass', 'dur', 'disp', 'fit'] if k in present]
         handles = [Patch(facecolor=cls.BIN_REASON_COLOR_DICT.get(k, 'red'), alpha=0.15 * 2.0, edgecolor='none', label=f'{k}: {SpatialSubsequenceExtraction.BIN_REASON_DESCRIPTIONS.get(k, k)}') for k in legend_codes]
         handles.append(Patch(facecolor=(0.12, 0.47, 0.71, 0.22), edgecolor='black', linewidth=1.6, label='kept run (joint j#, direction d±, n decoders)'))
         handles.append(Line2D([0], [0], color='yellow', linestyle=':', linewidth=2, label='step > max_jump_distance_cm (Δcm)'))
