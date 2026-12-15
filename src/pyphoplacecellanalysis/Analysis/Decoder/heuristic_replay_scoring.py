@@ -3897,8 +3897,8 @@ class SpatialSubsequenceExtraction:
     def compute_shuffle_v2_score_arrays(cls, track_templates, a_decoded_filter_epochs_decoder_result_dict: Dict[str, Any], decoder_names: Optional[List[str]] = None, v2_params: Optional[Dict[str, Any]] = None) -> Dict[str, NDArray]:
         """``algorithm='v2'`` spatial-subsequence scalars for shuffle nulls, one ``(n_epochs, n_decoders)`` array per ``SHUFFLE_V2_METRIC_NAMES`` entry.
 
-        Runs ``extract_from_decoded_results(algorithm='v2')`` with ``DEFAULT_SUBSEQUENCE_PARAMS`` (no pseudo2D mass share, so the optional mass gate stays off) and reduces each decoder's kept runs per epoch.
-        The main run is the longest kept run (ties: larger ``total_distance_traveled``, then larger ``track_coverage_score``, then earliest ``start_t``), giving ``ss2_mseq_len`` / ``ss2_mseq_tcov`` / ``ss2_mseq_dtrav``. ``ss2_sum_seq_*`` sum those same three columns over every kept run.
+        Runs ``extract_from_decoded_results(algorithm='v2')`` with ``DEFAULT_SUBSEQUENCE_PARAMS`` except ``same_thresh_cm = 0.05 * long_LR`` track length (fallback 214 cm), matching pipeline spatial extraction (no pseudo2D mass share, so the optional mass gate stays off).
+        The main run is the longest kept run (ties: larger ``|displacement_cm|``, then larger ``track_coverage_score``, then earliest ``start_t``), giving ``ss2_mseq_len`` / ``ss2_mseq_tcov`` / ``ss2_mseq_dtrav``. ``ss2_mseq_dtrav`` and ``ss2_sum_seq_dtrav`` are ``|displacement_cm|`` (net |last − first|), not path length. ``ss2_sum_seq_len`` / ``ss2_sum_seq_tcov`` sum member bins and coverage over every kept run.
         Epoch x decoder cells with no kept runs are 0 (not NaN) so shuffles without runs still count in the null; NaN only where the epoch has no decoded posterior.
         """
         def _subfn_finite_rank(values: NDArray, larger_is_better: bool) -> NDArray:
@@ -3926,6 +3926,7 @@ class SpatialSubsequenceExtraction:
         x_edges_by_decoder: Dict[str, NDArray] = {a_name: np.asarray(decoders_dict[a_name].xbin, dtype=float) for a_name in decoder_names if a_name in decoders_dict}
         decoder_track_length_by_decoder: Dict[str, float] = track_templates.get_track_length_dict()
         params: Dict[str, Any] = dict(cls.DEFAULT_SUBSEQUENCE_PARAMS)
+        same_thresh_cm: float = float(0.05 * float(decoder_track_length_by_decoder.get('long_LR', 214.0)))
 
         ## Number of time bins per epoch (0 -> not decoded, stays NaN):
         n_t_per_epoch = np.zeros((n_epochs,), dtype=int)
@@ -3940,7 +3941,7 @@ class SpatialSubsequenceExtraction:
         ## END for metric_name in cls.SHUFFLE_V2_METRIC_NAMES...
 
         spatial_df = cls.extract_from_decoded_results(decoder_results=a_decoded_filter_epochs_decoder_result_dict, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df,
-            same_thresh_cm=float(params['same_thresh_cm']), max_ignore_bins=int(params['max_ignore_bins']), max_jump_distance_cm=float(params['max_jump_distance_cm']), max_stationary_bins=int(params['max_stationary_bins']), min_moving_bins=int(params['min_moving_bins']), max_bridge_bins=int(params['max_bridge_bins']),
+            same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(params['max_ignore_bins']), max_jump_distance_cm=float(params['max_jump_distance_cm']), max_stationary_bins=int(params['max_stationary_bins']), min_moving_bins=int(params['min_moving_bins']), max_bridge_bins=int(params['max_bridge_bins']),
             decoder_track_length_by_decoder=decoder_track_length_by_decoder, position_like_score_cutoff=float(params['position_like_score_cutoff']), algorithm='v2', pseudo2d_result=None, v2_params=v2_params)
         if (spatial_df is None) or (len(spatial_df) < 1):
             return metric_arrays
@@ -3952,20 +3953,19 @@ class SpatialSubsequenceExtraction:
             if (decoder_idx is None) or (epoch_idx < 0) or (epoch_idx >= n_epochs) or (not is_decoded[epoch_idx]) or (len(runs_df) < 1):
                 continue
             n_member_bins = pd.to_numeric(runs_df['n_member_bins'], errors='coerce').to_numpy(dtype=float)
-            dtrav = pd.to_numeric(runs_df['total_distance_traveled'], errors='coerce').to_numpy(dtype=float)
             start_t = pd.to_numeric(runs_df['start_t'], errors='coerce').to_numpy(dtype=float)
             span_cm = pd.to_numeric(runs_df['span_cm'], errors='coerce').to_numpy(dtype=float)
             abs_disp_cm = np.abs(pd.to_numeric(runs_df['displacement_cm'], errors='coerce').to_numpy(dtype=float))
             coverage = pd.to_numeric(runs_df['track_coverage_score'], errors='coerce').to_numpy(dtype=float)
             abs_fit_r = np.abs(pd.to_numeric(runs_df['linear_fit_r'], errors='coerce').to_numpy(dtype=float))
-            ## Longest run, then distance traveled, then coverage, then earliest start (row order breaks remaining ties), same idea as V1 `main_subsequence_ranking_columns`:
-            main_idx: int = int(np.lexsort((np.arange(len(runs_df), dtype=float), _subfn_finite_rank(start_t, larger_is_better=False), _subfn_finite_rank(coverage, larger_is_better=True), _subfn_finite_rank(dtrav, larger_is_better=True), _subfn_finite_rank(n_member_bins, larger_is_better=True)))[0])
+            ## Longest run, then |displacement_cm|, then coverage, then earliest start (row order breaks remaining ties), same idea as V1 `main_subsequence_ranking_columns`:
+            main_idx: int = int(np.lexsort((np.arange(len(runs_df), dtype=float), _subfn_finite_rank(start_t, larger_is_better=False), _subfn_finite_rank(coverage, larger_is_better=True), _subfn_finite_rank(abs_disp_cm, larger_is_better=True), _subfn_finite_rank(n_member_bins, larger_is_better=True)))[0])
             metric_arrays['ss2_mseq_len'][epoch_idx, decoder_idx] = float(n_member_bins[main_idx]) if np.isfinite(n_member_bins[main_idx]) else 0.0
             metric_arrays['ss2_mseq_tcov'][epoch_idx, decoder_idx] = float(coverage[main_idx]) if np.isfinite(coverage[main_idx]) else 0.0
-            metric_arrays['ss2_mseq_dtrav'][epoch_idx, decoder_idx] = float(dtrav[main_idx]) if np.isfinite(dtrav[main_idx]) else 0.0
+            metric_arrays['ss2_mseq_dtrav'][epoch_idx, decoder_idx] = float(abs_disp_cm[main_idx]) if np.isfinite(abs_disp_cm[main_idx]) else 0.0
             metric_arrays['ss2_sum_seq_len'][epoch_idx, decoder_idx] = float(np.nansum(n_member_bins))
             metric_arrays['ss2_sum_seq_tcov'][epoch_idx, decoder_idx] = float(np.nansum(coverage))
-            metric_arrays['ss2_sum_seq_dtrav'][epoch_idx, decoder_idx] = float(np.nansum(dtrav))
+            metric_arrays['ss2_sum_seq_dtrav'][epoch_idx, decoder_idx] = float(np.nansum(abs_disp_cm))
             metric_arrays['ss2_n_runs'][epoch_idx, decoder_idx] = float(len(runs_df))
             metric_arrays['ss2_member_frac'][epoch_idx, decoder_idx] = float(np.nansum(n_member_bins)) / float(n_t_per_epoch[epoch_idx])
             metric_arrays['ss2_max_span_cm'][epoch_idx, decoder_idx] = float(np.nanmax(span_cm)) if np.any(np.isfinite(span_cm)) else 0.0
