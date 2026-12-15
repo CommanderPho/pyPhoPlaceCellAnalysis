@@ -3607,7 +3607,17 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
             custom_curr_unit_marginal_list.append(curr_unit_marginal_x)
         ## END for a_p_x_given_n in context_layout.p_x_given_n_list...
         return custom_curr_unit_marginal_list
-        
+
+
+    @classmethod
+    def _aggregate_per_timebin_marginal_over_epoch(cls, p_x_given_n: NDArray) -> NDArray:
+        """Equal-weight mean of finite time columns. (n_contexts, n_t) -> (n_contexts,). All-masked epoch is NaN, not 0."""
+        context_mass: NDArray = np.nansum(p_x_given_n, axis=-1)
+        total_mass: float = float(np.nansum(p_x_given_n))
+        if (not np.isfinite(total_mass)) or (total_mass == 0.0):
+            return np.full(np.shape(context_mass), np.nan, dtype=float)
+        return context_mass / total_mass
+
 
     # Higher-level likelihood access functions ___________________________________________________________________________ #
     @function_attributes(short_name=None, tags=['marginal', 'MAIN'], input_requires=[], output_provides=[], uses=['cls.build_custom_marginal_over_direction'], used_by=['DecodedFilterEpochsResult.perform_compute_marginals'], creation_date='2025-04-01 00:00', related_items=[])
@@ -3617,7 +3627,7 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         directional_marginals: List[DynamicContainer] = cls.build_custom_marginal_over_direction(all_directional_laps_filter_epochs_decoder_result, context_names=context_names)
         if len(directional_marginals) == 0:
             raise ValueError(f'No values!')
-        directional_all_epoch_bins_marginal = np.stack([np.sum(v.p_x_given_n, axis=-1)/np.sum(v.p_x_given_n, axis=(-2, -1)) for v in directional_marginals], axis=0)
+        directional_all_epoch_bins_marginal = np.stack([cls._aggregate_per_timebin_marginal_over_epoch(v.p_x_given_n) for v in directional_marginals], axis=0)
         most_likely_direction_from_decoder = np.argmax(directional_all_epoch_bins_marginal, axis=1)
         is_most_likely_direction_LR_dir = np.logical_not(most_likely_direction_from_decoder)
         return directional_marginals, directional_all_epoch_bins_marginal, most_likely_direction_from_decoder, is_most_likely_direction_LR_dir
@@ -3628,7 +3638,7 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
     def determine_long_short_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None) -> DecodedMarginalResultTuple:
         """Compute per-epoch track-identity marginals (e.g. [Long, Short]) from pseudo2D/context posteriors."""
         track_identity_marginals: List[DynamicContainer] = cls.build_custom_marginal_over_long_short(all_directional_laps_filter_epochs_decoder_result, context_names=context_names)
-        track_identity_all_epoch_bins_marginal = np.stack([np.sum(v.p_x_given_n, axis=-1)/np.sum(v.p_x_given_n, axis=(-2, -1)) for v in track_identity_marginals], axis=0)
+        track_identity_all_epoch_bins_marginal = np.stack([cls._aggregate_per_timebin_marginal_over_epoch(v.p_x_given_n) for v in track_identity_marginals], axis=0)
         most_likely_track_identity_from_decoder = np.argmax(track_identity_all_epoch_bins_marginal, axis=1)
         is_most_likely_track_identity_Long = np.logical_not(most_likely_track_identity_from_decoder)
         return track_identity_marginals, track_identity_all_epoch_bins_marginal, most_likely_track_identity_from_decoder, is_most_likely_track_identity_Long
@@ -3640,7 +3650,7 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         """Compute per-epoch likelihoods for each context/decoder without marginalizing over context."""
         context_layout = cls._resolve_pseudo2D_context_layout(all_directional_laps_filter_epochs_decoder_result, context_names=context_names)
         non_marginalized_decoder_marginals: List[DynamicContainer] = cls.build_non_marginalized_raw_posteriors(all_directional_laps_filter_epochs_decoder_result, context_names=list(context_layout.context_names), debug_print=debug_print)
-        non_marginalized_decoder_all_epoch_bins_marginal = np.stack([np.sum(v.p_x_given_n, axis=-1)/np.sum(v.p_x_given_n, axis=(-2, -1)) for v in non_marginalized_decoder_marginals], axis=0)
+        non_marginalized_decoder_all_epoch_bins_marginal = np.stack([cls._aggregate_per_timebin_marginal_over_epoch(v.p_x_given_n) for v in non_marginalized_decoder_marginals], axis=0)
         most_likely_decoder_idxs = np.argmax(non_marginalized_decoder_all_epoch_bins_marginal, axis=1)
         assert np.shape(non_marginalized_decoder_all_epoch_bins_marginal)[1] == context_layout.n_contexts, f"shape of non_marginalized_decoder_all_epoch_bins_marginal must match n_contexts ({context_layout.n_contexts}) but instead np.shape(non_marginalized_decoder_all_epoch_bins_marginal): {np.shape(non_marginalized_decoder_all_epoch_bins_marginal)}"
         non_marginalized_decoder_all_epoch_bins_decoder_probs_df: pd.DataFrame = pd.DataFrame(non_marginalized_decoder_all_epoch_bins_marginal, columns=list(context_layout.context_names))
