@@ -3269,7 +3269,8 @@ class SpatialSubsequenceExtraction:
 
     @classmethod
     def _v2_find_intrusions(cls, x_vals: NDArray, t_vals: NDArray, same_thresh_cm: float, max_ignore_bins: int, n_flank_bins: int = 3) -> NDArray:
-        """Bool mask over the finite bins of one bridged segment: short off-path excursions ("blips"). See ``detect_off_path_intrusions`` (shared with the raw partition)."""        return detect_off_path_intrusions(x_vals, t_vals, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), n_flank_bins=int(n_flank_bins))
+        """Bool mask over the finite bins of one bridged segment: short off-path excursions ("blips"). See ``detect_off_path_intrusions`` (shared with the raw partition)."""
+        return detect_off_path_intrusions(x_vals, t_vals, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=int(max_ignore_bins), n_flank_bins=int(n_flank_bins))
 
 
     @classmethod
