@@ -1765,6 +1765,72 @@ def build_windows_powershell_run_script(script_paths, max_concurrent_jobs: int =
 
 
 # ==================================================================================================================== #
+# Named snapshots of canonical session pickles                                                                         #
+# ==================================================================================================================== #
+class BatchResultVersionHelpers:
+    """Copy canonical session pickles to a named version, then load/save that version without touching the canonical stems.
+
+    Local:  ``loadedSessPickle{pickle_suffix}.pkl`` -> ``loadedSessPickle{pickle_suffix}_{version_name}.pkl``
+    Global: ``output/global_computation_results{pickle_suffix}{tbin_suffix}.pkl`` -> same stem plus ``_{version_name}``.
+    """
+
+    @classmethod
+    def version_token(cls, version_name: str) -> str:
+        """Return ``_{version_name}`` after rejecting empty names and path separators."""
+        name: str = str(version_name).strip()
+        _forbidden_chars: str = ''.join(['/', '\\', ':', "'", '"', '{', '}', ' ', '\t'])
+        if (not name) or (name in ('.', '..')) or any(a_char in name for a_char in _forbidden_chars):
+            raise ValueError(f'versioned results name must be a single filename token, got {version_name!r}')
+        return f'_{name}'
+
+
+    @classmethod
+    def pickle_paths(cls, session_basedir: Path, pickle_suffix: str, tbin_suffix: str = '', version_name: str = '') -> Tuple[Path, Path]:
+        """Canonical local + global pickle paths. Non-empty ``version_name`` appends ``_{version_name}`` before ``.pkl``."""
+        token: str = cls.version_token(version_name) if str(version_name or '').strip() else ''
+        pickle_suffix = pickle_suffix or ''
+        tbin_suffix = tbin_suffix or ''
+        basedir: Path = Path(session_basedir)
+        local_path: Path = basedir.joinpath(f'loadedSessPickle{pickle_suffix}{token}.pkl')
+        global_path: Path = basedir.joinpath('output', f'global_computation_results{pickle_suffix}{tbin_suffix}{token}.pkl')
+        return local_path, global_path
+
+
+    @classmethod
+    def make_versioned_copies(cls, session_folders: List[ConcreteSessionFolder], pickle_suffix: str, tbin_suffix: str = '', version_name: str = '') -> Dict[Path, Path]:
+        """Copy each session's canonical local and global pickles to the named version. Canonical files are left in place. Missing sources raise before any copy."""
+        cls.version_token(version_name)
+        pending_copies: List[Tuple[Path, Path]] = []
+        missing_sources: List[str] = []
+        for a_folder in session_folders:
+            basedir: Path = Path(a_folder.path)
+            local_src, global_src = cls.pickle_paths(session_basedir=basedir, pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix, version_name='')
+            local_dst, global_dst = cls.pickle_paths(session_basedir=basedir, pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix, version_name=version_name)
+            for src, dst in ((local_src, local_dst), (global_src, global_dst)):
+                if src.is_file():
+                    pending_copies.append((src, dst))
+                else:
+                    missing_sources.append(f'{a_folder.context}: {src}')
+            ## END for src, dst in ((local_src, local_dst), (global_src, global_dst))...
+
+        ## END for a_folder in session_folders...
+
+        if missing_sources:
+            missing_listing: str = '\n'.join(missing_sources)
+            raise FileNotFoundError(f'missing canonical pickles for version snapshot {version_name!r}:\n{missing_listing}')
+        copied: Dict[Path, Path] = {}
+        for src, dst in pending_copies:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            print(f'  version copy: {src} -> {dst}')
+            shutil.copy2(src, dst)
+            copied[src] = dst
+        ## END for src, dst in pending_copies...
+
+        print(f'make-versioned-results {version_name!r}: copied {len(copied)} file(s) across {len(session_folders)} session(s)')
+        return copied
+
+
+# ==================================================================================================================== #
 # Greatlakes Turbo -> Scratch workaround                                                                               #
 # ==================================================================================================================== #
 # @metadata_attributes(short_name=None, tags=['greatlakes', 'GL', 'BATCH', 'workaround', 'filesystem', 'turbo', 'scratch'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-10-22 13:05', related_items=[])
@@ -1830,13 +1896,12 @@ class GreatlakesTurboToScratchHelpers:
 
 
     @classmethod
-    def build_scratch_stage_relpaths(cls, pickle_suffix: str, tbin_suffix: str = '') -> Tuple[str, str]:
-        """Exact load-only local pickle and writable global pickle. No h5, no wildcards."""
-        pickle_suffix = pickle_suffix or ''
-        tbin_suffix = tbin_suffix or ''
-        load_only_relpath: str = f'loadedSessPickle{pickle_suffix}.pkl'
-        writable_relpath: str = f'output/global_computation_results{pickle_suffix}{tbin_suffix}.pkl'
-        return load_only_relpath, writable_relpath
+    def build_scratch_stage_relpaths(cls, pickle_suffix: str, tbin_suffix: str = '', versioned_results_name: str = '') -> Tuple[str, str]:
+        """Exact load-only local pickle and writable global pickle. No h5, no wildcards.
+        Non-empty ``versioned_results_name`` stages ``{stem}_{versioned_results_name}.pkl`` instead of the canonical stems.
+        """
+        local_path, global_path = BatchResultVersionHelpers.pickle_paths(session_basedir=Path('.'), pickle_suffix=pickle_suffix or '', tbin_suffix=tbin_suffix or '', version_name=versioned_results_name or '')
+        return local_path.as_posix(), global_path.as_posix()
 
 
     @classmethod
@@ -2074,13 +2139,16 @@ class GreatlakesTurboToScratchHelpers:
 
 
     @classmethod
-    def stage_sessions_for_scratch_run(cls, turbo_session_folders: List[ConcreteSessionFolder], source_data_root: Path, pickle_suffix: str, tbin_suffix: str = '', scratch_data_root: Optional[Path] = None, skip_if_dest_newer_or_equal: bool = True) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path], Path]:
+    def stage_sessions_for_scratch_run(cls, turbo_session_folders: List[ConcreteSessionFolder], source_data_root: Path,
+                                       pickle_suffix: str, tbin_suffix: str = '', versioned_results_name: str = '',
+                                       scratch_data_root: Optional[Path] = None, skip_if_dest_newer_or_equal: bool = True) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path], Path]:
         """Stage the sessions discovered on Turbo onto scratch and return the retargeted `(scratch_session_folders, session_global_data_root_parent_paths, scratch_write_root)` to feed `generate_batch_single_session_scripts`.
         `scratch_data_root=None` uses the unresolved `cls.SCRATCH_DATA_ROOT` as the write root (and as the parent for sibling KDIBA/Bapun layout symlinks).
+        `versioned_results_name` stages the named snapshot pickles instead of the canonical stems.
         """
         source_data_root = Path(source_data_root)
         scratch_write_root: Path = Path(scratch_data_root) if (scratch_data_root is not None) else cls.SCRATCH_DATA_ROOT
-        load_only_relpath, writable_relpath = cls.build_scratch_stage_relpaths(pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix)
+        load_only_relpath, writable_relpath = cls.build_scratch_stage_relpaths(pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix, versioned_results_name=versioned_results_name)
         print(f'scratch load-only pickle: {load_only_relpath}')
         print(f'scratch writable global pickle: {writable_relpath}')
 

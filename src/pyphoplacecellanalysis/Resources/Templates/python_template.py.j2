@@ -47,9 +47,10 @@ curr_session_complete_identifier: str = "{{curr_session_complete_identifier|defa
 script_type: str = Path(script_file_path).resolve().stem.split('_')[0] # 'run_kdiba_gor01_one_2006-6-07_11-26-53', either ['run', 'figures']
 
 session_ctxt_key:str = curr_session_context.get_description(separator='|', subset_includelist=['animal','exper_name','session_name'])
-parameter_specifier_str: str = "{{override_custom_pickle_suffix|default('')}}"
-parameter_output_specifier_str: str = "{{override_custom_pickle_output_suffix|default(override_custom_pickle_suffix, true)|default('')}}"
+parameter_specifier_str: str = "{{override_custom_pickle_suffix|default('')}}{% if versioned_results_name|default('', true) %}_{{versioned_results_name}}{% endif %}"
+parameter_output_specifier_str: str = "{{override_custom_pickle_output_suffix|default(override_custom_pickle_suffix, true)|default('')}}{% if versioned_results_name|default('', true) %}_{{versioned_results_name}}{% endif %}"
 decoding_time_bin_filename_suffix: str = "{{decoding_time_bin_filename_suffix|default('')}}"
+versioned_results_name: str = "{{versioned_results_name|default('', true)}}"
 
 {% if should_use_viztracer_logging %}
 # ==================================================================================================================== #
