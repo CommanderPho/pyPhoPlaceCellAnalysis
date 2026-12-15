@@ -3946,7 +3946,7 @@ class PrePostDeltaDistributionComparison:
     def compute_extreme_context_occupancy(cls, df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name',
                                           pre_label='pre-delta', post_label='post-delta', low_threshold: float = 0.1, high_threshold: float = 0.9,
                                           n_permutations: int = 2000, random_state=None) -> Dict[str, Any]:
-        """Session-level Short-like / Long-like extreme-bin occupancy for an alternative Figure 4 summary bar.
+        """Session-level Short-like / Long-like extreme-bin occupancy for Figure 4–style summary bars.
 
         Definition (time bins):
             Short-like: `value_col` > `high_threshold` (default 0.9)
@@ -3963,7 +3963,7 @@ class PrePostDeltaDistributionComparison:
         For `plot_fig2_style_summary_four_bar`, `session_summary` also aliases:
             mean_pre = frac_short_like_pre, mean_post = frac_long_like_post,
             mean_difference_post_minus_pre = delta.
-        This is an alternative to the primary session-mean `P_Short` summary bars, not a replacement.
+        Default primary summary metric in `FigureS8.main_all_figs` (session-mean `P_Short` remains secondary).
 
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
@@ -3974,7 +3974,7 @@ class PrePostDeltaDistributionComparison:
                 laps_extreme, pbe_extreme,
                 ylabel=r'Session extreme-bin fraction',
                 title=r'Pre Short-like vs post Long-like',
-                fig_file_name='figure4_summary_extreme_short_long_bars',
+                fig_file_name='figure4_summary_four_bar',
             )
         """
         required_cols = [value_col, condition_col, animal_col, session_col]
@@ -4848,7 +4848,7 @@ class PrePostDeltaDistributionComparison:
                 rc_w, rc_h = mpl.rcParams['figure.figsize']
                 _scale = float(figsize_scale)
                 return (float(rc_w) * _scale, float(rc_h) * _scale)
-            # Default: reduced_width fixed size (Figure 4); legacy full-rc width only if overlays need legend room and no figsize was passed
+            # Default: reduced_width fixed size (Figure 4); legacy full-rc size only if overlays need below-axes legend room and no figsize was passed
             if has_extras:
                 rc_w, rc_h = mpl.rcParams['figure.figsize']
                 return (float(rc_w), float(rc_h))
@@ -4900,7 +4900,7 @@ class PrePostDeltaDistributionComparison:
             panel_kwargs.setdefault('scatter_kwargs', dict(_summary_scatter_kwargs))
             if 'figsize' not in panel_kwargs:
                 panel_kwargs['figsize'] = _resolve_summary_figsize(has_extras=panel_has_extras)
-            panel_kwargs.setdefault('bottom_margin', 0.20)
+            panel_kwargs.setdefault('bottom_margin', 0.28 if panel_has_extras else 0.20)
             y_pre = summary_df[pre_col].to_numpy(dtype=float)
             y_post = summary_df[post_col].to_numpy(dtype=float)
             panel_x_labels = [f'{group_label} pre-$\\Delta$', f'{group_label} post-$\\Delta$']
@@ -5008,16 +5008,34 @@ class PrePostDeltaDistributionComparison:
                 # Expand x-limits so the outermost of the 3 split bars are not clipped by the axes box
                 x_pad = float(split_width) + float(pair_gap) + 0.15
                 ax.set_xlim(-x_pad, 1.0 + x_pad)
-                series_legend = ax.legend(
-                    handles=[Patch(facecolor='none', edgecolor=summary_bar_color, label=f'All {group_label}')] + [
-                        Patch(facecolor='none', edgecolor=s['color'], label=s['label']) for s in panel_extra_series
-                    ],
-                    frameon=False, loc='center left', bbox_to_anchor=(1.02, 0.5), bbox_transform=ax.transAxes,
-                    ncol=1, borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
+                series_handles = [Patch(facecolor='none', edgecolor=summary_bar_color, label=f'All {group_label}')] + [
+                    Patch(facecolor='none', edgecolor=s['color'], label=s['label']) for s in panel_extra_series
+                ]
+                ax_pos = ax.get_position()
+                series_legend_x = (float(ax_pos.x0) + float(ax_pos.x1)) / 2.0
+                series_legend_y = float(ax_pos.y0) - 0.10
+                fig.canvas.draw()
+                renderer = fig.canvas.get_renderer() if (fig.canvas is not None) else None
+                if renderer is not None:
+                    inv = fig.transFigure.inverted()
+                    if animal_legend is not None:
+                        ab = animal_legend.get_window_extent(renderer)
+                        series_legend_y = float(inv.transform((0.0, ab.y0))[1]) - 0.012
+                    else:
+                        bboxes = [ax.get_tightbbox(renderer)]
+                        sec = ((getattr(render, 'plot_objects', None) or {}).get('text_objects') or {}).get('publication_xgroup_axis')
+                        if sec is not None:
+                            bboxes.append(sec.get_tightbbox(renderer))
+                        label_bottoms = [float(inv.transform((0.0, b.y0))[1]) for b in bboxes if b is not None]
+                        if label_bottoms:
+                            series_legend_y = min(label_bottoms)
+                series_legend = fig.legend(
+                    handles=series_handles, frameon=False, loc='upper center',
+                    bbox_to_anchor=(series_legend_x, series_legend_y - 0.008), bbox_transform=fig.transFigure,
+                    ncol=max(len(series_handles), 1), borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
                 )
-                series_legend.set_clip_on(False)
-                # Leave figure-fraction room for the outside-axes legend (savefig also uses bbox_inches='tight')
-                fig.subplots_adjust(right=0.70)
+                # Leave figure-fraction room for the below-axes series legend (savefig also uses bbox_inches='tight')
+                fig.subplots_adjust(bottom=0.28)
             panel_saved_paths, panel_saved_path = _save_panel_figure(fig, panel_fig_file_name)
             return dict(fig=fig, ax=ax, render=render, y_values=panel_y, saved_path=panel_saved_path, saved_paths=panel_saved_paths)
 
@@ -5226,15 +5244,16 @@ class PrePostDeltaDistributionComparison:
                 if has_pbe_extras:
                     x_pad = float(split_width) + float(pair_gap) + 0.15
                     ax.set_xlim(-x_pad, 3.0 + x_pad)
+                    series_handles = [Patch(facecolor='none', edgecolor=summary_bar_color, label=f'All {group_labels[1]}')] + [
+                        Patch(facecolor='none', edgecolor=s['color'], label=s['label']) for s in extra_pbe_series
+                    ]
                     series_legend = ax.legend(
-                        handles=[Patch(facecolor='none', edgecolor=summary_bar_color, label=f'All {group_labels[1]}')] + [
-                            Patch(facecolor='none', edgecolor=s['color'], label=s['label']) for s in extra_pbe_series
-                        ],
-                        frameon=False, loc='center left', bbox_to_anchor=(1.02, 0.5), bbox_transform=ax.transAxes,
-                        ncol=1, borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
+                        handles=series_handles, frameon=False, loc='upper center', bbox_to_anchor=(0.5, -0.18),
+                        bbox_transform=ax.transAxes, ncol=max(len(series_handles), 1), borderaxespad=0.0,
+                        columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
                     )
                     series_legend.set_clip_on(False)
-                    fig.subplots_adjust(right=0.70)
+                    fig.subplots_adjust(bottom=0.28)
                     if animal_legend is not None:
                         ax.add_artist(animal_legend)
 
@@ -5969,6 +5988,14 @@ class FigureS8:
         'is_in_passing_heuristic_subsequence',
         'is_in_spatial_trajectory_subsequence',
     )
+    # Overlay predicates that only have meaning on PBEs (Figure 4 F4c / S8): Laps keep the panel export name but no colored overlay or title suffix.
+    PBE_ONLY_OVERLAY_FILTER_PREDICATES: ClassVar[Tuple[str, ...]] = (
+        'sig_spearman_z',
+        'is_heuristic_passing',
+        'heuristic_passing',
+        'is_in_passing_heuristic_subsequence',
+        'is_in_spatial_trajectory_subsequence',
+    )
     # Fixed summary-bar page sizes (matplotlib figsize inches) — same reduced/full layout rule as scatter presets.
     SUMMARY_BAR_FIGSIZE_PRESETS: ClassVar[Dict[str, Tuple[float, float]]] = {
         'reduced_width': (1.35, 2.18),  # Figure 4 / S9
@@ -6581,9 +6608,10 @@ class FigureS8:
             `enabled_granularities` defaults to both `('_perTimeBin', '_perEpochs')`; pass e.g. `('_perTimeBin',)` for S3/S8/S9.
             `enabled_epoch_kinds` defaults to both `('Laps', 'PBEs')`; pass e.g. `('PBEs',)` for S8/S9 (skip Laps scatter).
             `overlay_filter_panels`: sequence of `(panel_id, predicate_key)` for overlay scatters on all enabled epoch kinds
-            (Figure S8 F8a/F8b PBEs; Figure S4 S4a Laps+PBEs). Each panel uses grey-background overlay style with the named
-            `additional_filter_predicates` key. When unset, `enable_heuristic_filtered_outputs=True` still does a single
-            `is_heuristic_passing` overlay (PBEs only).
+            (Figure S8 F8a/F8b PBEs; Figure S4 S4a Laps+PBEs; Figure 4 F4c). Each panel uses grey-background overlay style with the named
+            `additional_filter_predicates` key. PBE-only predicates (`PBE_ONLY_OVERLAY_FILTER_PREDICATES`, e.g. heuristic-subsequence)
+            still export a Laps panel with that id, but without colored overlay or title suffix. When unset,
+            `enable_heuristic_filtered_outputs=True` still does a single `is_heuristic_passing` overlay (PBEs only).
             `enable_main_figures=False`: skip Plotly scatter build/SVG export (stats still run for summary figs).
             `pub_fig_size_key`: ``'reduced_width'``/``'fig4'``/``'s9'`` (5.3956×2.18 in) or ``'full_width'``/``'s8'`` (6.4377×2.5227 in).
             `scatter_title_style`: kept for API compat; hist-scatter-hist titles always use the long ``Short-track Decoded Likelihood…`` form. Summary-bar titles use ``laps_panel_title`` / ``pbe_panel_title``.
@@ -6753,6 +6781,7 @@ class FigureS8:
                 # `overlay_filter_panels` applies to all enabled epoch kinds (e.g. Figure S4 Laps+PBEs);
                 # `enable_heuristic_filtered_outputs` fallback stays PBEs-only (Figure S8 / S9).
                 # Optional interval-mask predicates (heuristic-subseq / spatial-trajectory) soft-skip when unavailable.
+                # PBE-only predicates (F4c / S8): still export a Laps panel with that id, but without colored overlay or title suffix.
                 if overlay_filter_panels is not None:
                     panel_specs = []
                     for _panel_id, _pred_key in overlay_filter_panels:
@@ -6772,7 +6801,10 @@ class FigureS8:
                     panel_specs = [(None, None)]
 
                 for panel_id, overlay_filter_predicate_key in panel_specs:
-                    title_suffix: str = cls.overlay_filter_title_suffix(overlay_filter_predicate_key)
+                    active_overlay_key: Optional[str] = overlay_filter_predicate_key
+                    if (epoch_kind == 'Laps') and (overlay_filter_predicate_key is not None) and (str(overlay_filter_predicate_key) in cls.PBE_ONLY_OVERLAY_FILTER_PREDICATES):
+                        active_overlay_key = None
+                    title_suffix: str = cls.overlay_filter_title_suffix(active_overlay_key)
                     active_key_parts = [a_grainularity, epoch_kind]
                     if panel_id is not None:
                         active_key_parts.append(str(panel_id))
@@ -6790,7 +6822,7 @@ class FigureS8:
                                                                                                                     export_suffix=export_epoch_name,
                                                                                                                     constraint_keys=a_constraint_keys,
                                                                                                                     title_suffix=title_suffix,
-                                                                                                                    overlay_filter_predicate_key=overlay_filter_predicate_key,
+                                                                                                                    overlay_filter_predicate_key=active_overlay_key,
                                                                                                                     split_by_column=split_by_column,
                                                                                                                     should_compute_stats=should_compute_stats, enable_add_stats_to_figures=enable_add_stats_to_figures,
                                                                                                                     stats_class_kwargs=_stats_class_kwargs, stats_run_kwargs=_stats_run_kwargs,
@@ -6922,10 +6954,14 @@ class FigureS8:
         Figure S3 uses `color_by_time_bin_size=True` with multi-value `time_bin_size` constraints (overridable). S3 scatter panels hide the time-bin legend by default; pass `show_scatter_legend=True` in the Figure S3 config to show it.
         Figure S4 overlays non-novel sessions (`is_not_novel_exposure` / `~is_novel_exposure`) on Laps+PBEs scatters.
         `enable_main_figures=False` skips main scatter build/export but still computes stats and summary bars (faster iteration).
-        Per-figure ``enable_extreme_occupancy_summary_bars=True`` (Figure 4 / Figure S8) also exports an alternative four-bar
-        panel from ``compute_extreme_context_occupancy`` (pre Short-like ``P_Short>0.9`` vs post Long-like ``P_Short<0.1``)
-        alongside the primary session-mean ``P_Short`` summary bars; overlay filter series (S8a–c) use the same extreme metric.
-        Stored as ``fig_summary_extreme``.
+        Summary bars always export both metrics when ``should_compute_stats``:
+            - extreme Short-like/Long-like via ``compute_extreme_context_occupancy`` (pre ``P_Short>0.9`` vs post ``P_Short<0.1``)
+            - session-mean ``P_Short`` from ``run()``
+        Default primacy is extreme: stored as ``fig_summary`` with the usual ``*_SummaryStats_*`` stems (VectorCraft-compatible).
+        Session-mean is secondary: ``fig_summary_mean_P_Short`` with ``mean_P_Short_*`` stems.
+        Escape hatch: per-figure ``summary_bar_primary='mean_P_Short'`` restores mean primacy (extreme → ``fig_summary_extreme`` / ``extreme_*`` stems).
+        Legacy ``enable_extreme_occupancy_summary_bars=False`` (when ``summary_bar_primary`` is omitted) also selects mean primacy.
+        When extreme is primary, ``fig_summary_extreme`` aliases ``fig_summary``. Overlay filter series (S8a–c) use the same metric as their parent export.
         """
         if earliest_delta_aligned_t_start is not None:
             plotly_helpers.earliest_delta_aligned_t_start = earliest_delta_aligned_t_start
@@ -6944,7 +6980,6 @@ class FigureS8:
                     'figures_parent_folder': figures_root.joinpath(f'Figure 4 - P_Short Scatter over Time/Inputs/{figures_date}').resolve(),
                     'enable_heuristic_filtered_outputs': False,
                     'enable_add_stats_to_figures': False,
-                    'enable_extreme_occupancy_summary_bars': True,
                 },
                 'Figure S3': {
                     'figures_parent_folder': figures_root.joinpath(f'Figure S3 - Effect of Time Bin Duration on Decoding Performance/Inputs/{figures_date}').resolve(), # Figure S3
@@ -6978,7 +7013,6 @@ class FigureS8:
                     'enable_heuristic_filtered_outputs': True,
                     'enabled_granularities': ('_perTimeBin',),
                     'enabled_epoch_kinds': ('PBEs',),
-                    'enable_extreme_occupancy_summary_bars': True,
                     'overlay_filter_panels': (
                         ('S8a', 'sig_spearman_z'),
                         ('S8b', 'is_heuristic_passing'),
@@ -7012,15 +7046,27 @@ class FigureS8:
                 fig_overlay_filter_panels = fig_config_dict.get('overlay_filter_panels', None)
                 fig_enabled_epoch_kinds = fig_config_dict.get('enabled_epoch_kinds', None)
                 fig_enable_main_figures: bool = bool(fig_config_dict.pop('enable_main_figures', enable_main_figures))
-                ## Alternative Fig4-style bars: pre Short-like (P_Short>0.9) vs post Long-like (P_Short<0.1) session fractions
-                fig_enable_extreme_occupancy_summary_bars: bool = bool(fig_config_dict.pop('enable_extreme_occupancy_summary_bars', False))
-                # Summary-bar title overrides (Figure 4a/b) — pop before **fig_config_dict → main()
+                ## Summary-bar primacy: extreme occupancy (default) vs session-mean P_Short
+                _legacy_enable_extreme = fig_config_dict.pop('enable_extreme_occupancy_summary_bars', None)
+                fig_summary_bar_primary: str = str(fig_config_dict.pop('summary_bar_primary', None) or '').strip()
+                if not fig_summary_bar_primary:
+                    # Legacy: enable_extreme_occupancy_summary_bars=False → mean primary when new key absent
+                    if _legacy_enable_extreme is False:
+                        fig_summary_bar_primary = 'mean_P_Short'
+                    else:
+                        fig_summary_bar_primary = 'extreme_occupancy'
+                if fig_summary_bar_primary not in ('extreme_occupancy', 'mean_P_Short'):
+                    raise ValueError(f'summary_bar_primary must be "extreme_occupancy" or "mean_P_Short", got {fig_summary_bar_primary!r}')
+                fig_primary_is_extreme: bool = (fig_summary_bar_primary == 'extreme_occupancy')
+                # Summary-bar title overrides (Figure 4a/b) — apply to mean-P_Short export; pop before **fig_config_dict → main()
                 _summary_panel_title_keys = ('laps_panel_title', 'laps_panel_metric_name', 'laps_panel_title_subtitle', 'pbe_panel_title', 'pbe_panel_metric_name', 'pbe_panel_title_subtitle')
                 fig_summary_bar_kwargs: Dict[str, Any] = dict(fig_config_dict.pop('summary_bar_kwargs', None) or {})
                 for _k in _summary_panel_title_keys:
                     if _k in fig_config_dict:
                         fig_summary_bar_kwargs[_k] = fig_config_dict.pop(_k)
                 ## END for _k in _summary_panel_title_keys...
+                # Extreme-occupancy four-bar overrides (title / title_x / panel titles). Does not affect mean-P_Short bars.
+                fig_extreme_summary_bar_kwargs: Dict[str, Any] = dict(fig_config_dict.pop('extreme_summary_bar_kwargs', None) or {})
                 # full_width: S3/S4/S8 (separate combined summary); reduced_width: Figure 4 / S9 (summary side-by-side).
                 fig_pub_fig_size_key: str = cls.resolve_pub_fig_size_key(fig_config_dict.pop('pub_fig_size_key', None), fig_name=fig_name)
                 fig_include_laps: bool = (fig_enabled_epoch_kinds is None) or ('Laps' in fig_enabled_epoch_kinds)
@@ -7196,35 +7242,54 @@ class FigureS8:
                             yield group_name, laps_key, pbes_key, overlay_specs
                         ## END for group_name in ordered_groups...
 
-                    summary_specs = list(_subfn_iter_summary_four_bar_specs(pre_post_delta_stats_results_dict, grainularity=grainularity))
-                    if len(summary_specs) == 0:
-                        print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for summary figure. Skipping for fig_name: "{fig_name}"')
-                    elif fig_color_by_time_bin_size and (len(summary_specs) >= 1) and (summary_specs[0][0] is not None):
-                        # Figure S3: one panel with side-by-side bars per time_bin_size (colors match scatter)
-                        ordered_tbins = [group_name for group_name, _, _, _ in summary_specs if group_name is not None]
-                        results_by_tbin = {
-                            group_name: (pre_post_delta_stats_results_dict[laps_key], pre_post_delta_stats_results_dict[pbes_key])
-                            for group_name, laps_key, pbes_key, _overlay_specs in summary_specs
-                            if (group_name is not None) and (laps_key is not None) and (pbes_key is not None)
-                        }
-                        combined_basename: str = f'{fig_name}_SummaryStats_{grainularity_token}_by_time_bin_size'
-                        _summary_figsize = cls.summary_bar_figsize_for_fig_name(fig_name)
-                        _out_extra_plot = PrePostDeltaDistributionComparison.plot_fig2_style_summary_multi_tbin_bars(
-                            results_by_tbin,
-                            time_bin_color_map=PrePostDeltaDistributionComparison.time_bin_size_discrete_color_map(ordered_tbins),
-                            fignum=combined_basename, fig_file_name=combined_basename, save_figure=True, export_folder=figures_parent_folder,
-                            title='Decoded $P_{Short}$',
-                            active_context=IdentifyingContext(display_fn_name=combined_basename),
-                            defer_show=True, figsize=_summary_figsize,
-                        )
-                        _out_figs_dict_dict_dict['fig_summary'] = _out_extra_plot
-                        print(f'\tFigure S3 multi-tbin summary: "{combined_basename}" saved_paths={_out_extra_plot.get("saved_paths")}')
-                    else:
-                        fig_summary_dict = {}
-                        group_svg_paths = []
-                        group_pdf_paths = []
+                    def _subfn_extreme_from_comparison_key(results_key: Optional[str]) -> Optional[Dict[str, Any]]:
+                        if results_key is None:
+                            return None
+                        comparison_obj = pre_post_delta_stats_distribution_comparison_dict.get(results_key)
+                        if (comparison_obj is None) or (not hasattr(comparison_obj, '_data')):
+                            print(f'WARN: extreme occupancy skipped for {results_key!r} (no comparison._data)')
+                            return None
+                        return PrePostDeltaDistributionComparison.compute_extreme_context_occupancy(comparison_obj._data)
+
+                    def _subfn_finalize_summary_dict(summary_dict: Dict[str, Any], out_key: str, stacked_suffix: str = '') -> None:
+                        """Store pooled or split summary dict; optionally stack multi-group SVG/PDF rows."""
+                        is_single_pooled: bool = (len(summary_specs) == 1) and (summary_specs[0][0] is None) and ('all' in summary_dict)
+                        if is_single_pooled:
+                            _out_figs_dict_dict_dict[out_key] = summary_dict['all']
+                            return
+                        group_svg_paths = [Path(p) for p in (summary_dict.get('_group_svg_paths') or [])]
+                        group_pdf_paths = [Path(p) for p in (summary_dict.get('_group_pdf_paths') or [])]
+                        summary_dict.pop('_group_svg_paths', None)
+                        summary_dict.pop('_group_pdf_paths', None)
+                        if len(group_svg_paths) > 1:
+                            stacked_svg_path = figures_parent_folder.joinpath(f'{fig_name}_SummaryStats_{grainularity_token}_by_{summary_split_column}{stacked_suffix}.svg')
+                            SVGHelpers.concatenate_svgs_vertically(svg_paths=group_svg_paths, output_path=stacked_svg_path, padding=0)
+                            summary_dict['stacked_svg'] = stacked_svg_path
+                            print(f'\tstacked {summary_split_column} summary rows ({out_key}): "{stacked_svg_path.as_posix()}"')
+                        if len(group_pdf_paths) > 1:
+                            stacked_pdf_path = figures_parent_folder.joinpath(f'{fig_name}_SummaryStats_{grainularity_token}_by_{summary_split_column}{stacked_suffix}.pdf')
+                            PDFHelpers.concatenate_pdfs_vertically(pdf_paths=group_pdf_paths, output_path=stacked_pdf_path, padding=0)
+                            summary_dict['stacked_pdf'] = stacked_pdf_path
+                        _out_figs_dict_dict_dict[out_key] = summary_dict
+
+                    def _subfn_append_saved_paths(summary_dict: Dict[str, Any], plot_out: Dict[str, Any]) -> None:
+                        svg_paths = summary_dict.setdefault('_group_svg_paths', [])
+                        pdf_paths = summary_dict.setdefault('_group_pdf_paths', [])
+                        for a_path in (plot_out.get('saved_paths') or []):
+                            a_path = Path(a_path)
+                            if a_path.suffix.lower() == '.svg':
+                                svg_paths.append(a_path)
+                            elif a_path.suffix.lower() == '.pdf':
+                                pdf_paths.append(a_path)
+                        ## END for a_path in (plot_out.get('saved_paths') or [])...
+
+                    def _subfn_plot_mean_four_bar_summaries(*, is_primary: bool) -> Dict[str, Any]:
+                        """Session-mean P_Short four-bar export. Primary uses Laps/PBEs/all stems; secondary uses mean_P_Short_*."""
+                        kind_prefix: str = '' if is_primary else 'mean_P_Short_'
+                        out_dict: Dict[str, Any] = {}
                         for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs:
-                            combined_basename: str = _subfn_summary_fig_file_name('all' if (laps_key is not None and pbes_key is not None) else ('PBEs' if pbes_key is not None else 'Laps'), group_name)
+                            kind_token: str = 'all' if ((laps_key is not None) and (pbes_key is not None)) else ('PBEs' if pbes_key is not None else 'Laps')
+                            combined_basename: str = _subfn_summary_fig_file_name(f'{kind_prefix}{kind_token}', group_name)
                             save_folder = figures_parent_folder
                             if group_name is not None:
                                 intermediates_folder = cls.figures_intermediates_parent_folder()
@@ -7235,14 +7300,13 @@ class FigureS8:
                                                figsize=cls.summary_bar_figsize_for_fig_name(fig_name),
                                                show_animal_legend=(fig_name != 'Figure 4'), **cls.SUMMARY_BAR_STYLE)
                             if fig_separate_laps_pbes_figures:
-                                plot_kwargs['laps_fig_file_name'] = _subfn_summary_fig_file_name('Laps', group_name)
-                                plot_kwargs['pbe_fig_file_name'] = _subfn_summary_fig_file_name('PBEs', group_name)
+                                plot_kwargs['laps_fig_file_name'] = _subfn_summary_fig_file_name(f'{kind_prefix}Laps', group_name)
+                                plot_kwargs['pbe_fig_file_name'] = _subfn_summary_fig_file_name(f'{kind_prefix}PBEs', group_name)
                                 plot_kwargs['fignum'] = plot_kwargs['laps_fig_file_name'] if laps_key is not None else plot_kwargs['pbe_fig_file_name']
-                            # Notebook / figures_config_dict panel-title overrides → plot_fig2_style_summary_four_bar
+                            # Mean-oriented panel titles (notebook / figures_config_dict overrides)
                             if fig_summary_bar_kwargs:
                                 plot_kwargs.update(fig_summary_bar_kwargs)
                             elif fig_name == 'Figure 4':
-                                # Default Fig 4a/b titles when config omits them (mathtext $P_{Short}$)
                                 plot_kwargs.setdefault('laps_panel_title', r'Laps $P_{Short}$')
                                 plot_kwargs.setdefault('laps_panel_metric_name', '')
                                 plot_kwargs.setdefault('laps_panel_title_subtitle', '')
@@ -7251,7 +7315,6 @@ class FigureS8:
                                 plot_kwargs.setdefault('pbe_panel_title_subtitle', '')
                             if group_name is not None:
                                 plot_kwargs['title'] = f'Decoded $P_{{Short}}$ | {group_name}'
-                            # Build N overlay summary series from overlay_filter_panels (S8a–d); soft-skip missing stats.
                             pbe_extra_filter_series: Optional[List[Dict[str, Any]]] = None
                             if overlay_series_specs:
                                 pbe_extra_filter_series = []
@@ -7274,106 +7337,165 @@ class FigureS8:
                                 pbe_extra_filter_series=pbe_extra_filter_series,
                                 **plot_kwargs,
                             )
-                            fig_summary_dict[group_name if group_name is not None else 'all'] = _out_extra_plot
-                            for a_path in (_out_extra_plot.get('saved_paths') or []):
-                                a_path = Path(a_path)
-                                if a_path.suffix.lower() == '.svg':
-                                    group_svg_paths.append(a_path)
-                                elif a_path.suffix.lower() == '.pdf':
-                                    group_pdf_paths.append(a_path)
-                            ## END for a_path in (_out_extra_plot.get('saved_paths') or [])...
-
+                            out_dict[group_name if group_name is not None else 'all'] = _out_extra_plot
+                            _subfn_append_saved_paths(out_dict, _out_extra_plot)
                         ## END for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs...
+                        return out_dict
 
-                        if (len(summary_specs) == 1) and (summary_specs[0][0] is None):
-                            _out_figs_dict_dict_dict['fig_summary'] = fig_summary_dict['all']
+                    def _subfn_plot_extreme_four_bar_summaries(*, is_primary: bool) -> Dict[str, Any]:
+                        """Extreme Short-like/Long-like four-bar export. Primary uses Laps/PBEs/all stems; secondary uses extreme_*."""
+                        kind_prefix: str = '' if is_primary else 'extreme_'
+                        out_dict: Dict[str, Any] = {}
+                        for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs:
+                            laps_extreme = _subfn_extreme_from_comparison_key(laps_key)
+                            pbe_extreme = _subfn_extreme_from_comparison_key(pbes_key)
+                            if (laps_extreme is None) and (pbe_extreme is None):
+                                continue
+                            pbe_extreme_extra_filter_series: Optional[List[Dict[str, Any]]] = None
+                            if overlay_series_specs:
+                                pbe_extreme_extra_filter_series = []
+                                for _spec in overlay_series_specs:
+                                    _rk = _spec['results_key']
+                                    _extreme = _subfn_extreme_from_comparison_key(_rk)
+                                    if _extreme is None:
+                                        continue
+                                    pbe_extreme_extra_filter_series.append(dict(
+                                        results=_extreme,
+                                        predicate_key=_spec['predicate_key'],
+                                        label=_spec['label'],
+                                        color=_spec['color'],
+                                    ))
+                                ## END for _spec in overlay_series_specs...
+                                if len(pbe_extreme_extra_filter_series) < 1:
+                                    pbe_extreme_extra_filter_series = None
+                            ## END if overlay_series_specs...
+                            kind_token: str = 'all' if ((laps_extreme is not None) and (pbe_extreme is not None)) else ('PBEs' if pbe_extreme is not None else 'Laps')
+                            extreme_basename: str = _subfn_summary_fig_file_name(f'{kind_prefix}{kind_token}', group_name)
+                            extreme_save_folder = figures_parent_folder
+                            if group_name is not None:
+                                intermediates_folder = cls.figures_intermediates_parent_folder()
+                                if intermediates_folder is not None:
+                                    extreme_save_folder = intermediates_folder
+                            extreme_plot_kwargs = dict(
+                                fignum=extreme_basename, fig_file_name=extreme_basename, save_figure=True, export_folder=extreme_save_folder,
+                                separate_laps_pbes_figures=fig_separate_laps_pbes_figures,
+                                active_context=IdentifyingContext(display_fn_name=extreme_basename),
+                                figsize=cls.summary_bar_figsize_for_fig_name(fig_name),
+                                show_animal_legend=(fig_name != 'Figure 4'), **cls.SUMMARY_BAR_STYLE,
+                                ylabel=r'Session extreme-bin fraction',
+                                # Default matches notebook extreme cell: math title + left-aligned; panel_title=None so `title` is used.
+                                title=r'${f\hspace{0.2}}^{\text{Long-like}}_{\mathrm{post\Delta}}-{f\hspace{0.2}}^{\text{Short-like}}_{\mathrm{pre\Delta}}$',
+                                title_x=0.02,
+                                laps_panel_title=None, laps_panel_metric_name='', laps_panel_title_subtitle='',
+                                pbe_panel_title=None, pbe_panel_metric_name='', pbe_panel_title_subtitle='',
+                                pbe_extra_filter_series=pbe_extreme_extra_filter_series,
+                            )
+                            if fig_extreme_summary_bar_kwargs:
+                                extreme_plot_kwargs.update(fig_extreme_summary_bar_kwargs)
+                            if fig_separate_laps_pbes_figures:
+                                extreme_plot_kwargs['laps_fig_file_name'] = _subfn_summary_fig_file_name(f'{kind_prefix}Laps', group_name)
+                                extreme_plot_kwargs['pbe_fig_file_name'] = _subfn_summary_fig_file_name(f'{kind_prefix}PBEs', group_name)
+                                extreme_plot_kwargs['fignum'] = extreme_plot_kwargs['laps_fig_file_name'] if laps_extreme is not None else extreme_plot_kwargs['pbe_fig_file_name']
+                            if (group_name is not None) and ('title' not in fig_extreme_summary_bar_kwargs):
+                                extreme_plot_kwargs['title'] = f'{extreme_plot_kwargs.get("title", "Pre Short-like vs post Long-like")} | {group_name}'
+                            if laps_extreme is not None:
+                                print(f'\textreme occupancy Laps: n_sessions={laps_extreme.get("n_sessions")}, p={laps_extreme.get("p_value")}')
+                            if pbe_extreme is not None:
+                                print(f'\textreme occupancy PBEs: n_sessions={pbe_extreme.get("n_sessions")}, p={pbe_extreme.get("p_value")}')
+                            _out_extreme_plot = PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
+                                laps_extreme, pbe_extreme, **extreme_plot_kwargs,
+                            )
+                            out_dict[group_name if group_name is not None else 'all'] = _out_extreme_plot
+                            _subfn_append_saved_paths(out_dict, _out_extreme_plot)
+                        ## END for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs...
+                        return out_dict
+
+                    summary_specs = list(_subfn_iter_summary_four_bar_specs(pre_post_delta_stats_results_dict, grainularity=grainularity))
+                    if len(summary_specs) == 0:
+                        print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for summary figure. Skipping for fig_name: "{fig_name}"')
+                    elif fig_color_by_time_bin_size and (len(summary_specs) >= 1) and (summary_specs[0][0] is not None):
+                        # Figure S3: one panel with side-by-side bars per time_bin_size (colors match scatter)
+                        ordered_tbins = [group_name for group_name, _, _, _ in summary_specs if group_name is not None]
+                        results_by_tbin_mean = {
+                            group_name: (pre_post_delta_stats_results_dict[laps_key], pre_post_delta_stats_results_dict[pbes_key])
+                            for group_name, laps_key, pbes_key, _overlay_specs in summary_specs
+                            if (group_name is not None) and (laps_key is not None) and (pbes_key is not None)
+                        }
+                        results_by_tbin_extreme: Dict[str, Tuple[Any, Any]] = {}
+                        for group_name, laps_key, pbes_key, _overlay_specs in summary_specs:
+                            if (group_name is None) or (laps_key is None) or (pbes_key is None):
+                                continue
+                            laps_extreme = _subfn_extreme_from_comparison_key(laps_key)
+                            pbe_extreme = _subfn_extreme_from_comparison_key(pbes_key)
+                            if (laps_extreme is None) or (pbe_extreme is None):
+                                print(f'WARN: Figure S3 extreme multi-tbin skipped for tbin={group_name!r} (missing extreme results)')
+                                continue
+                            results_by_tbin_extreme[group_name] = (laps_extreme, pbe_extreme)
+                        ## END for group_name, laps_key, pbes_key, _overlay_specs in summary_specs...
+                        combined_basename_primary: str = f'{fig_name}_SummaryStats_{grainularity_token}_by_time_bin_size'
+                        _summary_figsize = cls.summary_bar_figsize_for_fig_name(fig_name)
+                        _tbin_color_map = PrePostDeltaDistributionComparison.time_bin_size_discrete_color_map(ordered_tbins)
+
+                        def _subfn_plot_multi_tbin(results_by_tbin: Dict[str, Tuple[Any, Any]], *, basename: str, ylabel: str, title: str) -> Dict[str, Any]:
+                            return PrePostDeltaDistributionComparison.plot_fig2_style_summary_multi_tbin_bars(
+                                results_by_tbin,
+                                time_bin_color_map=_tbin_color_map,
+                                fignum=basename, fig_file_name=basename, save_figure=True, export_folder=figures_parent_folder,
+                                ylabel=ylabel, title=title,
+                                active_context=IdentifyingContext(display_fn_name=basename),
+                                defer_show=True, figsize=_summary_figsize,
+                            )
+
+                        if fig_primary_is_extreme and (len(results_by_tbin_extreme) > 0):
+                            _out_primary = _subfn_plot_multi_tbin(
+                                results_by_tbin_extreme, basename=combined_basename_primary,
+                                ylabel=r'Session extreme-bin fraction',
+                                title=r'Pre Short-like ($P_{Short}>0.9$) vs post Long-like ($P_{Short}<0.1$)',
+                            )
+                            _out_figs_dict_dict_dict['fig_summary'] = _out_primary
+                            _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_primary
+                            print(f'\tFigure S3 multi-tbin summary (extreme primary): "{combined_basename_primary}" saved_paths={_out_primary.get("saved_paths")}')
+                            if len(results_by_tbin_mean) > 0:
+                                mean_basename: str = f'{combined_basename_primary}_mean_P_Short'
+                                _out_mean = _subfn_plot_multi_tbin(
+                                    results_by_tbin_mean, basename=mean_basename,
+                                    ylabel=r'Session-mean $P_{Short}$', title='Decoded $P_{Short}$',
+                                )
+                                _out_figs_dict_dict_dict['fig_summary_mean_P_Short'] = _out_mean
+                                print(f'\tFigure S3 multi-tbin summary (mean secondary): "{mean_basename}" saved_paths={_out_mean.get("saved_paths")}')
                         else:
-                            if len(group_svg_paths) > 1:
-                                stacked_svg_path = figures_parent_folder.joinpath(f'{fig_name}_SummaryStats_{grainularity_token}_by_{summary_split_column}.svg')
-                                SVGHelpers.concatenate_svgs_vertically(svg_paths=group_svg_paths, output_path=stacked_svg_path, padding=0)
-                                fig_summary_dict['stacked_svg'] = stacked_svg_path
-                                print(f'\tstacked {summary_split_column} summary rows: "{stacked_svg_path.as_posix()}"')
-                            if len(group_pdf_paths) > 1:
-                                stacked_pdf_path = figures_parent_folder.joinpath(f'{fig_name}_SummaryStats_{grainularity_token}_by_{summary_split_column}.pdf')
-                                PDFHelpers.concatenate_pdfs_vertically(pdf_paths=group_pdf_paths, output_path=stacked_pdf_path, padding=0)
-                                fig_summary_dict['stacked_pdf'] = stacked_pdf_path
-                            _out_figs_dict_dict_dict['fig_summary'] = fig_summary_dict
-
-                        ## Alternative comparison bars: extreme Short-like / Long-like occupancy (does not replace primary mean-P_Short bars)
-                        if fig_enable_extreme_occupancy_summary_bars:
-                            def _subfn_extreme_from_comparison_key(results_key: Optional[str]) -> Optional[Dict[str, Any]]:
-                                if results_key is None:
-                                    return None
-                                comparison_obj = pre_post_delta_stats_distribution_comparison_dict.get(results_key)
-                                if (comparison_obj is None) or (not hasattr(comparison_obj, '_data')):
-                                    print(f'WARN: extreme occupancy skipped for {results_key!r} (no comparison._data)')
-                                    return None
-                                return PrePostDeltaDistributionComparison.compute_extreme_context_occupancy(comparison_obj._data)
-
-                            fig_extreme_summary_dict: Dict[str, Any] = {}
-                            for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs:
-                                laps_extreme = _subfn_extreme_from_comparison_key(laps_key)
-                                pbe_extreme = _subfn_extreme_from_comparison_key(pbes_key)
-                                if (laps_extreme is None) and (pbe_extreme is None):
-                                    continue
-                                ## Overlay filters (S8a–c / F4c): same extreme Short-like/Long-like metric on each filtered sibling
-                                pbe_extreme_extra_filter_series: Optional[List[Dict[str, Any]]] = None
-                                if overlay_series_specs:
-                                    pbe_extreme_extra_filter_series = []
-                                    for _spec in overlay_series_specs:
-                                        _rk = _spec['results_key']
-                                        _extreme = _subfn_extreme_from_comparison_key(_rk)
-                                        if _extreme is None:
-                                            continue
-                                        pbe_extreme_extra_filter_series.append(dict(
-                                            results=_extreme,
-                                            predicate_key=_spec['predicate_key'],
-                                            label=_spec['label'],
-                                            color=_spec['color'],
-                                        ))
-                                    ## END for _spec in overlay_series_specs...
-                                    if len(pbe_extreme_extra_filter_series) < 1:
-                                        pbe_extreme_extra_filter_series = None
-                                ## END if overlay_series_specs...
-                                extreme_kind: str = 'extreme_all' if ((laps_extreme is not None) and (pbe_extreme is not None)) else ('extreme_PBEs' if pbe_extreme is not None else 'extreme_Laps')
-                                extreme_basename: str = _subfn_summary_fig_file_name(extreme_kind, group_name)
-                                extreme_save_folder = figures_parent_folder
-                                if group_name is not None:
-                                    intermediates_folder = cls.figures_intermediates_parent_folder()
-                                    if intermediates_folder is not None:
-                                        extreme_save_folder = intermediates_folder
-                                extreme_plot_kwargs = dict(
-                                    fignum=extreme_basename, fig_file_name=extreme_basename, save_figure=True, export_folder=extreme_save_folder,
-                                    separate_laps_pbes_figures=fig_separate_laps_pbes_figures,
-                                    active_context=IdentifyingContext(display_fn_name=extreme_basename),
-                                    figsize=cls.summary_bar_figsize_for_fig_name(fig_name),
-                                    show_animal_legend=(fig_name != 'Figure 4'), **cls.SUMMARY_BAR_STYLE,
+                            # Mean primacy (escape hatch) or extreme unavailable → mean on primary stem
+                            _out_primary = _subfn_plot_multi_tbin(
+                                results_by_tbin_mean, basename=combined_basename_primary,
+                                ylabel=r'Session-mean $P_{Short}$', title='Decoded $P_{Short}$',
+                            )
+                            _out_figs_dict_dict_dict['fig_summary'] = _out_primary
+                            print(f'\tFigure S3 multi-tbin summary (mean primary): "{combined_basename_primary}" saved_paths={_out_primary.get("saved_paths")}')
+                            if len(results_by_tbin_extreme) > 0:
+                                extreme_basename: str = f'{combined_basename_primary}_extreme'
+                                _out_extreme = _subfn_plot_multi_tbin(
+                                    results_by_tbin_extreme, basename=extreme_basename,
                                     ylabel=r'Session extreme-bin fraction',
                                     title=r'Pre Short-like ($P_{Short}>0.9$) vs post Long-like ($P_{Short}<0.1$)',
-                                    laps_panel_title=r'Laps extreme', laps_panel_metric_name='', laps_panel_title_subtitle='',
-                                    pbe_panel_title=r'PBEs extreme', pbe_panel_metric_name='', pbe_panel_title_subtitle='',
-                                    pbe_extra_filter_series=pbe_extreme_extra_filter_series,
                                 )
-                                if fig_separate_laps_pbes_figures:
-                                    extreme_plot_kwargs['laps_fig_file_name'] = _subfn_summary_fig_file_name('extreme_Laps', group_name)
-                                    extreme_plot_kwargs['pbe_fig_file_name'] = _subfn_summary_fig_file_name('extreme_PBEs', group_name)
-                                    extreme_plot_kwargs['fignum'] = extreme_plot_kwargs['laps_fig_file_name'] if laps_extreme is not None else extreme_plot_kwargs['pbe_fig_file_name']
-                                if group_name is not None:
-                                    extreme_plot_kwargs['title'] = f'Pre Short-like vs post Long-like | {group_name}'
-                                if laps_extreme is not None:
-                                    print(f'\textreme occupancy Laps: n_sessions={laps_extreme.get("n_sessions")}, p={laps_extreme.get("p_value")}')
-                                if pbe_extreme is not None:
-                                    print(f'\textreme occupancy PBEs: n_sessions={pbe_extreme.get("n_sessions")}, p={pbe_extreme.get("p_value")}')
-                                _out_extreme_plot = PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
-                                    laps_extreme, pbe_extreme, **extreme_plot_kwargs,
-                                )
-                                fig_extreme_summary_dict[group_name if group_name is not None else 'all'] = _out_extreme_plot
-                            ## END for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs...
-                            if len(fig_extreme_summary_dict) == 1 and ('all' in fig_extreme_summary_dict):
-                                _out_figs_dict_dict_dict['fig_summary_extreme'] = fig_extreme_summary_dict['all']
-                            elif len(fig_extreme_summary_dict) > 0:
-                                _out_figs_dict_dict_dict['fig_summary_extreme'] = fig_extreme_summary_dict
-                        ## END if fig_enable_extreme_occupancy_summary_bars...
+                                _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_extreme
+                                print(f'\tFigure S3 multi-tbin summary (extreme secondary): "{extreme_basename}" saved_paths={_out_extreme.get("saved_paths")}')
+                    else:
+                        # Four-bar path (Figure 4 / S4 / S8 / S9): always export both metrics; assign primacy by config
+                        fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=fig_primary_is_extreme)
+                        fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=(not fig_primary_is_extreme))
+                        if fig_primary_is_extreme:
+                            if len(fig_extreme_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary', stacked_suffix='')
+                                _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_figs_dict_dict_dict['fig_summary']
+                            if len(fig_mean_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary_mean_P_Short', stacked_suffix='_mean_P_Short')
+                        else:
+                            if len(fig_mean_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary', stacked_suffix='')
+                            if len(fig_extreme_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
+                    ## END summary bar export (multi-tbin or four-bar)...
                 ## END if should_compute_stats
 
                 if store_debug_values:
@@ -11604,6 +11726,9 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
         left_margin: float = float(kwargs.pop('left_margin', text_formatter.left_margin))
         bottom_margin: float = float(kwargs.pop('bottom_margin', text_formatter.bottom_margin))
         title_top_margin: float = float(kwargs.pop('title_top_margin', top_margin + 0.02))
+        # Optional title x in figure fraction (defaults to left_margin). Use a smaller value to left-align long math titles without shrinking the axes.
+        _title_x_raw = kwargs.pop('title_x', None)
+        title_x: float = float(left_margin if _title_x_raw is None else _title_x_raw)
         publication_group_labels = kwargs.pop('publication_group_labels', ('LdCs', 'SdCs'))
         title_subtitle = kwargs.pop('title_subtitle', None)
         metric_name_override = kwargs.pop('metric_name', None)
@@ -11748,7 +11873,7 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
         metric_name: str = metric_name_override if metric_name_override is not None else cls._metric_name_from_ylabel(ylabel)
         _display_fn_name: str = 'Particp_bar_graphs' if (metric_name == 'Participation Fractions') else 'inst_FR_bar_graphs'
         active_context = active_context.overwriting_context(display_fn_name=_display_fn_name)
-        title_text_obj = flexitext(text_formatter.left_margin, title_top_margin,
+        title_text_obj = flexitext(title_x, title_top_margin,
                                 cls._build_formatted_title_string(epochs_name=title, prepare_for_publication=prepare_for_publication, metric_name=metric_name, subtitle=title_subtitle, title_font_size=title_font_size, subtitle_font_size=subtitle_font_size, bold_epochs_name=bold_epochs_name, single_line_title=single_line_title, resolution_multiplier=resolution_multiplier), va="bottom", xycoords="figure fraction")
         text_objects = {'title': title_text_obj}
         
