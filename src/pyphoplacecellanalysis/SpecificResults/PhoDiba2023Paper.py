@@ -8201,7 +8201,11 @@ class Figure5:
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         _PERIOD_KEYS = set(pre_post_all_epoch_names)
         _plot_period_names = ['pre-delta', 'post-delta'] if skip_plotting_all else list(pre_post_all_epoch_names)
-        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays\n(heuristic-passing)', 'SpearmanReplays': 'Replays\n(spearman-passing)', 'SubsequenceReplays': 'Replays\n(heuristic-subseq)', 'SpatialTrajectoryReplays': 'Replays\n(spatial-trajectory)'}
+        _EPOCH_ROW_DISPLAY_LABELS: Dict[str, str] = {
+            'laps': 'Laps', 'PBEs': 'PBEs', 'Replays': 'Replays\n(heuristic-passing)', 'SpearmanReplays': 'Replays\n(spearman-passing)', 'SubsequenceReplays': 'Replays\n(heuristic-subseq)', 'SpatialTrajectoryReplays': 'Replays\n(spatial-trajectory)',
+            'Conf90PBEs': 'PBEs\n(conf≥90%)', 'Conf90Replays': 'Replays\n(conf≥90% heur)', 'MAPPBEs': 'PBEs\n(MAP Long/Short)', 'MAPReplays': 'Replays\n(MAP heur)',
+            'SubseqRejectPBEs': 'PBEs\n(subseq-reject)', 'SubseqRejectReplays': 'Replays\n(subseq-reject heur)',
+        }
         _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
         decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311', 'long': '#0099ff', 'short': '#f51616'}  # 4-decoder + Long/Short merged
@@ -10415,8 +10419,9 @@ class Figure5:
 
     @classmethod
     def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
-            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '', merge_across_direction: bool = True, export_legend_separately: bool = True) -> Dict[str, Any]:
-        """Build 2–4-row occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
+            session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '', merge_across_direction: bool = True, export_legend_separately: bool = True,
+            long_short_variants: Optional[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]] = None) -> Dict[str, Any]:
+        """Build occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']`` (unless ``replace_pbes_with_config_key`` is set).
         When ``replace_pbes_with_config_key`` is a key in ``decoded_seconds_by_session_dict`` (e.g. ``'spatial-trajectory-filtered'``),
@@ -10428,6 +10433,9 @@ class Figure5:
         (requires ``subsequence-filtered`` / ``is_in_passing_heuristic_subsequence`` in ``pbe_filtered_configs``).
         When ``enable_spatial_trajectory_filtered_row=True``, adds ``SpatialTrajectoryReplays`` from ``decoded_seconds_by_session_dict['spatial-trajectory-filtered']``
         (requires ``spatial-trajectory-filtered`` / ``is_in_spatial_trajectory_subsequence`` in ``pbe_filtered_configs``).
+        When ``long_short_variants`` is provided (from ``build_long_short_variant_decoded_seconds`` / load 8th return), appends Long/Short
+        variant PBE rows below the standard ones (``Conf90PBEs`` / ``MAPPBEs`` / ``SubseqRejectPBEs``), plus matching ``*Replays`` rows when
+        that variant includes ``heuristic-filtered``. Requires ``merge_across_direction=True`` (variants are already Long/Short leaves).
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
@@ -10440,6 +10448,12 @@ class Figure5:
         """
         assert 'all' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all'"
         export_folder = Path(export_folder)
+        ## Fixed order / row keys for Long/Short variants appended below standard mosaic rows:
+        _LS_VARIANT_ROW_SPECS: Tuple[Tuple[str, str, str], ...] = (
+            ('conf90-soft', 'Conf90PBEs', 'Conf90Replays'),
+            ('map-longshort', 'MAPPBEs', 'MAPReplays'),
+            ('subsequence-rejected', 'SubseqRejectPBEs', 'SubseqRejectReplays'),
+        )
 
         def _subfn_export_path(filename: str) -> Path:
             path = export_folder / filename
@@ -10497,6 +10511,25 @@ class Figure5:
             decoded_seconds_by_session = cls.merge_lr_rl_session_nested(decoded_seconds_by_session)
             title_parts.append('Long/Short')
         ## END if merge_across_direction...
+        if long_short_variants:
+            assert merge_across_direction, "long_short_variants require merge_across_direction=True (variant leaves are already {'long','short'})"
+            for _variant_key, _pbes_row_key, _replays_row_key in _LS_VARIANT_ROW_SPECS:
+                if _variant_key not in long_short_variants:
+                    print(f'SKIP Figure5 Long/Short variant row {_variant_key!r} (not built)')
+                    continue
+                _vdict = long_short_variants[_variant_key]
+                assert 'all' in _vdict, f"long_short_variants[{_variant_key!r}] missing 'all'"
+                decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
+                    decoded_seconds_by_session, _vdict['all'], replays_key=_pbes_row_key)
+                epoch_row_names_list.append(_pbes_row_key)
+                title_parts.append(_variant_key)
+                if 'heuristic-filtered' in _vdict:
+                    decoded_seconds_by_session = cls.add_filtered_pbes_as_replays_row(
+                        decoded_seconds_by_session, _vdict['heuristic-filtered'], replays_key=_replays_row_key)
+                    epoch_row_names_list.append(_replays_row_key)
+                ## END if 'heuristic-filtered' in _vdict...
+            ## END for _variant_key, _pbes_row_key, _replays_row_key in _LS_VARIANT_ROW_SPECS...
+        ## END if long_short_variants...
         epoch_row_names: Tuple[str, ...] = tuple(epoch_row_names_list)
         title_suffix = f" ({' + '.join(title_parts)})" if title_parts else ''
 
@@ -10507,7 +10540,7 @@ class Figure5:
         out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, enable_spatial_trajectory_filtered_row=enable_spatial_trajectory_filtered_row, replace_pbes_with_config_key=replace_pbes_with_config_key, epoch_row_names=epoch_row_names,
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
-                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max, merge_across_direction=merge_across_direction)
+                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max, merge_across_direction=merge_across_direction, long_short_variants=long_short_variants)
 
         if export_by_session:
             out['by_session'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_session, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_session,
