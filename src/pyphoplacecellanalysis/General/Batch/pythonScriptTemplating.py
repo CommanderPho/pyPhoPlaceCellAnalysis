@@ -1797,6 +1797,76 @@ class BatchResultVersionHelpers:
 
 
     @classmethod
+    def saved_version_index(cls, session_basedir: Path, pickle_suffix: str, tbin_suffix: str = '') -> Dict[str, Dict[str, Optional[Path]]]:
+        """Map version name -> ``{'local': Path|None, 'global': Path|None}`` for named snapshot pickles under ``session_basedir``.
+        Uses ``iterdir`` (not ``glob``) because the qclu/frate suffix contains ``[]``. Canonical stems (no ``_{version}``) are omitted.
+        """
+        basedir: Path = Path(session_basedir)
+        pickle_suffix = pickle_suffix or ''
+        tbin_suffix = tbin_suffix or ''
+        local_canon, global_canon = cls.pickle_paths(session_basedir=basedir, pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix, version_name='')
+        local_prefix: str = f'{local_canon.stem}_'
+        global_prefix: str = f'{global_canon.stem}_'
+        index: Dict[str, Dict[str, Optional[Path]]] = {}
+
+        def _subfn_register(kind: str, version_name: str, path: Path) -> None:
+            entry = index.setdefault(version_name, {'local': None, 'global': None})
+            entry[kind] = path
+
+        if basedir.is_dir():
+            for a_path in basedir.iterdir():
+                if (not a_path.is_file()) or (a_path.suffix != '.pkl'):
+                    continue
+                name: str = a_path.name
+                if name.startswith(local_prefix) and name.endswith('.pkl'):
+                    version_name: str = name[len(local_prefix):-len('.pkl')]
+                    if version_name:
+                        _subfn_register('local', version_name, a_path)
+            ## END for a_path in basedir.iterdir()...
+
+        output_dir: Path = basedir.joinpath('output')
+        if output_dir.is_dir():
+            for a_path in output_dir.iterdir():
+                if (not a_path.is_file()) or (a_path.suffix != '.pkl'):
+                    continue
+                name = a_path.name
+                if name.startswith(global_prefix) and name.endswith('.pkl'):
+                    version_name = name[len(global_prefix):-len('.pkl')]
+                    if version_name:
+                        _subfn_register('global', version_name, a_path)
+            ## END for a_path in output_dir.iterdir()...
+
+        return dict(sorted(index.items(), key=lambda kv: kv[0]))
+
+
+    @classmethod
+    def print_saved_versions_for_basedir(cls, session_basedir: Path, pickle_suffix: str, tbin_suffix: str = '', root_label: str = '') -> None:
+        """Print canonical presence and every named version under one session basedir."""
+        basedir: Path = Path(session_basedir)
+        local_canon, global_canon = cls.pickle_paths(session_basedir=basedir, pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix, version_name='')
+        label_prefix: str = f'[{root_label}] ' if root_label else ''
+        print(f'  {label_prefix}basedir: {basedir}')
+        print(f'  {label_prefix}canonical local:  {"present" if local_canon.is_file() else "missing"}  {local_canon}')
+        print(f'  {label_prefix}canonical global: {"present" if global_canon.is_file() else "missing"}  {global_canon}')
+        index: Dict[str, Dict[str, Optional[Path]]] = cls.saved_version_index(session_basedir=basedir, pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix)
+        if not index:
+            print(f'  {label_prefix}versions: (none)')
+            return
+        print(f'  {label_prefix}versions ({len(index)}):')
+        for version_name, paths in index.items():
+            local_path: Optional[Path] = paths.get('local')
+            global_path: Optional[Path] = paths.get('global')
+            local_status: str = 'present' if (local_path is not None and local_path.is_file()) else 'missing'
+            global_status: str = 'present' if (global_path is not None and global_path.is_file()) else 'missing'
+            print(f'    {version_name}: local={local_status} global={global_status}')
+            if local_path is not None:
+                print(f'      local:  {local_path}')
+            if global_path is not None:
+                print(f'      global: {global_path}')
+        ## END for version_name, paths in index.items()...
+
+
+    @classmethod
     def make_versioned_copies(cls, session_folders: List[ConcreteSessionFolder], pickle_suffix: str, tbin_suffix: str = '', version_name: str = '') -> Dict[Path, Path]:
         """Copy each session's canonical local and global pickles to the named version. Canonical files are left in place. Missing sources raise before any copy."""
         cls.version_token(version_name)
