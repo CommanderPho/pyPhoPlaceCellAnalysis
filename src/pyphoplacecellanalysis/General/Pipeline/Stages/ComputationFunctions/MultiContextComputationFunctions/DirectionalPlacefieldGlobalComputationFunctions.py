@@ -5607,7 +5607,7 @@ class CustomDecodeEpochsResult(UnpackableMixin):
                 _position_col_names.extend(['binned_x_decode'])
         
         # Add ground-truth/performance comparisons ___________________________________________________________________________ #
-        epochs_track_identity_marginal_df['is_Long'] = (epochs_track_identity_marginal_df['lap_dir'] > 0)
+        epochs_track_identity_marginal_df['is_Long'] = (epochs_track_identity_marginal_df['maze_id'] == 0)
         # if epochs_track_identity_marginal_df['is_Long'] assign epochs_track_identity_marginal_df['P_Long'], else assign assign epochs_track_identity_marginal_df['P_Short']
         # epochs_track_identity_marginal_df['estimation_correctness_track_ID'] = epochs_track_identity_marginal_df['P_Long'] * epochs_track_identity_marginal_df['is_Long'].astype(float)
         epochs_track_identity_marginal_df['estimation_correctness_track_ID'] = np.where(
@@ -8308,6 +8308,9 @@ def compute_weighted_correlations(decoder_decoded_epochs_result_dict: Dict[types
 ## INPUTS: laps_all_epoch_bins_marginals_df, radon_transform_merged_df
 def _compute_nonmarginalized_decoder_prob(an_all_epoch_bins_marginals_df: pd.DataFrame) ->  pd.DataFrame:
     """ Convert from the marginalized Long/Short probabilities back to the individual 1D decoder probability.
+
+    2026-12-15 - "This assumes direction ⊥ track"
+
     """
     ## Get the probability of each decoder:
     a_marginals_df = deepcopy(an_all_epoch_bins_marginals_df)
