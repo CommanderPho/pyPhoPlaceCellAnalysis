@@ -4528,6 +4528,7 @@ class PrePostDeltaDistributionComparison:
         Groups are Laps/PBEs rather than Long/Short, so Fig2 blue/red bar colors are overridden to black (scatter points follow the bars).
         Scatter markers use a fixed animal mapping (`gor01`=`o`, `vvp01`=`^`, `pin01`=`s`) with short legend names (`gor`, `vvp`, `pin`).
         Points are dodged into animal columns with a shared pre/post x-offset so paired lines do not cross.
+        Pass ``export_legend_separately=True`` (default via ``FigureS8.SUMMARY_BAR_STYLE``) to omit on-figure animal/series legends and write standalone ``*_animal_legend.svg`` / ``*_series_legend.svg`` next to the panel exports.
 
         When `enable_heuristic_filtered_outputs=True`, pass `pbe_heuristic_passing_results` (the `*_PBEs_heuristic_passing` `run()` dict,
         or a parent results dict with a single such key). Heuristic-passing session means are drawn as an adjacent bar series:
@@ -4824,6 +4825,8 @@ class PrePostDeltaDistributionComparison:
         _summary_figsize = kwargs.pop('figsize', None)
         figsize_scale = kwargs.pop('figsize_scale', None)
         show_animal_legend: bool = bool(kwargs.pop('show_animal_legend', True))
+        # When True: omit on-figure animal/series legends and write standalone legend SVGs next to the panel exports (Fig5-style).
+        export_legend_separately: bool = bool(kwargs.pop('export_legend_separately', False))
         _scatter_s_raw = kwargs.pop('scatter_s', None)
         _summary_scatter_s: Optional[float] = None if (_scatter_s_raw is None) else float(_scatter_s_raw)
         _summary_legend_markersize: float = float(kwargs.pop('legend_markersize', 6.0))
@@ -4840,6 +4843,70 @@ class PrePostDeltaDistributionComparison:
         if str(title).startswith(_decoded_prefix):
             title = f"{_decoded_prefix}<weight:bold>{str(title)[len(_decoded_prefix):]}</>"
         _summary_title_kwargs = {**fig2_bar_style.create_plot_kwargs(), 'bold_epochs_name': False}
+        _exported_legend_paths: List[Path] = []
+        draw_animal_legend_on_fig: bool = bool(show_animal_legend and (not export_legend_separately))
+
+        def _subfn_animal_legend_handles() -> List[Line2D]:
+            if (not has_animal) or (not marker_mapping):
+                return []
+            legend_animals = [a for a in preferred_animals if a in marker_mapping]
+            legend_animals.extend([a for a in unique_animals if a not in set(preferred_animals)])
+            return [
+                Line2D([0], [0], linestyle='None', marker=marker_mapping[animal], color=summary_bar_color,
+                       markerfacecolor=summary_bar_color, markeredgecolor=summary_bar_color, markersize=_summary_legend_markersize,
+                       label=_animal_legend_label(animal))
+                for animal in legend_animals
+            ]
+
+
+        def _subfn_export_standalone_legend(handles, out_path: Path, *, ncol: Optional[int] = None) -> Path:
+            """Write a legend-only SVG beside the summary-bar panel (8 pt labels; box sized to the content)."""
+            from matplotlib.figure import Figure
+            from matplotlib.lines import Line2D as _Line2D
+            from matplotlib.patches import Patch as _Patch
+            out_path = Path(out_path).resolve()
+            if out_path.suffix.lower() != '.svg':
+                out_path = out_path.with_suffix('.svg')
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _legend_fontsize: float = 8.0
+            _legend_markersize: float = 5.0  # matches 8 pt labels
+            _n_items: int = max(len(handles), 1)
+            _ncol: int = int(_n_items if ncol is None else ncol)
+            # ~0.55"/item width and ~0.30" height fit 8 pt labels + frame without excess padding
+            _leg_figsize = (max(1.4, 0.55 * float(_n_items)), 0.30)
+            _leg_handles = []
+            for h in handles:
+                if isinstance(h, _Line2D):
+                    _leg_handles.append(_Line2D([0], [0], linestyle=h.get_linestyle(), marker=h.get_marker(), color=h.get_color(),
+                                                markerfacecolor=h.get_markerfacecolor(), markeredgecolor=h.get_markeredgecolor(),
+                                                markersize=_legend_markersize, label=h.get_label()))
+                elif isinstance(h, _Patch):
+                    _leg_handles.append(_Patch(facecolor=h.get_facecolor(), edgecolor=h.get_edgecolor(), linewidth=max(float(h.get_linewidth() or 1.0), 1.0), label=h.get_label()))
+                else:
+                    _leg_handles.append(h)
+            ## END for h in handles...
+            with fig2_bar_style.rc_context():
+                fig_leg = Figure(figsize=_leg_figsize, dpi=dpi)
+                fig_leg.legend(_leg_handles, [h.get_label() for h in _leg_handles], loc='center', frameon=True, fontsize=_legend_fontsize,
+                               ncol=_ncol, columnspacing=0.8, handletextpad=0.35, borderpad=0.3, labelspacing=0.3)
+                savefig_svg_semantic(fig_leg, out_path, bbox_inches='tight', pad_inches=0.02, dpi=dpi, transparent=True)
+                plt.close(fig_leg)
+            ## END with fig2_bar_style.rc_context()...
+            print(f'exported summary-bar legend SVG: {out_path}')
+            return out_path
+
+
+        def _subfn_resolve_legend_export_path(panel_fig_file_name: str, suffix: str, panel_saved_paths: Optional[List[Path]] = None) -> Path:
+            """Place ``{panel_fig_file_name}_{suffix}.svg`` next to the panel SVG / export_folder."""
+            stem: str = f'{panel_fig_file_name}_{suffix}'
+            if panel_saved_paths:
+                return Path(panel_saved_paths[0]).with_name(f'{stem}.svg')
+            if export_folder is not None:
+                return Path(export_folder).joinpath(f'{stem}.svg')
+            fig_man = FileOutputManager(figure_output_location=FigureOutputLocation.DAILY_PROGRAMMATIC_OUTPUT_FOLDER, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE)
+            save_context = active_context.overwriting_context(display_fn_name=stem)
+            return fig_man.get_figure_save_file_path(save_context, make_folder_if_needed=True).with_suffix('.svg')
+
 
         def _resolve_summary_figsize(has_extras: bool = False) -> Tuple[float, float]:
             if _summary_figsize is not None:
@@ -4976,15 +5043,8 @@ class PrePostDeltaDistributionComparison:
                 add_significance_bars(ax, bracket_p, x1=x1, x2=x2, y=bracket_y, color=bracket_color, **_signifiance_bar_offset_kwargs)
             ## END for bi, (x1, x2, bracket_p, bracket_color) in enumerate(panel_sig_brackets)...
             animal_legend = None
-            if show_animal_legend and has_animal and marker_mapping:
-                legend_animals = [a for a in preferred_animals if a in marker_mapping]
-                legend_animals.extend([a for a in unique_animals if a not in set(preferred_animals)])
-                animal_legend_handles = [
-                    Line2D([0], [0], linestyle='None', marker=marker_mapping[animal], color=summary_bar_color,
-                           markerfacecolor=summary_bar_color, markeredgecolor=summary_bar_color, markersize=_summary_legend_markersize,
-                           label=_animal_legend_label(animal))
-                    for animal in legend_animals
-                ]
+            animal_legend_handles = _subfn_animal_legend_handles()
+            if draw_animal_legend_on_fig and animal_legend_handles:
                 ax_pos = ax.get_position()
                 legend_x = (float(ax_pos.x0) + float(ax_pos.x1)) / 2.0
                 legend_y = float(ax_pos.y0) - 0.10
@@ -5004,6 +5064,7 @@ class PrePostDeltaDistributionComparison:
                     bbox_to_anchor=(legend_x, legend_y - 0.008), bbox_transform=fig.transFigure,
                     ncol=max(len(animal_legend_handles), 1), borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4,
                 )
+            series_handles: Optional[List[Any]] = None
             if panel_has_extras:
                 # Expand x-limits so the outermost of the 3 split bars are not clipped by the axes box
                 x_pad = float(split_width) + float(pair_gap) + 0.15
@@ -5011,33 +5072,44 @@ class PrePostDeltaDistributionComparison:
                 series_handles = [Patch(facecolor='none', edgecolor=summary_bar_color, label=f'All {group_label}')] + [
                     Patch(facecolor='none', edgecolor=s['color'], label=s['label']) for s in panel_extra_series
                 ]
-                ax_pos = ax.get_position()
-                series_legend_x = (float(ax_pos.x0) + float(ax_pos.x1)) / 2.0
-                series_legend_y = float(ax_pos.y0) - 0.10
-                fig.canvas.draw()
-                renderer = fig.canvas.get_renderer() if (fig.canvas is not None) else None
-                if renderer is not None:
-                    inv = fig.transFigure.inverted()
-                    if animal_legend is not None:
-                        ab = animal_legend.get_window_extent(renderer)
-                        series_legend_y = float(inv.transform((0.0, ab.y0))[1]) - 0.012
-                    else:
-                        bboxes = [ax.get_tightbbox(renderer)]
-                        sec = ((getattr(render, 'plot_objects', None) or {}).get('text_objects') or {}).get('publication_xgroup_axis')
-                        if sec is not None:
-                            bboxes.append(sec.get_tightbbox(renderer))
-                        label_bottoms = [float(inv.transform((0.0, b.y0))[1]) for b in bboxes if b is not None]
-                        if label_bottoms:
-                            series_legend_y = min(label_bottoms)
-                series_legend = fig.legend(
-                    handles=series_handles, frameon=False, loc='upper center',
-                    bbox_to_anchor=(series_legend_x, series_legend_y - 0.008), bbox_transform=fig.transFigure,
-                    ncol=max(len(series_handles), 1), borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
-                )
-                # Leave figure-fraction room for the below-axes series legend (savefig also uses bbox_inches='tight')
-                fig.subplots_adjust(bottom=0.28)
+                if not export_legend_separately:
+                    ax_pos = ax.get_position()
+                    series_legend_x = (float(ax_pos.x0) + float(ax_pos.x1)) / 2.0
+                    series_legend_y = float(ax_pos.y0) - 0.10
+                    fig.canvas.draw()
+                    renderer = fig.canvas.get_renderer() if (fig.canvas is not None) else None
+                    if renderer is not None:
+                        inv = fig.transFigure.inverted()
+                        if animal_legend is not None:
+                            ab = animal_legend.get_window_extent(renderer)
+                            series_legend_y = float(inv.transform((0.0, ab.y0))[1]) - 0.012
+                        else:
+                            bboxes = [ax.get_tightbbox(renderer)]
+                            sec = ((getattr(render, 'plot_objects', None) or {}).get('text_objects') or {}).get('publication_xgroup_axis')
+                            if sec is not None:
+                                bboxes.append(sec.get_tightbbox(renderer))
+                            label_bottoms = [float(inv.transform((0.0, b.y0))[1]) for b in bboxes if b is not None]
+                            if label_bottoms:
+                                series_legend_y = min(label_bottoms)
+                    fig.legend(
+                        handles=series_handles, frameon=False, loc='upper center',
+                        bbox_to_anchor=(series_legend_x, series_legend_y - 0.008), bbox_transform=fig.transFigure,
+                        ncol=max(len(series_handles), 1), borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
+                    )
+                    # Leave figure-fraction room for the below-axes series legend (savefig also uses bbox_inches='tight')
+                    fig.subplots_adjust(bottom=0.28)
             panel_saved_paths, panel_saved_path = _save_panel_figure(fig, panel_fig_file_name)
-            return dict(fig=fig, ax=ax, render=render, y_values=panel_y, saved_path=panel_saved_path, saved_paths=panel_saved_paths)
+            panel_legend_paths: List[Path] = []
+            if export_legend_separately and save_figure:
+                if animal_legend_handles:
+                    _animal_leg_path = _subfn_export_standalone_legend(animal_legend_handles, _subfn_resolve_legend_export_path(panel_fig_file_name, 'animal_legend', panel_saved_paths))
+                    panel_legend_paths.append(_animal_leg_path)
+                    _exported_legend_paths.append(_animal_leg_path)
+                if series_handles:
+                    _series_leg_path = _subfn_export_standalone_legend(series_handles, _subfn_resolve_legend_export_path(panel_fig_file_name, 'series_legend', panel_saved_paths))
+                    panel_legend_paths.append(_series_leg_path)
+                    _exported_legend_paths.append(_series_leg_path)
+            return dict(fig=fig, ax=ax, render=render, y_values=panel_y, saved_path=panel_saved_path, saved_paths=panel_saved_paths, legend_paths=panel_legend_paths)
 
         # Single epoch-kind (e.g. enabled_epoch_kinds=('PBEs',)): one panel, no Laps series
         if (include_pbes != include_laps):
@@ -5079,6 +5151,7 @@ class PrePostDeltaDistributionComparison:
                 animal_legend_labels={a: _animal_legend_label(a) for a in marker_mapping},
                 saved_path=single_panel['saved_path'],
                 saved_paths=single_panel['saved_paths'],
+                legend_paths=list(_exported_legend_paths),
             )
 
         if separate_laps_pbes_figures:
@@ -5126,6 +5199,7 @@ class PrePostDeltaDistributionComparison:
                 animal_legend_labels={a: _animal_legend_label(a) for a in marker_mapping},
                 saved_path=laps_panel['saved_path'],
                 saved_paths=combined_saved_paths,
+                legend_paths=list(_exported_legend_paths),
             )
 
         create_plot_kwargs = dict(kwargs)
@@ -5226,36 +5300,31 @@ class PrePostDeltaDistributionComparison:
                     add_significance_bars(ax, pbe_p_value, x1=2.0, x2=3.0, y=y_max)
 
                 animal_legend = None
-                if show_animal_legend and has_animal and marker_mapping:
-                    legend_animals = [a for a in preferred_animals if a in marker_mapping]
-                    legend_animals.extend([a for a in unique_animals if a not in set(preferred_animals)])
-                    animal_legend_handles = [
-                        Line2D([0], [0], linestyle='None', marker=marker_mapping[animal], color=summary_bar_color,
-                               markerfacecolor=summary_bar_color, markeredgecolor=summary_bar_color, markersize=_summary_legend_markersize,
-                               label=_animal_legend_label(animal))
-                        for animal in legend_animals
-                    ]
+                animal_legend_handles = _subfn_animal_legend_handles()
+                if draw_animal_legend_on_fig and animal_legend_handles:
                     animal_legend = ax.legend(
                         handles=animal_legend_handles, frameon=False, loc='lower right', bbox_to_anchor=(1.0, 1.02),
                         ncol=max(len(animal_legend_handles), 1), borderaxespad=0.0, columnspacing=1.0, handletextpad=0.4,
                     )
                     animal_legend.set_clip_on(False)
 
+                series_handles: Optional[List[Any]] = None
                 if has_pbe_extras:
                     x_pad = float(split_width) + float(pair_gap) + 0.15
                     ax.set_xlim(-x_pad, 3.0 + x_pad)
                     series_handles = [Patch(facecolor='none', edgecolor=summary_bar_color, label=f'All {group_labels[1]}')] + [
                         Patch(facecolor='none', edgecolor=s['color'], label=s['label']) for s in extra_pbe_series
                     ]
-                    series_legend = ax.legend(
-                        handles=series_handles, frameon=False, loc='upper center', bbox_to_anchor=(0.5, -0.18),
-                        bbox_transform=ax.transAxes, ncol=max(len(series_handles), 1), borderaxespad=0.0,
-                        columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
-                    )
-                    series_legend.set_clip_on(False)
-                    fig.subplots_adjust(bottom=0.28)
-                    if animal_legend is not None:
-                        ax.add_artist(animal_legend)
+                    if not export_legend_separately:
+                        series_legend = ax.legend(
+                            handles=series_handles, frameon=False, loc='upper center', bbox_to_anchor=(0.5, -0.18),
+                            bbox_transform=ax.transAxes, ncol=max(len(series_handles), 1), borderaxespad=0.0,
+                            columnspacing=1.0, handletextpad=0.4, labelspacing=0.35,
+                        )
+                        series_legend.set_clip_on(False)
+                        fig.subplots_adjust(bottom=0.28)
+                        if animal_legend is not None:
+                            ax.add_artist(animal_legend)
 
                 if save_figure:
                     save_context = active_context.overwriting_context(display_fn_name=fig_file_name)
@@ -5282,6 +5351,13 @@ class PrePostDeltaDistributionComparison:
                             SVGHelpers.set_physical_size_inches(svg_path, width_in=float(_summary_figsize[0]), height_in=float(_summary_figsize[1]))
                         saved_paths.append(svg_path)
                     saved_path = saved_paths[0] if saved_paths else None
+                    if export_legend_separately:
+                        if animal_legend_handles:
+                            _animal_leg_path = _subfn_export_standalone_legend(animal_legend_handles, _subfn_resolve_legend_export_path(fig_file_name, 'animal_legend', saved_paths))
+                            _exported_legend_paths.append(_animal_leg_path)
+                        if series_handles:
+                            _series_leg_path = _subfn_export_standalone_legend(series_handles, _subfn_resolve_legend_export_path(fig_file_name, 'series_legend', saved_paths))
+                            _exported_legend_paths.append(_series_leg_path)
 
                 if not defer_show:
                     plt.show()
@@ -5304,6 +5380,7 @@ class PrePostDeltaDistributionComparison:
             animal_legend_labels={a: _animal_legend_label(a) for a in marker_mapping},
             saved_path=saved_path,
             saved_paths=saved_paths,
+            legend_paths=list(_exported_legend_paths),
         )
 
 
@@ -6002,9 +6079,11 @@ class FigureS8:
         'full_width': (3.843, 2.9482),  # Figure S3 / S8
     }
     # Optional scatter/legend tweaks passed into plot_fig2_style_summary_four_bar (figsize comes from SUMMARY_BAR_FIGSIZE_PRESETS).
+    # export_legend_separately: omit on-figure animal/series legends; write standalone ``*_animal_legend.svg`` / ``*_series_legend.svg``.
     SUMMARY_BAR_STYLE: Dict[str, Any] = dict(
         scatter_s=18.0,
         legend_markersize=6.0,
+        export_legend_separately=True,
     )
     _heuristic_filter_color_map: Dict[str, str] = {
         'False': 'rgba(100,100,100,0.45)',
