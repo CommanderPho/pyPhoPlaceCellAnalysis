@@ -4283,6 +4283,514 @@ class PrePostDeltaDistributionComparison:
         }
 
 
+
+    @function_attributes(short_name=None, tags=['stats', 'P_Short', 'track-identity', 'PBE', 'lap', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['session_summary', 'planned_tests', 'interaction'], uses=[], used_by=[], creation_date='2026-12-16', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_extreme_context_occupancy', 'plot_fig2_style_summary_four_bar'])
+    @classmethod
+    def compute_track_identity_transition_analysis(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, *,
+                                                   value_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category',
+                                                   animal_col: str = 'animal', session_col: str = 'session_name',
+                                                   pre_label: str = 'pre-delta', post_label: str = 'post-delta',
+                                                   classification_threshold: float = 0.5, tie_tolerance: float = 1e-12,
+                                                   equivalence_margin: float = 0.10,
+                                                   confidence_low_threshold: float = 0.30, confidence_high_threshold: float = 0.70,
+                                                   event_col: Optional[str] = None, n_bootstrap: int = 5000,
+                                                   n_permutations: int = 10000, alpha: float = 0.05,
+                                                   random_state=None) -> Dict[str, Any]:
+        """Test whether post-Δ PBEs retain long-like bins while decoded laps reflect the current short-track context.
+
+        The primary estimand is the per-session fraction of time bins classified as short-like
+        (``P_Short > classification_threshold``); long-like bins are below the threshold and
+        exact/tolerance ties are retained as a separate category.  Bin fractions are computed
+        within each ``(animal, session, event type, period)`` and sessions, not individual bins,
+        are the repeated-measures observations.
+
+        The primary interaction is the difference-in-differences:
+            (PBE post - PBE pre) - (Lap post - Lap pre), expected < 0.
+
+        Planned tests are: pre-Δ PBE predominantly long-like; post-Δ PBE equivalence to a
+        50:50 mixture (TOST); post-Δ laps predominantly short-like; post-Δ PBE less short-like
+        than post-Δ laps; and the event-type × period interaction.  Sign-flip tests are performed
+        on animal-mean effects when multiple animals are present.  With a single animal, session
+        means are used and the result explicitly notes that inference is restricted to sessions
+        from that animal.  Hierarchical bootstrap intervals resample animals, then sessions.
+
+        Returns ``laps`` and ``pbes`` result dictionaries compatible with
+        ``plot_fig2_style_summary_four_bar`` (their ``session_summary`` contains ``mean_pre`` /
+        ``mean_post``).  Also returns combined session data, planned tests with Holm correction,
+        posterior-entropy/confidence summaries, and an optional event-equal-weighted sensitivity
+        analysis when a shared event identifier is available.
+
+        Usage:
+            transition = PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            transition['planned_tests_df']
+            PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
+                transition['laps'], transition['pbes'],
+                ylabel='Fraction of short-like decoded time bins',
+            )
+        """
+        if not (0.0 < classification_threshold < 1.0):
+            raise ValueError('classification_threshold must be in (0, 1).')
+        if tie_tolerance < 0.0:
+            raise ValueError('tie_tolerance must be >= 0.')
+        if not (0.0 < equivalence_margin < 0.5):
+            raise ValueError('equivalence_margin must be in (0, 0.5).')
+        if not (0.0 <= confidence_low_threshold < classification_threshold < confidence_high_threshold <= 1.0):
+            raise ValueError('Require 0 <= confidence_low_threshold < classification_threshold < confidence_high_threshold <= 1.')
+        if n_bootstrap < 1 or n_permutations < 1:
+            raise ValueError('n_bootstrap and n_permutations must both be >= 1.')
+        if not (0.0 < alpha < 1.0):
+            raise ValueError('alpha must be in (0, 1).')
+
+        rng = np.random.default_rng(random_state)
+        required_cols = [value_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            if not isinstance(frame, pd.DataFrame):
+                raise TypeError(f'{frame_name} must be a pandas DataFrame.')
+            missing = sorted(set(required_cols).difference(frame.columns))
+            if missing:
+                raise ValueError(f'{frame_name} missing required columns: {missing}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        def _subfn_prepare_frame(frame: pd.DataFrame, frame_name: str) -> pd.DataFrame:
+            keep_cols = list(required_cols)
+            if event_col is not None and event_col in frame.columns:
+                keep_cols.append(event_col)
+            work = frame.loc[frame[condition_col].isin([pre_label, post_label]), keep_cols].copy()
+            work[value_col] = pd.to_numeric(work[value_col], errors='coerce')
+            work = work.dropna(subset=[condition_col, animal_col, session_col, value_col]).reset_index(drop=True)
+            values = work[value_col].to_numpy(dtype=float)
+            finite = np.isfinite(values)
+            work = work.loc[finite].copy().reset_index(drop=True)
+            values = work[value_col].to_numpy(dtype=float)
+            if np.any((values < 0.0) | (values > 1.0)):
+                bad = values[(values < 0.0) | (values > 1.0)][:10]
+                raise ValueError(f'{frame_name}.{value_col} must be in [0, 1]; examples outside range: {bad}')
+            if work.empty or set(work[condition_col].unique()) != {pre_label, post_label}:
+                raise ValueError(f'{frame_name} must contain finite {value_col} bins in both {pre_label!r} and {post_label!r}.')
+
+            is_tie = np.isclose(values, classification_threshold, atol=float(tie_tolerance), rtol=0.0)
+            work['_is_short_like'] = values > (classification_threshold + float(tie_tolerance))
+            work['_is_long_like'] = values < (classification_threshold - float(tie_tolerance))
+            work['_is_tie'] = is_tie
+            work['_is_confident_short'] = values >= float(confidence_high_threshold)
+            work['_is_confident_long'] = values <= float(confidence_low_threshold)
+            work['_is_posterior_ambiguous'] = ~(work['_is_confident_short'] | work['_is_confident_long'])
+            clipped = np.clip(values, np.finfo(float).eps, 1.0 - np.finfo(float).eps)
+            work['_normalized_entropy'] = -(clipped * np.log(clipped) + (1.0 - clipped) * np.log(1.0 - clipped)) / np.log(2.0)
+            return work
+
+        def _subfn_session_wide(work: pd.DataFrame) -> pd.DataFrame:
+            group_cols = [animal_col, session_col, condition_col]
+            grouped = work.groupby(group_cols, dropna=False, sort=False)
+            period_rows = []
+            for (animal, session, period), group in grouped:
+                n_bins = int(len(group))
+                n_short = int(group['_is_short_like'].sum())
+                n_long = int(group['_is_long_like'].sum())
+                n_tie = int(group['_is_tie'].sum())
+                row = {
+                    animal_col: animal,
+                    session_col: session,
+                    condition_col: period,
+                    'n_bins': n_bins,
+                    'n_short_like': n_short,
+                    'n_long_like': n_long,
+                    'n_tied_or_unclassified': n_tie,
+                    'frac_short_like': float(n_short / n_bins),
+                    'frac_long_like': float(n_long / n_bins),
+                    'frac_tied_or_unclassified': float(n_tie / n_bins),
+                    'frac_short_like_classifiable': float(n_short / (n_short + n_long)) if (n_short + n_long) else np.nan,
+                    'mean_P_short': float(group[value_col].mean()),
+                    'mean_normalized_entropy': float(group['_normalized_entropy'].mean()),
+                    'frac_confident_short': float(group['_is_confident_short'].mean()),
+                    'frac_confident_long': float(group['_is_confident_long'].mean()),
+                    'frac_posterior_ambiguous': float(group['_is_posterior_ambiguous'].mean()),
+                }
+                if event_col is not None and event_col in group.columns:
+                    row['n_events'] = int(group[event_col].nunique(dropna=True))
+                period_rows.append(row)
+            ## END for (animal, session, period), group in grouped...
+
+            summary = pd.DataFrame(period_rows)
+            if summary.empty:
+                return pd.DataFrame(columns=[animal_col, session_col, 'mean_pre', 'mean_post'])
+            wide = None
+            for period, suffix in ((pre_label, 'pre'), (post_label, 'post')):
+                sub = summary.loc[summary[condition_col] == period].drop(columns=[condition_col]).copy()
+                rename = {c: f'{c}_{suffix}' for c in sub.columns if c not in (animal_col, session_col)}
+                sub = sub.rename(columns=rename)
+                wide = sub if wide is None else wide.merge(sub, on=[animal_col, session_col], how='outer')
+            wide['mean_pre'] = wide.get('frac_short_like_pre', np.nan)
+            wide['mean_post'] = wide.get('frac_short_like_post', np.nan)
+            wide['mean_difference_post_minus_pre'] = wide['mean_post'] - wide['mean_pre']
+            return wide.sort_values([animal_col, session_col], kind='mergesort').reset_index(drop=True)
+
+        def _subfn_event_weighted_wide(work: pd.DataFrame) -> Optional[pd.DataFrame]:
+            if event_col is None or event_col not in work.columns:
+                return None
+            event_work = work.dropna(subset=[event_col]).copy()
+            if event_work.empty:
+                return None
+            event_keys = [animal_col, session_col, condition_col, event_col]
+            event_rows = event_work.groupby(event_keys, dropna=False, sort=False).agg(
+                n_bins=(value_col, 'size'), n_short_like=('_is_short_like', 'sum'),
+                n_long_like=('_is_long_like', 'sum'), n_tied=('_is_tie', 'sum'),
+                mean_P_short=(value_col, 'mean'), mean_normalized_entropy=('_normalized_entropy', 'mean'),
+            ).reset_index()
+            event_rows['frac_short_like'] = event_rows['n_short_like'] / event_rows['n_bins']
+            event_rows['frac_long_like'] = event_rows['n_long_like'] / event_rows['n_bins']
+            event_rows['frac_tied_or_unclassified'] = event_rows['n_tied'] / event_rows['n_bins']
+            event_session = event_rows.groupby([animal_col, session_col, condition_col], dropna=False, sort=False).agg(
+                n_events=('frac_short_like', 'size'),
+                frac_short_like=('frac_short_like', 'mean'),
+                frac_long_like=('frac_long_like', 'mean'),
+                frac_tied_or_unclassified=('frac_tied_or_unclassified', 'mean'),
+                mean_P_short=('mean_P_short', 'mean'),
+                mean_normalized_entropy=('mean_normalized_entropy', 'mean'),
+            ).reset_index()
+            wide = None
+            for period, suffix in ((pre_label, 'pre'), (post_label, 'post')):
+                sub = event_session.loc[event_session[condition_col] == period].drop(columns=[condition_col]).copy()
+                sub = sub.rename(columns={c: f'{c}_{suffix}' for c in sub.columns if c not in (animal_col, session_col)})
+                wide = sub if wide is None else wide.merge(sub, on=[animal_col, session_col], how='outer')
+            wide['mean_pre'] = wide.get('frac_short_like_pre', np.nan)
+            wide['mean_post'] = wide.get('frac_short_like_post', np.nan)
+            wide['mean_difference_post_minus_pre'] = wide['mean_post'] - wide['mean_pre']
+            return wide.sort_values([animal_col, session_col], kind='mergesort').reset_index(drop=True)
+
+        def _subfn_point_estimate(frame: pd.DataFrame, value_name: str) -> float:
+            work = frame[[animal_col, value_name]].copy()
+            work[value_name] = pd.to_numeric(work[value_name], errors='coerce')
+            work = work.dropna(subset=[animal_col, value_name])
+            if work.empty:
+                return np.nan
+            animal_means = work.groupby(animal_col, sort=False)[value_name].mean()
+            return float(animal_means.mean())
+
+        def _subfn_bootstrap_ci(frame: pd.DataFrame, value_name: str, confidence_level: float = 0.95) -> Tuple[float, float]:
+            work = frame[[animal_col, session_col, value_name]].copy()
+            work[value_name] = pd.to_numeric(work[value_name], errors='coerce')
+            work = work.dropna(subset=[animal_col, session_col, value_name])
+            if work.empty:
+                return (np.nan, np.nan)
+            by_animal = {animal: group[value_name].to_numpy(dtype=float) for animal, group in work.groupby(animal_col, sort=False)}
+            animal_ids = list(by_animal.keys())
+            boot_means = np.empty(int(n_bootstrap), dtype=float)
+            for boot_i in range(int(n_bootstrap)):
+                if len(animal_ids) > 1:
+                    sampled_animals = rng.choice(np.asarray(animal_ids, dtype=object), size=len(animal_ids), replace=True)
+                    sampled_animal_means = []
+                    for animal in sampled_animals:
+                        values_for_animal = by_animal[animal]
+                        sampled_sessions = rng.choice(values_for_animal, size=len(values_for_animal), replace=True)
+                        sampled_animal_means.append(float(np.mean(sampled_sessions)))
+                    boot_means[boot_i] = float(np.mean(sampled_animal_means))
+                else:
+                    values_for_animal = by_animal[animal_ids[0]]
+                    boot_means[boot_i] = float(np.mean(rng.choice(values_for_animal, size=len(values_for_animal), replace=True)))
+            tail = (1.0 - float(confidence_level)) / 2.0
+            ci = np.quantile(boot_means, [tail, 1.0 - tail])
+            return (float(ci[0]), float(ci[1]))
+
+        def _subfn_sign_flip(frame: pd.DataFrame, effect_col: str, alternative: str = 'two-sided', force_session: bool = False) -> Dict[str, Any]:
+            if alternative not in ('less', 'greater', 'two-sided'):
+                raise ValueError(f'Unsupported alternative: {alternative!r}')
+            work = frame[[animal_col, session_col, effect_col]].copy()
+            work[effect_col] = pd.to_numeric(work[effect_col], errors='coerce')
+            work = work.dropna(subset=[animal_col, session_col, effect_col])
+            if work.empty:
+                return {'p_value': np.nan, 'n_sessions': 0, 'n_animals': 0, 'n_units': 0, 'unit': None, 'method': None, 'status': 'Not testable: no paired observations.'}
+
+            n_animals = int(work[animal_col].nunique())
+            if (n_animals > 1) and (not force_session):
+                unit_effects = work.groupby(animal_col, sort=False)[effect_col].mean().to_numpy(dtype=float)
+                unit_name = 'animal'
+                status = 'Animal-cluster sign-flip; sessions averaged within animal before inference.'
+            else:
+                unit_effects = work[effect_col].to_numpy(dtype=float)
+                unit_name = 'session'
+                status = (
+                    'Session-level sensitivity: sessions are treated as exchangeable and within-animal dependence is ignored.'
+                    if force_session else
+                    'Single-animal fallback: sessions are treated as units; inference does not generalize across animals.'
+                )
+            n_units = int(unit_effects.size)
+            observed = float(np.mean(unit_effects))
+            n_exact = 1 << n_units
+            use_exact = (n_units <= 16) and (n_exact <= int(n_permutations))
+            if use_exact:
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units, dtype=np.uint32)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = (signs @ unit_effects) / float(n_units)
+                method = 'exact_sign_flip'
+                if alternative == 'less':
+                    p_value = float(np.mean(null_means <= observed))
+                elif alternative == 'greater':
+                    p_value = float(np.mean(null_means >= observed))
+                else:
+                    p_value = float(np.mean(np.abs(null_means) >= abs(observed)))
+            else:
+                null_means = np.empty(int(n_permutations), dtype=float)
+                for perm_i in range(int(n_permutations)):
+                    signs = rng.choice(np.array([-1.0, 1.0]), size=n_units)
+                    null_means[perm_i] = float(np.mean(signs * unit_effects))
+                if alternative == 'less':
+                    extreme = int(np.count_nonzero(null_means <= observed))
+                elif alternative == 'greater':
+                    extreme = int(np.count_nonzero(null_means >= observed))
+                else:
+                    extreme = int(np.count_nonzero(np.abs(null_means) >= abs(observed)))
+                p_value = float((extreme + 1) / (int(n_permutations) + 1))
+                method = 'monte_carlo_sign_flip'
+            return {
+                'p_value': float(p_value), 'observed_mean_effect': observed,
+                'n_sessions': int(len(work)), 'n_animals': n_animals, 'n_units': n_units,
+                'unit': unit_name, 'method': method, 'alternative': alternative,
+                'null_mean_effects': null_means, 'status': status,
+            }
+
+        def _subfn_test(frame: pd.DataFrame, effect_col: str, *, alternative: str, estimate_name: str,
+                        estimate_frame: Optional[pd.DataFrame] = None, estimate_col: Optional[str] = None,
+                        confidence_level: float = 0.95) -> Dict[str, Any]:
+            valid = frame.dropna(subset=[effect_col]).copy()
+            test = _subfn_sign_flip(valid, effect_col, alternative=alternative)
+            ci = _subfn_bootstrap_ci(valid, effect_col, confidence_level=confidence_level)
+            estimate = _subfn_point_estimate(valid, effect_col) if not valid.empty else np.nan
+            if estimate_frame is not None and estimate_col is not None:
+                estimate_values = pd.to_numeric(estimate_frame[estimate_col], errors='coerce').dropna()
+                estimate = _subfn_point_estimate(estimate_frame, estimate_col) if not estimate_values.empty else np.nan
+                estimate_ci = _subfn_bootstrap_ci(estimate_frame, estimate_col, confidence_level=confidence_level)
+            else:
+                estimate_ci = ci
+            return {
+                'estimate_name': estimate_name, 'estimate': estimate,
+                'estimate_ci': estimate_ci,
+                'effect_mean': float(valid[effect_col].mean()) if not valid.empty else np.nan,
+                'effect_ci': ci, 'p_value': test['p_value'],
+                'n_sessions': test['n_sessions'], 'n_animals': test['n_animals'],
+                'n_inference_units': test['n_units'], 'inference_unit': test['unit'],
+                'test_method': test['method'], 'alternative': alternative,
+                'status': test['status'], 'null_mean_effects': test.get('null_mean_effects'),
+            }
+
+        def _subfn_holm_adjust(test_dict: Dict[str, Dict[str, Any]]) -> None:
+            finite_items = [(name, float(item['p_value'])) for name, item in test_dict.items() if np.isfinite(item.get('p_value', np.nan))]
+            if not finite_items:
+                return
+            ordered = sorted(finite_items, key=lambda item: item[1])
+            m = len(ordered)
+            adjusted_sorted = []
+            running_max = 0.0
+            for rank, (_name, p_value) in enumerate(ordered):
+                adjusted = min(1.0, (m - rank) * p_value)
+                running_max = max(running_max, adjusted)
+                adjusted_sorted.append(running_max)
+            for (name, _), adjusted in zip(ordered, adjusted_sorted):
+                test_dict[name]['p_value_holm'] = float(adjusted)
+                test_dict[name]['reject_holm'] = bool(adjusted < float(alpha))
+            for name, item in test_dict.items():
+                item.setdefault('p_value_holm', np.nan)
+                item.setdefault('reject_holm', False)
+
+        def _subfn_make_group_result(wide: pd.DataFrame, event_name: str) -> Dict[str, Any]:
+            paired = wide.dropna(subset=['mean_pre', 'mean_post']).copy()
+            paired['_effect_post_minus_pre'] = paired['mean_post'] - paired['mean_pre']
+            within_test = _subfn_test(paired, '_effect_post_minus_pre', alternative='two-sided',
+                                      estimate_name=f'{event_name} change in short-like fraction')
+            return {
+                'comparison': f'{event_name} short-like fraction: {pre_label} vs {post_label}',
+                'sampling_unit': 'session summaries; animal-cluster sign-flip when multiple animals are present',
+                'value_col': value_col, 'p_value_effect': 'mean_difference_post_minus_pre',
+                'p_value': within_test['p_value'],
+                'p_value_session_sensitivity': _subfn_sign_flip(paired, '_effect_post_minus_pre', 'two-sided', force_session=True)['p_value'] if paired[animal_col].nunique() > 1 else None,
+                'mean_difference_post_minus_pre': _subfn_point_estimate(paired, '_effect_post_minus_pre') if not paired.empty else np.nan,
+                'mean_difference_bootstrap_95ci': within_test['effect_ci'],
+                'n_sessions': int(len(paired)), 'n_animals': int(paired[animal_col].nunique()) if not paired.empty else 0,
+                'session_summary': wide.rename(columns={animal_col: 'animal', session_col: 'session'}),
+                'status': within_test['status'],
+            }
+
+        def _subfn_make_effect_frame(paired: pd.DataFrame, name: str, effect_fn: Callable[[pd.DataFrame], np.ndarray]) -> pd.DataFrame:
+            out = paired[[animal_col, session_col]].copy()
+            out[name] = np.asarray(effect_fn(paired), dtype=float)
+            return out
+
+        if event_col is not None:
+            missing_event_frames = [name for name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)) if event_col not in frame.columns]
+            if missing_event_frames:
+                raise ValueError(f'event_col={event_col!r} is missing from: {missing_event_frames}')
+        else:
+            event_candidates = ('parent_epoch_id', 'event_id', 'epoch_id', 'ripple_id', 'lap_id')
+            event_col = next((c for c in event_candidates if (c in laps_df.columns) and (c in pbe_df.columns)), None)
+        laps_work = _subfn_prepare_frame(laps_df, 'laps_df')
+        pbe_work = _subfn_prepare_frame(pbe_df, 'pbe_df')
+        laps_wide = _subfn_session_wide(laps_work)
+        pbe_wide = _subfn_session_wide(pbe_work)
+        laps_results = _subfn_make_group_result(laps_wide, 'Laps')
+        pbe_results = _subfn_make_group_result(pbe_wide, 'PBEs')
+
+        ## Complete-case sessions are required for within-session PBE-vs-lap and difference-in-differences contrasts.
+        pbe_for_merge = pbe_wide.rename(columns={c: f'{c}_pbe' for c in pbe_wide.columns if c not in (animal_col, session_col, 'mean_pre', 'mean_post', 'mean_difference_post_minus_pre')})
+        laps_for_merge = laps_wide.rename(columns={c: f'{c}_laps' for c in laps_wide.columns if c not in (animal_col, session_col, 'mean_pre', 'mean_post', 'mean_difference_post_minus_pre')})
+        paired = pbe_for_merge.merge(laps_for_merge, on=[animal_col, session_col], how='inner')
+        required_pair_cols = ['frac_short_like_pre_pbe', 'frac_short_like_post_pbe', 'frac_short_like_pre_laps', 'frac_short_like_post_laps']
+        missing_pair_cols = [c for c in required_pair_cols if c not in paired.columns]
+        if missing_pair_cols:
+            raise RuntimeError(f'Internal session summary is missing required paired columns: {missing_pair_cols}')
+        paired = paired.dropna(subset=required_pair_cols).reset_index(drop=True)
+        if paired.empty:
+            raise ValueError('No complete (animal, session) pairs have Laps and PBEs in both pre-Δ and post-Δ periods.')
+
+        paired['pbe_pre_minus_half'] = paired['frac_short_like_pre_pbe'] - 0.5
+        paired['pbe_post_minus_half'] = paired['frac_short_like_post_pbe'] - 0.5
+        paired['lap_post_minus_half'] = paired['frac_short_like_post_laps'] - 0.5
+        paired['pbe_minus_lap_post'] = paired['frac_short_like_post_pbe'] - paired['frac_short_like_post_laps']
+        paired['delta_pbe_short_like'] = paired['frac_short_like_post_pbe'] - paired['frac_short_like_pre_pbe']
+        paired['delta_lap_short_like'] = paired['frac_short_like_post_laps'] - paired['frac_short_like_pre_laps']
+        paired['difference_in_differences'] = paired['delta_pbe_short_like'] - paired['delta_lap_short_like']
+
+        ## Marginal condition tests use all available sessions for that condition. Only paired
+        ## PBE-vs-lap and difference-in-differences tests require all four cells in a session.
+        planned_tests: Dict[str, Dict[str, Any]] = {}
+        pre_pbe_values = pbe_wide.dropna(subset=['frac_short_like_pre']).copy()
+        pre_pbe_frame = pre_pbe_values[[animal_col, session_col]].copy()
+        pre_pbe_frame['effect'] = pre_pbe_values['frac_short_like_pre'] - 0.5
+        pre_pbe_est_frame = pre_pbe_values[[animal_col, session_col, 'frac_short_like_pre']].rename(columns={'frac_short_like_pre': 'frac_short_like_pre_pbe'})
+        planned_tests['pre_delta_pbe_long_like'] = _subfn_test(
+            pre_pbe_frame, 'effect', alternative='less', estimate_name='Pre-Δ PBE short-like fraction',
+            estimate_frame=pre_pbe_est_frame, estimate_col='frac_short_like_pre_pbe')
+
+        post_pbe_values = pbe_wide.dropna(subset=['frac_short_like_post']).copy()
+        post_pbe_values = post_pbe_values[[animal_col, session_col, 'frac_short_like_post']].rename(columns={'frac_short_like_post': 'frac_short_like_post_pbe'})
+        lower_equivalence_bound = 0.5 - float(equivalence_margin)
+        upper_equivalence_bound = 0.5 + float(equivalence_margin)
+        lower_frame = post_pbe_values.copy()
+        lower_frame['effect'] = lower_frame['frac_short_like_post_pbe'] - lower_equivalence_bound
+        upper_frame = post_pbe_values.copy()
+        upper_frame['effect'] = upper_frame['frac_short_like_post_pbe'] - upper_equivalence_bound
+        lower_test = _subfn_test(lower_frame, 'effect', alternative='greater', estimate_name='Post-Δ PBE lower equivalence bound')
+        upper_test = _subfn_test(upper_frame, 'effect', alternative='less', estimate_name='Post-Δ PBE upper equivalence bound')
+        equivalence_p = float(max(lower_test['p_value'], upper_test['p_value'])) if np.isfinite(lower_test['p_value']) and np.isfinite(upper_test['p_value']) else np.nan
+        post_pbe_ci90 = _subfn_bootstrap_ci(post_pbe_values, 'frac_short_like_post_pbe', confidence_level=0.90)
+        planned_tests['post_delta_pbe_approximately_balanced'] = {
+            'estimate_name': 'Post-Δ PBE short-like fraction',
+            'estimate': _subfn_point_estimate(post_pbe_values, 'frac_short_like_post_pbe'),
+            'estimate_ci_90': post_pbe_ci90,
+            'equivalence_bounds': (lower_equivalence_bound, upper_equivalence_bound),
+            'equivalence_margin': float(equivalence_margin),
+            'lower_bound_test': lower_test,
+            'upper_bound_test': upper_test,
+            'p_value': equivalence_p,
+            'n_sessions': int(len(post_pbe_values)), 'n_animals': int(post_pbe_values[animal_col].nunique()),
+            'inference_unit': lower_test['inference_unit'],
+            'test_method': 'TOST using animal-cluster sign-flip tests (session fallback for one animal)',
+            'alternative': 'equivalent within prespecified bounds',
+            'equivalent_unadjusted': bool(np.isfinite(equivalence_p) and equivalence_p < float(alpha)),
+            'status': 'Equivalence requires both one-sided tests to reject; nonsignificance against 0.5 is not treated as evidence of balance.',
+        }
+
+        post_lap_values = laps_wide.dropna(subset=['frac_short_like_post']).copy()
+        post_lap_frame = post_lap_values[[animal_col, session_col]].copy()
+        post_lap_frame['effect'] = post_lap_values['frac_short_like_post'] - 0.5
+        post_lap_est_frame = post_lap_values[[animal_col, session_col, 'frac_short_like_post']].rename(columns={'frac_short_like_post': 'frac_short_like_post_laps'})
+        planned_tests['post_delta_laps_short_like'] = _subfn_test(
+            post_lap_frame, 'effect', alternative='greater', estimate_name='Post-Δ lap short-like fraction',
+            estimate_frame=post_lap_est_frame, estimate_col='frac_short_like_post_laps')
+
+        post_pbe_lap = pbe_wide[[animal_col, session_col, 'frac_short_like_post']].rename(columns={'frac_short_like_post': 'frac_short_like_post_pbe'}).merge(
+            laps_wide[[animal_col, session_col, 'frac_short_like_post']].rename(columns={'frac_short_like_post': 'frac_short_like_post_laps'}),
+            on=[animal_col, session_col], how='inner').dropna(subset=['frac_short_like_post_pbe', 'frac_short_like_post_laps'])
+        post_pbe_lap['effect'] = post_pbe_lap['frac_short_like_post_pbe'] - post_pbe_lap['frac_short_like_post_laps']
+        pbe_lap_frame = post_pbe_lap[[animal_col, session_col, 'effect']].copy()
+        planned_tests['post_delta_pbe_less_short_like_than_laps'] = _subfn_test(
+            pbe_lap_frame, 'effect', alternative='less', estimate_name='Post-Δ PBE minus lap short-like fraction')
+        planned_tests['event_type_by_period_interaction'] = _subfn_test(
+            paired[[animal_col, session_col, 'difference_in_differences']], 'difference_in_differences',
+            alternative='less', estimate_name='Difference-in-differences (PBE change minus lap change)')
+        _subfn_holm_adjust(planned_tests)
+        planned_tests['post_delta_pbe_approximately_balanced']['equivalent'] = bool(planned_tests['post_delta_pbe_approximately_balanced'].get('p_value_holm', np.nan) < float(alpha))
+
+        ## Session-level sensitivity p-values are returned separately; they are not the primary inference when multiple animals exist.
+        for test_name, frame, effect_col, alternative in (
+            ('pre_delta_pbe_long_like', pre_pbe_frame, 'effect', 'less'),
+            ('post_delta_laps_short_like', post_lap_frame, 'effect', 'greater'),
+            ('post_delta_pbe_less_short_like_than_laps', pbe_lap_frame, 'effect', 'less'),
+            ('event_type_by_period_interaction', paired, 'difference_in_differences', 'less'),
+        ):
+            if frame[animal_col].nunique() > 1:
+                planned_tests[test_name]['p_value_session_sensitivity'] = _subfn_sign_flip(frame, effect_col, alternative, force_session=True)['p_value']
+            else:
+                planned_tests[test_name]['p_value_session_sensitivity'] = None
+        ## END for test_name, frame, effect_col, alternative...
+
+        ## Event-equal-weighted sensitivity analysis: first compute per-event fractions, then average events within session.
+        if event_col is None:
+            event_candidates = ('parent_epoch_id', 'event_id', 'epoch_id', 'ripple_id', 'lap_id')
+            event_col_used = next((c for c in event_candidates if (c in laps_work.columns) and (c in pbe_work.columns)), None)
+        else:
+            event_col_used = event_col if ((event_col in laps_work.columns) and (event_col in pbe_work.columns)) else None
+        event_weighted = None
+        if event_col_used is not None:
+            original_event_col = event_col
+            event_col = event_col_used
+            laps_event_wide = _subfn_event_weighted_wide(laps_work)
+            pbe_event_wide = _subfn_event_weighted_wide(pbe_work)
+            event_col = original_event_col
+            if (laps_event_wide is not None) and (pbe_event_wide is not None):
+                epbe = pbe_event_wide.rename(columns={c: f'{c}_pbe' for c in pbe_event_wide.columns if c not in (animal_col, session_col, 'mean_pre', 'mean_post', 'mean_difference_post_minus_pre')})
+                elap = laps_event_wide.rename(columns={c: f'{c}_laps' for c in laps_event_wide.columns if c not in (animal_col, session_col, 'mean_pre', 'mean_post', 'mean_difference_post_minus_pre')})
+                event_paired = epbe.merge(elap, on=[animal_col, session_col], how='inner').dropna(subset=required_pair_cols).copy()
+                if not event_paired.empty:
+                    event_paired['difference_in_differences'] = (
+                        (event_paired['frac_short_like_post_pbe'] - event_paired['frac_short_like_pre_pbe'])
+                        - (event_paired['frac_short_like_post_laps'] - event_paired['frac_short_like_pre_laps'])
+                    )
+                    event_interaction = _subfn_test(
+                        event_paired[[animal_col, session_col, 'difference_in_differences']], 'difference_in_differences',
+                        alternative='less', estimate_name='Event-equal-weighted difference-in-differences')
+                    event_weighted = {
+                        'event_col': event_col_used,
+                        'interaction': event_interaction,
+                        'session_summary': event_paired.rename(columns={animal_col: 'animal', session_col: 'session'}),
+                        'status': 'Sensitivity analysis: each event contributes equally within its session, irrespective of event duration.'
+                    }
+
+        combined_summary = paired.rename(columns={animal_col: 'animal', session_col: 'session'}).copy()
+        planned_tests_df = pd.DataFrame([
+            {'test': name, **{k: v for k, v in result.items() if k not in ('lower_bound_test', 'upper_bound_test', 'null_mean_effects')}}
+            for name, result in planned_tests.items()
+        ])
+
+        return {
+            'comparison': 'Decoded track identity in PBEs versus laps across Δ',
+            'value_col': value_col,
+            'classification_threshold': float(classification_threshold),
+            'tie_tolerance': float(tie_tolerance),
+            'equivalence_margin': float(equivalence_margin),
+            'confidence_thresholds': (float(confidence_low_threshold), float(confidence_high_threshold)),
+            'sampling_unit': 'animal-cluster sign-flip when multiple animals are present; session fallback for one animal',
+            'laps': laps_results,
+            'pbes': pbe_results,
+            'session_summary': combined_summary,
+            'planned_tests': planned_tests,
+            'planned_tests_df': planned_tests_df,
+            'interaction': planned_tests['event_type_by_period_interaction'],
+            'post_delta_pbe_vs_laps': planned_tests['post_delta_pbe_less_short_like_than_laps'],
+            'event_weighted_sensitivity': event_weighted,
+            'n_complete_sessions': int(len(paired)),
+            'n_complete_animals': int(paired[animal_col].nunique()),
+            'n_bootstrap': int(n_bootstrap), 'n_permutations': int(n_permutations), 'alpha': float(alpha),
+            'status': (
+                'ok; primary outcomes are per-session fractions of decoded time bins. '
+                'The interaction tests whether short-like content increases less in PBEs than in laps. '
+                'Posterior entropy and confident/ambiguous fractions distinguish a bimodal track mixture from uniformly uncertain posteriors. '
+                'Animal-cluster inference is used when possible; session-only inference is explicitly flagged for single-animal data.'
+            ),
+        }
+
     @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'dip', 'unimodality'], input_requires=[], output_provides=[], uses=['diptest'], used_by=[], creation_date='2026-11-11 13:09', related_items=['compute_mode_ratio', 'plot_four_distribution_hist_ecdf'])
     @classmethod
     def compute_hartigan_dip_test(cls, values, value_col='P_Short', condition_col='pre_post_delta_category',
