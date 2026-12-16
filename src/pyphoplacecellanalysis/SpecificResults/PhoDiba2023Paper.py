@@ -7472,9 +7472,8 @@ class FigureS8:
                                 figsize=cls.summary_bar_figsize_for_fig_name(fig_name),
                                 show_animal_legend=(fig_name != 'Figure 4'), **cls.SUMMARY_BAR_STYLE,
                                 ylabel=r'Session extreme-bin fraction',
-                                # Default matches notebook extreme cell: math title + left-aligned; panel_title=None so `title` is used.
+                                # Pure-math title: create_plot centers it on the axes and exports the glyphs as paths. panel_title=None so `title` is used.
                                 title=r'${f\hspace{0.2}}^{\text{Long-like}}_{\mathrm{post\Delta}}-{f\hspace{0.2}}^{\text{Short-like}}_{\mathrm{pre\Delta}}$',
-                                title_x=0.02,
                                 laps_panel_title=None, laps_panel_metric_name='', laps_panel_title_subtitle='',
                                 pbe_panel_title=None, pbe_panel_metric_name='', pbe_panel_title_subtitle='',
                                 pbe_extra_filter_series=pbe_extreme_extra_filter_series,
@@ -11809,6 +11808,26 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
 
         ylabel = cls._coerce_axis_label(ylabel)
 
+        def _subfn_draw_artist_text_as_paths(artist) -> None:
+            """Draw this artist's Text children as glyph outlines (svg/pdf/ps fonttype path).
+
+            Other labels stay editable text. Mathtext `<tspan>` runs otherwise reflow in Illustrator and lose centering.
+            """
+            from matplotlib.text import Text as MplText
+
+            def _subfn_walk(node) -> None:
+                if isinstance(node, MplText):
+                    orig_draw = node.draw
+                    def _draw_paths(renderer, _orig=orig_draw):
+                        with mpl.rc_context({'svg.fonttype': 'path', 'pdf.fonttype': 3, 'ps.fonttype': 3}):
+                            return _orig(renderer)
+                    node.draw = _draw_paths
+                for child in list(node.get_children()):
+                    _subfn_walk(child)
+                ## END for child in list(node.get_children())...
+
+            _subfn_walk(artist)
+
         # fig, ax, bars, scatter_plots, title_text_obj, footer_text_obj, plots_data = cls.create_bar_plot(x_labels, y_values, scatter_props, active_context, ylabel, title)
         text_formatter = FormattedFigureText()
         # Axes top from kwargs (display default 0.78); title sits slightly higher so sig labels clear the subtitle
@@ -11816,9 +11835,16 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
         left_margin: float = float(kwargs.pop('left_margin', text_formatter.left_margin))
         bottom_margin: float = float(kwargs.pop('bottom_margin', text_formatter.bottom_margin))
         title_top_margin: float = float(kwargs.pop('title_top_margin', top_margin + 0.02))
-        # Optional title x in figure fraction (defaults to left_margin). Use a smaller value to left-align long math titles without shrinking the axes.
+        # Optional title x in figure fraction. Omitted pure-math titles center on the axes; pass title_x to pin the anchor.
         _title_x_raw = kwargs.pop('title_x', None)
-        title_x: float = float(left_margin if _title_x_raw is None else _title_x_raw)
+        _title_ha_raw = kwargs.pop('title_ha', None)
+        _title_as_paths_raw = kwargs.pop('title_as_paths', None)
+        _title_is_math: bool = str(title).strip().startswith('$') and str(title).strip().endswith('$')
+        if _title_ha_raw is None:
+            title_ha: str = 'center' if (_title_is_math and (_title_x_raw is None)) else 'left'
+        else:
+            title_ha = str(_title_ha_raw)
+        title_as_paths: bool = bool(_title_is_math if (_title_as_paths_raw is None) else _title_as_paths_raw)
         publication_group_labels = kwargs.pop('publication_group_labels', ('LdCs', 'SdCs'))
         title_subtitle = kwargs.pop('title_subtitle', None)
         metric_name_override = kwargs.pop('metric_name', None)
@@ -11963,8 +11989,18 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
         metric_name: str = metric_name_override if metric_name_override is not None else cls._metric_name_from_ylabel(ylabel)
         _display_fn_name: str = 'Particp_bar_graphs' if (metric_name == 'Participation Fractions') else 'inst_FR_bar_graphs'
         active_context = active_context.overwriting_context(display_fn_name=_display_fn_name)
+        if _title_x_raw is None:
+            if title_ha == 'center':
+                _ax_pos = ax.get_position()
+                title_x: float = (float(_ax_pos.x0) + float(_ax_pos.x1)) / 2.0
+            else:
+                title_x = float(left_margin)
+        else:
+            title_x = float(_title_x_raw)
         title_text_obj = flexitext(title_x, title_top_margin,
-                                cls._build_formatted_title_string(epochs_name=title, prepare_for_publication=prepare_for_publication, metric_name=metric_name, subtitle=title_subtitle, title_font_size=title_font_size, subtitle_font_size=subtitle_font_size, bold_epochs_name=bold_epochs_name, single_line_title=single_line_title, resolution_multiplier=resolution_multiplier), va="bottom", xycoords="figure fraction")
+                                cls._build_formatted_title_string(epochs_name=title, prepare_for_publication=prepare_for_publication, metric_name=metric_name, subtitle=title_subtitle, title_font_size=title_font_size, subtitle_font_size=subtitle_font_size, bold_epochs_name=bold_epochs_name, single_line_title=single_line_title, resolution_multiplier=resolution_multiplier), ha=title_ha, va="bottom", xycoords="figure fraction")
+        if title_as_paths:
+            _subfn_draw_artist_text_as_paths(title_text_obj)
         text_objects = {'title': title_text_obj}
         
         if (not prepare_for_publication):
