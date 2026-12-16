@@ -4106,6 +4106,183 @@ class PrePostDeltaDistributionComparison:
         }
 
 
+    @function_attributes(short_name=None, tags=['stats', 'P_Short', 'laps', 'pbe', 'session-mean', 'pre-post-delta'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-16 11:05', related_items=['compute_extreme_context_occupancy', 'run'])
+    @classmethod
+    def compute_laps_vs_pbe_session_mean_p_short(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name', pre_label='pre-delta', post_label='post-delta', n_permutations: int = 2000, random_state=None) -> Dict[str, Any]:
+        """compute session mean P_Short for Laps pre-delta and compare to PBEs pre-delta
+        compute session mean P_Short for Laps post-delta and compare to PBEs post-delta
+
+        Session mean is the unweighted mean of finite time-bin `value_col` within
+        `(animal, session, period)`, the same quantity as `run(sampling_unit='session')`
+        `mean_pre` / `mean_post`. Pass one time-bin size; this method does not split
+        on `time_bin_size`.
+
+        Pre-delta and post-delta are paired separately. A session enters a period only
+        when both Laps and PBEs have at least one bin in that period. The effect is
+        session-mean PBE minus session-mean Laps. Inference is a two-sided session-level
+        sign-flip test (sessions treated as exchangeable; within-animal dependence ignored).
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            out = PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            out['pre-delta']['p_value']
+            out['post-delta']['mean_difference_pbe_minus_laps']
+        """
+        if n_permutations < 1:
+            raise ValueError('n_permutations must be >= 1.')
+        required_cols = [value_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            missing_cols = set(required_cols).difference(frame.columns)
+            if missing_cols:
+                raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        def _subfn_paired_sign_flip(effects: np.ndarray, n_permutations: int, rng: np.random.Generator) -> Dict[str, Any]:
+            effects = np.asarray(effects, dtype=float)
+            n_units = int(effects.size)
+            if n_units < 1:
+                return {
+                    'p_value': None,
+                    'observed_mean_difference_pbe_minus_laps': None,
+                    'null_mean_differences': None,
+                    'effect': 'mean_difference_pbe_minus_laps',
+                    'sampling_unit': 'session',
+                    'n_units': n_units,
+                    'exact': False,
+                    'method': None,
+                    'status': 'Not testable: no paired sessions with both Laps and PBEs in this period.',
+                }
+            observed = float(effects.mean())
+            abs_observed = abs(observed)
+            n_exact = 1 << n_units
+            use_exact = (n_units <= 20) and (n_exact <= n_permutations)
+            if use_exact:
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = signs @ effects / n_units
+                p_value = float(np.count_nonzero(np.abs(null_means) >= abs_observed) / n_exact)
+                method = 'exact'
+            else:
+                null_means = np.empty(n_permutations, dtype=float)
+                sign_choices = np.array([1.0, -1.0])
+                for i in range(n_permutations):
+                    signs = rng.choice(sign_choices, size=n_units)
+                    null_means[i] = float(np.mean(signs * effects))
+                ## END for i in range(n_permutations)...
+
+                p_value = (1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (n_permutations + 1)
+                method = 'monte_carlo'
+            return {
+                'p_value': float(p_value),
+                'observed_mean_difference_pbe_minus_laps': observed,
+                'null_mean_differences': null_means,
+                'effect': 'mean_difference_pbe_minus_laps',
+                'sampling_unit': 'session',
+                'n_units': n_units,
+                'exact': bool(use_exact),
+                'method': method,
+                'status': 'Session-level tests treat sessions as exchangeable and ignore within-animal dependence.',
+            }
+
+        def _subfn_period_session_means(df: pd.DataFrame, period_label: str) -> pd.DataFrame:
+            period = df.loc[df[condition_col] == period_label, [value_col, animal_col, session_col]].copy()
+            empty = pd.DataFrame(columns=['animal', 'session', 'n_bins', 'mean'])
+            if period.empty:
+                return empty
+            period[value_col] = pd.to_numeric(period[value_col], errors='raise')
+            period = period.dropna(subset=[value_col, animal_col, session_col])
+            if period.empty:
+                return empty
+            y = period[value_col].to_numpy(dtype=float)
+            if (not np.isfinite(y).all()) or np.any((y < 0.0) | (y > 1.0)):
+                raise ValueError(f'{value_col} must contain finite probabilities in [0, 1].')
+            rows = []
+            for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False):
+                vals = sess[value_col].to_numpy(dtype=float)
+                rows.append({'animal': animal, 'session': session, 'n_bins': int(vals.size), 'mean': float(vals.mean())})
+            ## END for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False)...
+
+            if not rows:
+                return empty
+            return pd.DataFrame(rows)
+
+        def _subfn_pair_period(laps_means: pd.DataFrame, pbe_means: pd.DataFrame, period_label: str) -> Dict[str, Any]:
+            paired_cols = ['animal', 'session', 'n_bins_laps', 'mean_laps', 'n_bins_pbe', 'mean_pbe', 'delta_pbe_minus_laps']
+            if laps_means.empty or pbe_means.empty:
+                paired = pd.DataFrame(columns=paired_cols)
+            else:
+                laps_named = laps_means.rename(columns={'n_bins': 'n_bins_laps', 'mean': 'mean_laps'})
+                pbe_named = pbe_means.rename(columns={'n_bins': 'n_bins_pbe', 'mean': 'mean_pbe'})
+                paired = laps_named.merge(pbe_named, on=['animal', 'session'], how='inner')
+                paired['delta_pbe_minus_laps'] = paired['mean_pbe'].to_numpy(dtype=float) - paired['mean_laps'].to_numpy(dtype=float)
+                paired = paired.loc[:, paired_cols].reset_index(drop=True)
+            n_sessions = int(len(paired))
+            n_animals = int(paired['animal'].nunique()) if n_sessions > 0 else 0
+            if n_sessions > 0:
+                effects = paired['delta_pbe_minus_laps'].to_numpy(dtype=float)
+                permutation_results = _subfn_paired_sign_flip(effects, n_permutations=int(n_permutations), rng=rng)
+                p_value = permutation_results.get('p_value')
+                mean_difference = float(np.mean(effects))
+            else:
+                permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng)
+                p_value = None
+                mean_difference = np.nan
+            return {
+                'comparison': f'Laps {period_label} vs PBEs {period_label}',
+                'sampling_unit': 'session',
+                'p_value_effect': 'mean_difference_pbe_minus_laps',
+                'mean_difference_pbe_minus_laps': mean_difference,
+                'p_value': p_value,
+                'permutation_results': permutation_results,
+                'n_sessions': n_sessions,
+                'n_animals': n_animals,
+                'session_summary': paired,
+            }
+
+        def _subfn_widen_period(paired: pd.DataFrame, suffix: str) -> pd.DataFrame:
+            rename_map = {
+                'n_bins_laps': f'n_bins_laps_{suffix}',
+                'mean_laps': f'mean_laps_{suffix}',
+                'n_bins_pbe': f'n_bins_pbe_{suffix}',
+                'mean_pbe': f'mean_pbe_{suffix}',
+                'delta_pbe_minus_laps': f'delta_pbe_minus_laps_{suffix}',
+            }
+            widened = paired.rename(columns=rename_map)
+            keep_cols = ['animal', 'session', *rename_map.values()]
+            return widened.reindex(columns=keep_cols)
+
+        rng = np.random.default_rng(random_state)
+        laps_pre = _subfn_period_session_means(laps_df, pre_label)
+        laps_post = _subfn_period_session_means(laps_df, post_label)
+        pbe_pre = _subfn_period_session_means(pbe_df, pre_label)
+        pbe_post = _subfn_period_session_means(pbe_df, post_label)
+        pre_result = _subfn_pair_period(laps_pre, pbe_pre, pre_label)
+        post_result = _subfn_pair_period(laps_post, pbe_post, post_label)
+
+        summary_cols = [
+            'animal', 'session',
+            'n_bins_laps_pre', 'mean_laps_pre', 'n_bins_pbe_pre', 'mean_pbe_pre', 'delta_pbe_minus_laps_pre',
+            'n_bins_laps_post', 'mean_laps_post', 'n_bins_pbe_post', 'mean_pbe_post', 'delta_pbe_minus_laps_post',
+        ]
+        pre_wide = _subfn_widen_period(pre_result['session_summary'], 'pre')
+        post_wide = _subfn_widen_period(post_result['session_summary'], 'post')
+        session_summary = pre_wide.merge(post_wide, on=['animal', 'session'], how='outer')
+        session_summary = session_summary.reindex(columns=summary_cols).reset_index(drop=True)
+
+        return {
+            'comparison': f'Laps {pre_label} vs PBEs {pre_label}; Laps {post_label} vs PBEs {post_label}',
+            'sampling_unit': 'session',
+            'value_col': value_col,
+            'session_summary': session_summary,
+            pre_label: pre_result,
+            post_label: post_result,
+        }
+
+
     @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'dip', 'unimodality'], input_requires=[], output_provides=[], uses=['diptest'], used_by=[], creation_date='2026-11-11 13:09', related_items=['compute_mode_ratio', 'plot_four_distribution_hist_ecdf'])
     @classmethod
     def compute_hartigan_dip_test(cls, values, value_col='P_Short', condition_col='pre_post_delta_category',
