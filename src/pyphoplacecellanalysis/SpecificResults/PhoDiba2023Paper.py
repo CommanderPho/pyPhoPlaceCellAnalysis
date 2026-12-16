@@ -4108,7 +4108,7 @@ class PrePostDeltaDistributionComparison:
 
     @function_attributes(short_name=None, tags=['stats', 'P_Short', 'laps', 'pbe', 'session-mean', 'pre-post-delta'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-16 11:05', related_items=['compute_extreme_context_occupancy', 'run'])
     @classmethod
-    def compute_laps_vs_pbe_session_mean_p_short(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name', pre_label='pre-delta', post_label='post-delta', n_permutations: int = 2000, random_state=None) -> Dict[str, Any]:
+    def compute_laps_vs_pbe_session_mean_p_short(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name', pre_label='pre-delta', post_label='post-delta', n_permutations: int = 10000, random_state=None) -> Dict[str, Any]:
         """compute session mean P_Short for Laps pre-delta and compare to PBEs pre-delta
         compute session mean P_Short for Laps post-delta and compare to PBEs post-delta
 
