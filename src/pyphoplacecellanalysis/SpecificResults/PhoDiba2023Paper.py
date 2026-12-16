@@ -4821,6 +4821,11 @@ class PrePostDeltaDistributionComparison:
         pbe_panel_metric_name: Optional[str] = kwargs.pop('pbe_panel_metric_name', None)
         pbe_panel_title_subtitle: Optional[str] = kwargs.pop('pbe_panel_title_subtitle', None)
         fig2_bar_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': str(dpi), 'figure.frameon': False})
+        fig2_bar_style = PhoPublicationFigureHelper.align_to_publication_text_sizes(fig2_bar_style)
+        _sig_label_kwargs: Dict[str, float] = {}
+        if fig2_bar_style.tick_labelsize is not None:
+            _sig_label_kwargs['sig_fontsize'] = float(fig2_bar_style.tick_labelsize)
+            _sig_label_kwargs['ns_fontsize'] = float(fig2_bar_style.tick_labelsize)
         # Fixed figsize inches (FigureS8.SUMMARY_BAR_FIGSIZE_PRESETS) preferred; figsize_scale is legacy fallback only.
         _summary_figsize = kwargs.pop('figsize', None)
         figsize_scale = kwargs.pop('figsize_scale', None)
@@ -4860,7 +4865,7 @@ class PrePostDeltaDistributionComparison:
 
 
         def _subfn_export_standalone_legend(handles, out_path: Path, *, ncol: Optional[int] = None) -> Path:
-            """Write a legend-only SVG beside the summary-bar panel (8 pt labels; box sized to the content)."""
+            """Write a legend-only SVG beside the summary-bar panel (publication inset type; box sized to the content)."""
             from matplotlib.figure import Figure
             from matplotlib.lines import Line2D as _Line2D
             from matplotlib.patches import Patch as _Patch
@@ -4868,11 +4873,11 @@ class PrePostDeltaDistributionComparison:
             if out_path.suffix.lower() != '.svg':
                 out_path = out_path.with_suffix('.svg')
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            _legend_fontsize: float = 8.0
-            _legend_markersize: float = 5.0  # matches 8 pt labels
+            _legend_fontsize: float = float(fig2_bar_style.subtitle_font_size) if (fig2_bar_style.subtitle_font_size is not None) else 8.0
+            _legend_markersize: float = 5.0 * (_legend_fontsize / 8.0)  # marker scales with the label (5 pt at 8 pt type)
             _n_items: int = max(len(handles), 1)
             _ncol: int = int(_n_items if ncol is None else ncol)
-            # ~0.55"/item width and ~0.30" height fit 8 pt labels + frame without excess padding
+            # ~0.55"/item width and ~0.30" height fit inset-size labels + frame without excess padding
             _leg_figsize = (max(1.4, 0.55 * float(_n_items)), 0.30)
             _leg_handles = []
             for h in handles:
@@ -5040,7 +5045,7 @@ class PrePostDeltaDistributionComparison:
                 # _signifiance_bar_offset_kwargs = dict(y_offset_frac=0.04, text_additional_y_offset=0.002)
                 # _signifiance_bar_offset_kwargs = dict(y_offset_frac=0.04, text_additional_y_offset=0.000)
                 _signifiance_bar_offset_kwargs = dict()
-                add_significance_bars(ax, bracket_p, x1=x1, x2=x2, y=bracket_y, color=bracket_color, **_signifiance_bar_offset_kwargs)
+                add_significance_bars(ax, bracket_p, x1=x1, x2=x2, y=bracket_y, color=bracket_color, **_signifiance_bar_offset_kwargs, **_sig_label_kwargs)
             ## END for bi, (x1, x2, bracket_p, bracket_color) in enumerate(panel_sig_brackets)...
             animal_legend = None
             animal_legend_handles = _subfn_animal_legend_handles()
@@ -5285,19 +5290,19 @@ class PrePostDeltaDistributionComparison:
 
                 y_max = float(np.nanmax(np.concatenate(y_values)))
                 if laps_p_value is not None:
-                    add_significance_bars(ax, laps_p_value, x1=0, x2=1, y=y_max)
+                    add_significance_bars(ax, laps_p_value, x1=0, x2=1, y=y_max, **_sig_label_kwargs)
                 if has_pbe_extras:
                     if pbe_p_value is not None:
-                        add_significance_bars(ax, pbe_p_value, x1=(2.0 + float(pbe_split_offsets[0])), x2=(3.0 + float(pbe_split_offsets[0])), y=y_max)
+                        add_significance_bars(ax, pbe_p_value, x1=(2.0 + float(pbe_split_offsets[0])), x2=(3.0 + float(pbe_split_offsets[0])), y=y_max, **_sig_label_kwargs)
                     for ei, series in enumerate(extra_pbe_series):
                         if series.get('p_value') is None:
                             continue
                         off = float(pbe_split_offsets[ei + 1])
                         bracket_y = y_max + (0.10 * (ei + 1) * max(abs(y_max), 1e-12))
-                        add_significance_bars(ax, series['p_value'], x1=(2.0 + off), x2=(3.0 + off), y=bracket_y, color=series['color'])
+                        add_significance_bars(ax, series['p_value'], x1=(2.0 + off), x2=(3.0 + off), y=bracket_y, color=series['color'], **_sig_label_kwargs)
                     ## END for ei, series in enumerate(extra_pbe_series)...
                 elif pbe_p_value is not None:
-                    add_significance_bars(ax, pbe_p_value, x1=2.0, x2=3.0, y=y_max)
+                    add_significance_bars(ax, pbe_p_value, x1=2.0, x2=3.0, y=y_max, **_sig_label_kwargs)
 
                 animal_legend = None
                 animal_legend_handles = _subfn_animal_legend_handles()
@@ -5576,6 +5581,11 @@ class PrePostDeltaDistributionComparison:
         dpi = kwargs.pop('dpi', 220)
         _summary_figsize = kwargs.pop('figsize', None)
         fig2_bar_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': str(dpi), 'figure.frameon': False})
+        fig2_bar_style = PhoPublicationFigureHelper.align_to_publication_text_sizes(fig2_bar_style)
+        _sig_label_kwargs: Dict[str, float] = {}
+        if fig2_bar_style.tick_labelsize is not None:
+            _sig_label_kwargs['sig_fontsize'] = float(fig2_bar_style.tick_labelsize)
+            _sig_label_kwargs['ns_fontsize'] = float(fig2_bar_style.tick_labelsize)
         _decoded_prefix: str = 'Decoded '
         if str(title).startswith(_decoded_prefix):
             title = f"{_decoded_prefix}<weight:bold>{str(title)[len(_decoded_prefix):]}</>"
@@ -5651,9 +5661,9 @@ class PrePostDeltaDistributionComparison:
                     x_pbe_post = bar_x_list[pbe_post_idx[i]]
                     bracket_y = y_max + (0.04 * i * max(abs(y_max), 1e-12))
                     if laps_p is not None:
-                        add_significance_bars(ax, laps_p, x1=x_laps_pre, x2=x_laps_post, y=bracket_y, color=bar_colors[laps_pre_idx[i]], y_offset_frac=0.04, text_additional_y_offset=0.002)
+                        add_significance_bars(ax, laps_p, x1=x_laps_pre, x2=x_laps_post, y=bracket_y, color=bar_colors[laps_pre_idx[i]], y_offset_frac=0.04, text_additional_y_offset=0.002, **_sig_label_kwargs)
                     if pbe_p is not None:
-                        add_significance_bars(ax, pbe_p, x1=x_pbe_pre, x2=x_pbe_post, y=bracket_y, color=bar_colors[pbe_pre_idx[i]], y_offset_frac=0.04, text_additional_y_offset=0.002)
+                        add_significance_bars(ax, pbe_p, x1=x_pbe_pre, x2=x_pbe_post, y=bracket_y, color=bar_colors[pbe_pre_idx[i]], y_offset_frac=0.04, text_additional_y_offset=0.002, **_sig_label_kwargs)
                 ## END for i, tbin in enumerate(ordered_tbins)...
 
                 if save_figure:
@@ -11344,7 +11354,7 @@ def PAPER_FIGURE_figure_1_full(curr_active_pipeline, defer_show=False, save_figu
 # Shows the LxC/SxC metrics and firing rate indicies
 
 @function_attributes(short_name=None, tags=['significance_bars', 'fig2', 'statistics'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-07-29 18:12', related_items=[])
-def add_significance_bars(ax, p_value, x1, x2, y, significance_level:float=0.05, y_offset: Optional[float] = None, text_additional_y_offset: Optional[float] = None, ns_fontsize: float = 10, y_offset_frac: float = 0.08, color: str = 'black'):
+def add_significance_bars(ax, p_value, x1, x2, y, significance_level:float=0.05, y_offset: Optional[float] = None, text_additional_y_offset: Optional[float] = None, ns_fontsize: float = 10, y_offset_frac: float = 0.08, color: str = 'black', sig_fontsize: Optional[float] = None):
     """Add significance bars to a boxplot.
 
     When `y_offset` is None it scales with |y| via `y_offset_frac * |y|`.
@@ -11385,7 +11395,8 @@ def add_significance_bars(ax, p_value, x1, x2, y, significance_level:float=0.05,
     # Bracket top is (y + y_offset). va='center' pins glyph center on that line so *** overlaps the bar (baseline va floated them above).
     label_y: float = float(y + y_offset + text_additional_y_offset)
     if sig_astrisks_str:
-        label_fontsize = ns_fontsize if (sig_astrisks_str == 'N.S.') else 16
+        # Asterisks stay at 16 pt for Figure 2. Summary bars pass `sig_fontsize` (publication tick size).
+        label_fontsize = float(ns_fontsize) if (sig_astrisks_str == 'N.S.') else (16.0 if sig_fontsize is None else float(sig_fontsize))
         _out_ann['label'] = ax.text(((x1 + x2) / 2), label_y, sig_astrisks_str, fontsize=label_fontsize, ha='center', va='center', color=color)
 
     # create_plot may have pinned ylim before overlays; expand top so the bracket/label are not clipped (keep floor at 0)
@@ -15889,6 +15900,7 @@ class PhoPublicationFigureHelper:
         Callers should only fetch the returned style and apply it (`mpl_rc`, `apply_to_axes`, `create_plot_kwargs`).
 
         Defaults are seeded from `artboard3_fig3_style` (Artboard 3.pdf).
+        Summary-bar figures call `align_to_publication_text_sizes` afterward so ticks match `text_sizes_pts` (6.75 pt).
         """
         if not prepare_for_publication:
             return Figure2BarPublicationStyle(prepare_for_publication=False, mpl_rc=cls.rc_context_kwargs(prepare_for_publication=False, **mpl_rc_overrides))
@@ -15935,6 +15947,33 @@ class PhoPublicationFigureHelper:
             bar_linewidth=axes_lw,
             errorbar_linewidth=axes_lw,
         )
+
+
+    @classmethod
+    def align_to_publication_text_sizes(cls, style: Figure2BarPublicationStyle, sizes_pts: Optional[Dict[str, float]] = None) -> Figure2BarPublicationStyle:
+        """Retarget a Fig2 bar style to Figure 4/S3/S8/S9 `text_sizes_pts`.
+
+        Figure 2 keeps the Artboard-3 sizes from `get_figure2_bar_style`. Summary-bar figures call this so
+        tick labels and axis titles use `axes` (6.75 pt), the panel title uses `titles` (9 pt), and
+        subtitles and legends use `insets` (6.75 pt).
+        """
+        if not style.prepare_for_publication:
+            return style
+        src = dict(text_sizes_pts if sizes_pts is None else sizes_pts)
+        tick_fs: float = float(src['axes'])
+        title_fs: float = float(src['titles'])
+        inset_fs: float = float(src['insets'])
+        style.tick_labelsize = tick_fs
+        style.axis_labelsize = tick_fs
+        style.xtick_subgroup_labelsize = tick_fs
+        style.xtick_group_labelsize = tick_fs
+        style.title_font_size = title_fs
+        style.subtitle_font_size = inset_fs
+        style.mpl_rc['xtick.labelsize'] = tick_fs
+        style.mpl_rc['ytick.labelsize'] = tick_fs
+        style.mpl_rc['axes.labelsize'] = tick_fs
+        style.mpl_rc['legend.fontsize'] = inset_fs
+        return style
 
 
     @classmethod

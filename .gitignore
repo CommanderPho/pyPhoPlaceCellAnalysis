@@ -80,3 +80,6 @@ templating/uv_deps_switcher/backups/pyproject.toml.bak
 .specstory/.gitignore
 .specstory/.project.json
 .specstory/cli/config.toml
+
+# uv-deps-switcher
+**/templating/uv_deps_switcher/backups
