@@ -13698,6 +13698,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
     replay_name_widget = non_serialized_field(init=False)
     time_bin_size_widget = non_serialized_field(init=False)
     active_filter_predicate_selector_widget: CheckBoxListWidget = non_serialized_field(init=False)
+    predicate_checkbox_max_rows: Optional[int] = non_serialized_field(default=9) # wrap predicate checkboxes to the next column after this many rows; None or <=0 keeps one column
     active_plot_df_name_selector_widget = non_serialized_field(init=False)
     active_plot_variable_name_widget = non_serialized_field(init=False)
     show_pre_predicate_background_widget = non_serialized_field(init=False)
@@ -14125,7 +14126,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         predicate_keys = list(self.additional_filter_predicates.keys())
         initial_checked = self.initially_is_checked or {}
         options_dict = {k: bool(initial_checked.get(k, False)) for k in predicate_keys}
-        self.active_filter_predicate_selector_widget = CheckBoxListWidget(options_list=options_dict)
+        self.active_filter_predicate_selector_widget = CheckBoxListWidget(options_list=options_dict, max_rows=self.predicate_checkbox_max_rows)
             # description='Filter Predicates:',
             # disabled=False,
         # )
@@ -14477,7 +14478,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
             
         # options_list = list(self.additional_filter_predicates.keys())
         new_options_dict = {k:existing_options_dict.get(k, False) for k in list(self.additional_filter_predicates.keys())} ## use the existing key value if there was one (user's selection), else default to False
-        self.active_filter_predicate_selector_widget = CheckBoxListWidget(options_list=new_options_dict) ## create widget
+        self.active_filter_predicate_selector_widget = CheckBoxListWidget(options_list=new_options_dict, max_rows=self.predicate_checkbox_max_rows) ## create widget
         self.active_filter_predicate_selector_widget.observe(self._on_widget_change, names='value') ## observe changes
 
     @classmethod
@@ -14824,7 +14825,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                 self.time_bin_size_widget, 
                 self.active_filter_predicate_selector_widget,
                 # self.table_widget
-            ], #layout=widgets.Layout(width='100%'),
+            ], layout=widgets.Layout(width='100%', align_items='flex-start'),
             ),
             widgets.HBox([*self.custom_dynamic_filter_widgets_list], #layout=widgets.Layout(width='100%'),
             ),
