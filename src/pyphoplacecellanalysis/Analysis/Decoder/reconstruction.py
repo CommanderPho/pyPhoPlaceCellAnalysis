@@ -291,7 +291,7 @@ class ZhangReconstructionImplementation:
 
     
     @staticmethod
-    def neuropy_bayesian_prob(tau, P_x, F, n, use_flat_computation_mode=True, debug_intermediates_mode=False, debug_print=False, reliability_modifier_mode=None, drop_negative_contributing_terms_mode=False, minimum_rate_eps: float = 1e-12):
+    def neuropy_bayesian_prob(tau, P_x, F, n, use_flat_computation_mode=True, debug_intermediates_mode=False, debug_print=False, reliability_modifier_mode=None, drop_negative_contributing_terms_mode=False, minimum_rate_eps: float = 0.05):
         """ 
             n_i: the number of spikes fired by each cell during the time window of consideration
             use_flat_computation_mode: bool - if True, a more memory efficient accumulating computation is performed that avoids `MemoryError: Unable to allocate 65.4 GiB for an array with shape (3969, 21896, 101) and data type float64` caused by allocating the full `cell_prob` matrix
@@ -2787,7 +2787,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
     ## alternative functions:
     drop_negative_contributing_terms_mode: bool = non_serialized_field(default=False)
     reliability_modifier_mode: ReliabilityDecoderModifierMode = non_serialized_field(default=ReliabilityDecoderModifierMode.IGNORE)
-    minimum_rate_eps: float = non_serialized_field(default=1e-12)
+    minimum_rate_eps: float = non_serialized_field(default=0.05)
 
 
     # Properties _________________________________________________________________________________________________________ #
