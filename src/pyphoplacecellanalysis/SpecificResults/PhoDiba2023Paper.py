@@ -4283,6 +4283,422 @@ class PrePostDeltaDistributionComparison:
         }
 
 
+    @function_attributes(short_name=None, tags=['stats', 'P_Long', 'P_Short', 'laps', 'pbe', 'long-like', 'short-like', 'occupancy', 'pre-post-delta'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-17', related_items=['compute_extreme_context_occupancy', 'compute_laps_vs_pbe_session_mean_p_short', 'plot_fig2_style_summary_four_bar'])
+    @classmethod
+    def compute_pre_long_like_vs_post_short_like_occupancy(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, long_col: str = 'P_Long', short_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category', animal_col: str = 'animal', session_col: str = 'session_name',
+                                                           pre_label: str = 'pre-delta', post_label: str = 'post-delta', threshold: float = 0.9, n_permutations: int = 10000, random_state=None) -> Dict[str, Any]:
+        """For Laps and PBEs separately, compare pre-delta Long-like fraction (`P_Long > threshold`)
+        to post-delta Short-like fraction (`P_Short > threshold`).
+
+        Companion to `compute_extreme_context_occupancy` (which tests the opposite contrast:
+        pre-delta Short-like vs post-delta Long-like using `P_Short`). Here, each period is
+        scored with its matching track posterior column directly:
+            pre-delta Long-like:   `long_col`  > `threshold` (default `P_Long`  > 0.9)
+            post-delta Short-like: `short_col` > `threshold` (default `P_Short` > 0.9)
+        Pass one time-bin size; this method does not split on `time_bin_size`.
+
+        Laps and PBEs are analyzed independently. Within each, a session is included only when
+        it has at least one valid bin in both `pre_label` and `post_label`. The paired effect is:
+            delta_post_short_minus_pre_long = frac_short_like_post - frac_long_like_pre
+        Inference is a two-sided session-level paired sign-flip test (sessions treated as
+        exchangeable; within-animal dependence ignored), exact when `n_sessions <= 20` and
+        `2**n_sessions <= n_permutations`, otherwise Monte Carlo.
+
+        Both `out['laps']` and `out['pbes']` include `mean_pre = frac_long_like_pre`,
+        `mean_post = frac_short_like_post`, and `mean_difference_post_minus_pre` aliases in
+        their `session_summary` for direct use with `plot_fig2_style_summary_four_bar`.
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            out = PrePostDeltaDistributionComparison.compute_pre_long_like_vs_post_short_like_occupancy(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            out['laps']['p_value'], out['pbes']['p_value']
+            PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
+                out['laps'], out['pbes'],
+                ylabel='Session matching-context bin fraction',
+                title='Pre Long-like ($P_{Long} > 0.9$) vs post Short-like ($P_{Short} > 0.9$)',
+            )
+        """
+        if not (0.0 <= threshold < 1.0):
+            raise ValueError('Require 0 <= threshold < 1.')
+        if n_permutations < 1:
+            raise ValueError('n_permutations must be >= 1.')
+        required_cols = [long_col, short_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            missing_cols = set(required_cols).difference(frame.columns)
+            if missing_cols:
+                raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        def _subfn_paired_sign_flip(effects: np.ndarray, n_permutations: int, rng: np.random.Generator) -> Dict[str, Any]:
+            effects = np.asarray(effects, dtype=float)
+            n_units = int(effects.size)
+            if n_units < 1:
+                return {
+                    'p_value': None,
+                    'observed_mean_difference_post_minus_pre': None,
+                    'null_mean_differences': None,
+                    'effect': 'delta_post_short_minus_pre_long',
+                    'sampling_unit': 'session',
+                    'n_units': n_units,
+                    'exact': False,
+                    'method': None,
+                    'status': 'Not testable: no paired sessions with both conditions.',
+                }
+            observed = float(effects.mean())
+            abs_observed = abs(observed)
+            n_exact = 1 << n_units
+            use_exact = (n_units <= 20) and (n_exact <= n_permutations)
+            if use_exact:
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = signs @ effects / n_units
+                p_value = float(np.count_nonzero(np.abs(null_means) >= abs_observed) / n_exact)
+                method = 'exact'
+            else:
+                null_means = np.empty(n_permutations, dtype=float)
+                sign_choices = np.array([1.0, -1.0])
+                for i in range(n_permutations):
+                    signs = rng.choice(sign_choices, size=n_units)
+                    null_means[i] = float(np.mean(signs * effects))
+                ## END for i in range(n_permutations)...
+
+                p_value = (1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (n_permutations + 1)
+                method = 'monte_carlo'
+            return {
+                'p_value': float(p_value),
+                'observed_mean_difference_post_minus_pre': observed,
+                'null_mean_differences': null_means,
+                'effect': 'delta_post_short_minus_pre_long',
+                'sampling_unit': 'session',
+                'n_units': n_units,
+                'exact': bool(use_exact),
+                'method': method,
+                'status': 'Session-level tests treat sessions as exchangeable and ignore within-animal dependence.',
+            }
+
+        def _subfn_period_fraction(df: pd.DataFrame, period_label: str, prob_col: str, count_col: str, frac_col: str, n_col: str) -> pd.DataFrame:
+            empty = pd.DataFrame(columns=['animal', 'session', n_col, count_col, frac_col])
+            period = df.loc[df[condition_col] == period_label, [prob_col, animal_col, session_col]].copy()
+            if period.empty:
+                return empty
+            period[prob_col] = pd.to_numeric(period[prob_col], errors='raise')
+            period = period.dropna(subset=[prob_col, animal_col, session_col])
+            if period.empty:
+                return empty
+            y = period[prob_col].to_numpy(dtype=float)
+            if (not np.isfinite(y).all()) or np.any((y < 0.0) | (y > 1.0)):
+                raise ValueError(f'{prob_col} must contain finite probabilities in [0, 1].')
+            rows = []
+            for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False):
+                vals = sess[prob_col].to_numpy(dtype=float)
+                n_bins = int(vals.size)
+                n_like = int(np.sum(vals > threshold))
+                rows.append({'animal': animal, 'session': session, n_col: n_bins, count_col: n_like, frac_col: float(n_like / n_bins)})
+            ## END for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False)...
+
+            if not rows:
+                return empty
+            return pd.DataFrame(rows)
+
+        def _subfn_analyze_event_type(df: pd.DataFrame, event_label: str) -> Dict[str, Any]:
+            pre_df = _subfn_period_fraction(df, pre_label, long_col, 'n_long_like_pre', 'frac_long_like_pre', 'n_bins_pre')
+            post_df = _subfn_period_fraction(df, post_label, short_col, 'n_short_like_post', 'frac_short_like_post', 'n_bins_post')
+            summary_cols = [
+                'animal', 'session',
+                'n_bins_pre', 'n_bins_post',
+                'n_long_like_pre', 'n_short_like_post',
+                'frac_long_like_pre', 'frac_short_like_post',
+                'delta_post_short_minus_pre_long',
+                'mean_pre', 'mean_post', 'mean_difference_post_minus_pre',
+            ]
+            if pre_df.empty or post_df.empty:
+                session_summary = pd.DataFrame(columns=summary_cols)
+            else:
+                session_summary = pre_df.merge(post_df, on=['animal', 'session'], how='inner')
+                delta = session_summary['frac_short_like_post'].to_numpy(dtype=float) - session_summary['frac_long_like_pre'].to_numpy(dtype=float)
+                session_summary['delta_post_short_minus_pre_long'] = delta
+                # Aliases for plot_fig2_style_summary_four_bar (pre Long-like vs post Short-like)
+                session_summary['mean_pre'] = session_summary['frac_long_like_pre']
+                session_summary['mean_post'] = session_summary['frac_short_like_post']
+                session_summary['mean_difference_post_minus_pre'] = delta
+                session_summary = session_summary.reindex(columns=summary_cols).reset_index(drop=True)
+
+            n_sessions = int(len(session_summary))
+            n_animals = int(session_summary['animal'].nunique()) if n_sessions > 0 else 0
+            if n_sessions > 0:
+                effects = session_summary['delta_post_short_minus_pre_long'].to_numpy(dtype=float)
+                permutation_results = _subfn_paired_sign_flip(effects, n_permutations=int(n_permutations), rng=rng)
+                p_value = permutation_results.get('p_value')
+                mean_pre = float(np.mean(session_summary['frac_long_like_pre'].to_numpy(dtype=float)))
+                mean_post = float(np.mean(session_summary['frac_short_like_post'].to_numpy(dtype=float)))
+                mean_diff = float(np.mean(effects))
+            else:
+                permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng)
+                p_value = None
+                mean_pre = np.nan
+                mean_post = np.nan
+                mean_diff = np.nan
+
+            return {
+                'comparison': f'{event_label}: {pre_label} Long-like ({long_col} > {threshold:g}) vs {post_label} Short-like ({short_col} > {threshold:g})',
+                'sampling_unit': 'session',
+                'p_value_effect': 'delta_post_short_minus_pre_long',
+                'p_value': p_value,
+                'permutation_results': permutation_results,
+                'mean_frac_long_like_pre': mean_pre,
+                'mean_frac_short_like_post': mean_post,
+                'mean_difference_post_minus_pre': mean_diff,
+                'n_animals': n_animals,
+                'n_sessions': n_sessions,
+                'session_summary': session_summary,
+                'long_col': long_col,
+                'short_col': short_col,
+                'threshold': float(threshold),
+                'status': (
+                    f'ok; matching-context bin fraction (pre Long-like={long_col}>{threshold:g}, '
+                    f'post Short-like={short_col}>{threshold:g}). '
+                    'Bar aliases: mean_pre=frac_long_like_pre, mean_post=frac_short_like_post.'
+                ),
+            }
+
+        def _subfn_widen_event_type(summary: pd.DataFrame, suffix: str) -> pd.DataFrame:
+            base_cols = ['n_bins_pre', 'n_bins_post', 'n_long_like_pre', 'n_short_like_post', 'frac_long_like_pre', 'frac_short_like_post', 'delta_post_short_minus_pre_long']
+            rename_map = {col: f'{col}_{suffix}' for col in base_cols}
+            widened = summary.rename(columns=rename_map)
+            return widened.reindex(columns=['animal', 'session', *rename_map.values()])
+
+        rng = np.random.default_rng(random_state)
+        laps_result = _subfn_analyze_event_type(laps_df, 'Laps')
+        pbe_result = _subfn_analyze_event_type(pbe_df, 'PBEs')
+        laps_wide = _subfn_widen_event_type(laps_result['session_summary'], 'laps')
+        pbe_wide = _subfn_widen_event_type(pbe_result['session_summary'], 'pbe')
+        combined_cols = [
+            'animal', 'session',
+            *[c for c in laps_wide.columns if c not in ('animal', 'session')],
+            *[c for c in pbe_wide.columns if c not in ('animal', 'session')],
+        ]
+        session_summary = laps_wide.merge(pbe_wide, on=['animal', 'session'], how='outer').reindex(columns=combined_cols).reset_index(drop=True)
+
+        return {
+            'comparison': f'Laps and PBEs separately: {pre_label} Long-like ({long_col} > {threshold:g}) vs {post_label} Short-like ({short_col} > {threshold:g})',
+            'sampling_unit': 'session',
+            'long_col': long_col,
+            'short_col': short_col,
+            'threshold': float(threshold),
+            'laps': laps_result,
+            'pbes': pbe_result,
+            'session_summary': session_summary,
+            'status': 'ok; companion to compute_extreme_context_occupancy comparing pre-delta Long-like (P_Long) vs post-delta Short-like (P_Short) separately for Laps and PBEs.',
+        }
+
+
+    @function_attributes(short_name=None, tags=['stats', 'plot', 'P_same', 'P_Long', 'P_Short', 'laps', 'pbe', 'session-mean', 'pre-post-delta'], input_requires=[], output_provides=[], uses=['plot_fig2_style_summary_four_bar'], used_by=[], creation_date='2026-12-18', related_items=['compute_pre_long_like_vs_post_short_like_occupancy', 'compute_laps_vs_pbe_session_mean_p_short', 'plot_fig2_style_summary_four_bar'])
+    @classmethod
+    def plot_pre_post_p_same(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, long_col: str = 'P_Long', short_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category', animal_col: str = 'animal', session_col: str = 'session_name',
+                             pre_label: str = 'pre-delta', post_label: str = 'post-delta', n_permutations: int = 10000, random_state=None, should_plot: bool = True, **plot_kwargs) -> Dict[str, Any]:
+        """For Laps and PBEs separately, compute and plot session-mean `P_same` for pre-delta vs post-delta.
+
+        Defines `P_same` as the probability of the currently active track:
+            pre-delta:  `P_same = long_col`  (default `P_Long`)
+            post-delta: `P_same = short_col` (default `P_Short`)
+        Pass one time-bin size; this method does not split on `time_bin_size`.
+
+        Laps and PBEs are analyzed independently. Within each, a session is included only when
+        it has at least one valid bin in both `pre_label` and `post_label`. The paired effect is:
+            delta_post_minus_pre = mean_p_same_post - mean_p_same_pre
+        Inference is a two-sided session-level paired sign-flip test (sessions treated as
+        exchangeable; within-animal dependence ignored), exact when `n_sessions <= 20` and
+        `2**n_sessions <= n_permutations`, otherwise Monte Carlo.
+
+        When `should_plot=True`, renders the four-bar summary via `plot_fig2_style_summary_four_bar`
+        and returns its output under `out['plot_out']` (with `out['fig']` and `out['ax']`).
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            out = PrePostDeltaDistributionComparison.plot_pre_post_p_same(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            out['laps']['p_value'], out['pbes']['p_value']
+        """
+        if n_permutations < 1:
+            raise ValueError('n_permutations must be >= 1.')
+        required_cols = [long_col, short_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            missing_cols = set(required_cols).difference(frame.columns)
+            if missing_cols:
+                raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        def _subfn_paired_sign_flip(effects: np.ndarray, n_permutations: int, rng: np.random.Generator) -> Dict[str, Any]:
+            effects = np.asarray(effects, dtype=float)
+            n_units = int(effects.size)
+            if n_units < 1:
+                return {
+                    'p_value': None,
+                    'observed_mean_difference_post_minus_pre': None,
+                    'null_mean_differences': None,
+                    'effect': 'delta_post_minus_pre',
+                    'sampling_unit': 'session',
+                    'n_units': n_units,
+                    'exact': False,
+                    'method': None,
+                    'status': 'Not testable: no paired sessions with both conditions.',
+                }
+            observed = float(effects.mean())
+            abs_observed = abs(observed)
+            n_exact = 1 << n_units
+            use_exact = (n_units <= 20) and (n_exact <= n_permutations)
+            if use_exact:
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = signs @ effects / n_units
+                p_value = float(np.count_nonzero(np.abs(null_means) >= abs_observed) / n_exact)
+                method = 'exact'
+            else:
+                null_means = np.empty(n_permutations, dtype=float)
+                sign_choices = np.array([1.0, -1.0])
+                for i in range(n_permutations):
+                    signs = rng.choice(sign_choices, size=n_units)
+                    null_means[i] = float(np.mean(signs * effects))
+                ## END for i in range(n_permutations)...
+
+                p_value = (1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (n_permutations + 1)
+                method = 'monte_carlo'
+            return {
+                'p_value': float(p_value),
+                'observed_mean_difference_post_minus_pre': observed,
+                'null_mean_differences': null_means,
+                'effect': 'delta_post_minus_pre',
+                'sampling_unit': 'session',
+                'n_units': n_units,
+                'exact': bool(use_exact),
+                'method': method,
+                'status': 'Session-level tests treat sessions as exchangeable and ignore within-animal dependence.',
+            }
+
+        def _subfn_period_mean(df: pd.DataFrame, period_label: str, prob_col: str, mean_col: str, n_col: str) -> pd.DataFrame:
+            empty = pd.DataFrame(columns=['animal', 'session', n_col, mean_col])
+            period = df.loc[df[condition_col] == period_label, [prob_col, animal_col, session_col]].copy()
+            if period.empty:
+                return empty
+            period[prob_col] = pd.to_numeric(period[prob_col], errors='raise')
+            period = period.dropna(subset=[prob_col, animal_col, session_col])
+            if period.empty:
+                return empty
+            y = period[prob_col].to_numpy(dtype=float)
+            if (not np.isfinite(y).all()) or np.any((y < 0.0) | (y > 1.0)):
+                raise ValueError(f'{prob_col} must contain finite probabilities in [0, 1].')
+            rows = []
+            for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False):
+                vals = sess[prob_col].to_numpy(dtype=float)
+                rows.append({'animal': animal, 'session': session, n_col: int(vals.size), mean_col: float(vals.mean())})
+            ## END for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False)...
+
+            if not rows:
+                return empty
+            return pd.DataFrame(rows)
+
+        def _subfn_analyze_event_type(df: pd.DataFrame, event_label: str) -> Dict[str, Any]:
+            pre_df = _subfn_period_mean(df, pre_label, long_col, 'mean_p_same_pre', 'n_bins_pre')
+            post_df = _subfn_period_mean(df, post_label, short_col, 'mean_p_same_post', 'n_bins_post')
+            summary_cols = [
+                'animal', 'session',
+                'n_bins_pre', 'n_bins_post',
+                'mean_p_same_pre', 'mean_p_same_post',
+                'delta_post_minus_pre',
+                'mean_pre', 'mean_post', 'mean_difference_post_minus_pre',
+            ]
+            if pre_df.empty or post_df.empty:
+                session_summary = pd.DataFrame(columns=summary_cols)
+            else:
+                session_summary = pre_df.merge(post_df, on=['animal', 'session'], how='inner')
+                delta = session_summary['mean_p_same_post'].to_numpy(dtype=float) - session_summary['mean_p_same_pre'].to_numpy(dtype=float)
+                session_summary['delta_post_minus_pre'] = delta
+                # Aliases for plot_fig2_style_summary_four_bar (pre P_same=P_Long vs post P_same=P_Short)
+                session_summary['mean_pre'] = session_summary['mean_p_same_pre']
+                session_summary['mean_post'] = session_summary['mean_p_same_post']
+                session_summary['mean_difference_post_minus_pre'] = delta
+                session_summary = session_summary.reindex(columns=summary_cols).reset_index(drop=True)
+
+            n_sessions = int(len(session_summary))
+            n_animals = int(session_summary['animal'].nunique()) if n_sessions > 0 else 0
+            if n_sessions > 0:
+                effects = session_summary['delta_post_minus_pre'].to_numpy(dtype=float)
+                permutation_results = _subfn_paired_sign_flip(effects, n_permutations=int(n_permutations), rng=rng)
+                p_value = permutation_results.get('p_value')
+                mean_pre = float(np.mean(session_summary['mean_p_same_pre'].to_numpy(dtype=float)))
+                mean_post = float(np.mean(session_summary['mean_p_same_post'].to_numpy(dtype=float)))
+                mean_diff = float(np.mean(effects))
+            else:
+                permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng)
+                p_value = None
+                mean_pre = np.nan
+                mean_post = np.nan
+                mean_diff = np.nan
+
+            return {
+                'comparison': f'{event_label}: {pre_label} P_same ({long_col}) vs {post_label} P_same ({short_col})',
+                'sampling_unit': 'session',
+                'p_value_effect': 'delta_post_minus_pre',
+                'p_value': p_value,
+                'permutation_results': permutation_results,
+                'mean_p_same_pre': mean_pre,
+                'mean_p_same_post': mean_post,
+                'mean_difference_post_minus_pre': mean_diff,
+                'n_animals': n_animals,
+                'n_sessions': n_sessions,
+                'session_summary': session_summary,
+                'long_col': long_col,
+                'short_col': short_col,
+                'status': f'ok; session-mean P_same ({pre_label}={long_col}, {post_label}={short_col}).',
+            }
+
+        def _subfn_widen_event_type(summary: pd.DataFrame, suffix: str) -> pd.DataFrame:
+            base_cols = ['n_bins_pre', 'n_bins_post', 'mean_p_same_pre', 'mean_p_same_post', 'delta_post_minus_pre']
+            rename_map = {col: f'{col}_{suffix}' for col in base_cols}
+            widened = summary.rename(columns=rename_map)
+            return widened.reindex(columns=['animal', 'session', *rename_map.values()])
+
+        rng = np.random.default_rng(random_state)
+        laps_result = _subfn_analyze_event_type(laps_df, 'Laps')
+        pbe_result = _subfn_analyze_event_type(pbe_df, 'PBEs')
+        laps_wide = _subfn_widen_event_type(laps_result['session_summary'], 'laps')
+        pbe_wide = _subfn_widen_event_type(pbe_result['session_summary'], 'pbe')
+        combined_cols = [
+            'animal', 'session',
+            *[c for c in laps_wide.columns if c not in ('animal', 'session')],
+            *[c for c in pbe_wide.columns if c not in ('animal', 'session')],
+        ]
+        session_summary = laps_wide.merge(pbe_wide, on=['animal', 'session'], how='outer').reindex(columns=combined_cols).reset_index(drop=True)
+
+        plot_out = None
+        if should_plot:
+            active_plot_kwargs = dict(plot_kwargs)
+            active_plot_kwargs.setdefault('ylabel', r'Session-mean $P_{\mathrm{same}}$')
+            active_plot_kwargs.setdefault('title', rf'Session-mean $P_{{\mathrm{{same}}}}$ ({pre_label}: {long_col}, {post_label}: {short_col})')
+            plot_out = cls.plot_fig2_style_summary_four_bar(laps_result, pbe_result, **active_plot_kwargs)
+
+        return {
+            'comparison': f'Laps and PBEs separately: {pre_label} P_same ({long_col}) vs {post_label} P_same ({short_col})',
+            'sampling_unit': 'session',
+            'long_col': long_col,
+            'short_col': short_col,
+            'laps': laps_result,
+            'pbes': pbe_result,
+            'session_summary': session_summary,
+            'plot_out': plot_out,
+            'fig': None if (plot_out is None) else plot_out.get('fig'),
+            'ax': None if (plot_out is None) else plot_out.get('ax'),
+            'status': f'ok; session-mean P_same ({pre_label}={long_col}, {post_label}={short_col}) separately for Laps and PBEs.',
+        }
+
+
 
     @function_attributes(short_name=None, tags=['stats', 'P_Short', 'track-identity', 'PBE', 'lap', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['session_summary', 'planned_tests', 'interaction'], uses=[], used_by=[], creation_date='2026-12-16', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_extreme_context_occupancy', 'plot_fig2_style_summary_four_bar'])
     @classmethod
@@ -5644,7 +6060,8 @@ class PrePostDeltaDistributionComparison:
         def _plot_one_panel(group_label: str, summary_df: pd.DataFrame, p_value: Optional[float],
                             panel_fig_name: str, panel_fignum, panel_fig_file_name: str, collector,
                             panel_extra_series: Optional[List[Dict[str, Any]]] = None,
-                            panel_title: Optional[str] = None, panel_metric_name: Optional[str] = None, panel_title_subtitle: Optional[str] = None) -> Dict[str, Any]:
+                            panel_title: Optional[str] = None, panel_metric_name: Optional[str] = None, panel_title_subtitle: Optional[str] = None,
+                            write_standalone_legends: bool = True) -> Dict[str, Any]:
             """One 2-bar (or multi-split) pre/post panel for the separate-figures path."""
             panel_extra_series = list(panel_extra_series or [])
             n_panel_extra: int = len(panel_extra_series)
@@ -5790,7 +6207,7 @@ class PrePostDeltaDistributionComparison:
                     fig.subplots_adjust(bottom=0.28)
             panel_saved_paths, panel_saved_path = _save_panel_figure(fig, panel_fig_file_name)
             panel_legend_paths: List[Path] = []
-            if export_legend_separately and save_figure:
+            if export_legend_separately and save_figure and write_standalone_legends:
                 if animal_legend_handles:
                     _animal_leg_path = _subfn_export_standalone_legend(animal_legend_handles, _subfn_resolve_legend_export_path(panel_fig_file_name, 'animal_legend', panel_saved_paths))
                     panel_legend_paths.append(_animal_leg_path)
@@ -5860,8 +6277,10 @@ class PrePostDeltaDistributionComparison:
             pbe_fignum = None if fignum is None else pbe_fig_file_name
             with fig2_bar_style.rc_context():
                 with FigureCollector(name='fig4_summary_four_bar', base_context=active_context) as collector:
+                    # Animal markers match across the Laps and PBEs panels; write that legend once, with the PBE series legend.
                     laps_panel = _plot_one_panel(group_labels[0], laps_session_summary, laps_p_value, 'fig4_summary_laps_bars', laps_fignum, laps_fig_file_name, collector,
-                                                 panel_title=laps_panel_title, panel_metric_name=laps_panel_metric_name, panel_title_subtitle=laps_panel_title_subtitle)
+                                                 panel_title=laps_panel_title, panel_metric_name=laps_panel_metric_name, panel_title_subtitle=laps_panel_title_subtitle,
+                                                 write_standalone_legends=False)
                     pbe_panel = _plot_one_panel(group_labels[1], pbe_session_summary, pbe_p_value, 'fig4_summary_pbe_bars', pbe_fignum, pbe_fig_file_name, collector,
                                                 panel_extra_series=extra_pbe_series if has_pbe_extras else None,
                                                 panel_title=pbe_panel_title, panel_metric_name=pbe_panel_metric_name, panel_title_subtitle=pbe_panel_title_subtitle)
@@ -7373,6 +7792,7 @@ class FigureS8:
             should_compute_stats: bool = True, enable_add_stats_to_figures: bool = False, debug_print: bool = False, store_debug_values: bool = False,
             color_by_time_bin_size: bool = False, enabled_granularities: Optional[Sequence[str]] = None, enabled_epoch_kinds: Optional[Sequence[str]] = None, overlay_filter_panels: Optional[Sequence[Tuple[str, str]]] = None, legend_groups_to_hide: Optional[List] = None, show_scatter_legend: Optional[bool] = None,
             enable_main_figures: bool = True, pub_fig_size_key: str = 'reduced_width', scatter_title_style: Optional[str] = None,
+            _captured_base_frames: Optional[Dict[str, Any]] = None,
         ):
         """ Performs the main plotting and adds optional stats
 
@@ -7490,6 +7910,12 @@ class FigureS8:
         base_constraint_keys_dict = {'_perTimeBin':  ("is_long_duration", "is_track_body"),
             '_perEpochs': ("is_long_duration", ),
         }
+        # Both epoch kinds are built here, before `enabled_epoch_kinds` skips Laps scatter/stats (Figure S8).
+        # Track-identity summaries read this capture so the Laps control uses the same constraints without a Laps scatter.
+        if _captured_base_frames is not None:
+            _captured_base_frames['base_df_dict_dict'] = base_df_dict_dict
+            _captured_base_frames['base_constraint_keys_dict'] = base_constraint_keys_dict
+            _captured_base_frames['active_filter_constraints'] = active_filter_constraints
 
 
         _out_figs_dict_dict_dict = {}
@@ -7704,7 +8130,353 @@ class FigureS8:
         return _out_figs_dict_dict_dict, _out_paths_dict, _out_stats_tuple
 
 
-    @function_attributes(short_name=None, tags=['main', 'figure', 'output', 'batch'], input_requires=[], output_provides=[], uses=['cls.main', 'PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar'], used_by=[], creation_date='2026-10-28 16:33', related_items=['FigureS8.main'])
+    @classmethod
+    def consume_summary_bar_figure_config(cls, fig_config_dict: Dict) -> Dict[str, Any]:
+        """Pop summary-bar-only keys so they are not forwarded into ``FigureS8.main``.
+
+        Accepted ``summary_bar_primary`` values: ``extreme_occupancy`` (default), ``mean_P_Short``, ``mean_P_opposite``, ``mean_P_same``, ``track_identity``.
+        ``mean_P_opposite`` keeps pre-delta session-mean ``P_Short`` and plots post-delta as ``P_Long = 1 - P_Short``.
+        ``mean_P_same`` plots pre-delta as ``P_Long = 1 - P_Short`` and keeps post-delta as session-mean ``P_Short``.
+        """
+        if 'enable_extreme_occupancy_summary_bars' in fig_config_dict:
+            fig_config_dict.pop('enable_extreme_occupancy_summary_bars')
+            raise ValueError("enable_extreme_occupancy_summary_bars was removed. Set summary_bar_primary to 'extreme_occupancy', 'mean_P_Short', 'mean_P_opposite', 'mean_P_same', or 'track_identity'.")
+        fig_summary_bar_primary: str = str(fig_config_dict.pop('summary_bar_primary', None) or '').strip()
+        if not fig_summary_bar_primary:
+            fig_summary_bar_primary = 'extreme_occupancy'
+        _accepted = ('extreme_occupancy', 'mean_P_Short', 'mean_P_opposite', 'mean_P_same', 'track_identity')
+        if fig_summary_bar_primary not in _accepted:
+            raise ValueError(f'summary_bar_primary must be one of {_accepted}, got {fig_summary_bar_primary!r}')
+        _summary_panel_title_keys = ('laps_panel_title', 'laps_panel_metric_name', 'laps_panel_title_subtitle', 'pbe_panel_title', 'pbe_panel_metric_name', 'pbe_panel_title_subtitle')
+        fig_summary_bar_kwargs: Dict[str, Any] = dict(fig_config_dict.pop('summary_bar_kwargs', None) or {})
+        for _k in _summary_panel_title_keys:
+            if _k in fig_config_dict:
+                fig_summary_bar_kwargs[_k] = fig_config_dict.pop(_k)
+        ## END for _k in _summary_panel_title_keys...
+
+        fig_config_dict.pop('_captured_base_frames', None)
+        return dict(
+            summary_bar_primary=fig_summary_bar_primary,
+            primary_is_extreme=(fig_summary_bar_primary == 'extreme_occupancy'),
+            primary_is_track_identity=(fig_summary_bar_primary == 'track_identity'),
+            primary_is_p_opposite=(fig_summary_bar_primary == 'mean_P_opposite'),
+            primary_is_p_same=(fig_summary_bar_primary == 'mean_P_same'),
+            summary_bar_kwargs=fig_summary_bar_kwargs,
+            extreme_summary_bar_kwargs=dict(fig_config_dict.pop('extreme_summary_bar_kwargs', None) or {}),
+            track_identity_analysis_kwargs=dict(fig_config_dict.pop('track_identity_analysis_kwargs', None) or {}),
+            track_identity_summary_bar_kwargs=dict(fig_config_dict.pop('track_identity_summary_bar_kwargs', None) or {}),
+        )
+
+
+    @classmethod
+    def p_opposite_summary_payload(cls, results, pre_col: str = 'mean_pre', post_col: str = 'mean_post', n_permutations: int = 10000, random_state=0):
+        """Plot payload with post-delta session means as ``P_Long = 1 - P_Short``.
+
+        Pre-delta values stay session-mean ``P_Short``. The y-axis for both is session-mean ``P_opposite``.
+        ``p_value`` is a two-sided session sign-flip of displayed post minus pre, so the bracket matches the bars.
+        """
+        if results is None:
+            return None
+
+        def _subfn_sign_flip_p(effects: np.ndarray) -> Optional[float]:
+            effects = np.asarray(effects, dtype=float)
+            effects = effects[np.isfinite(effects)]
+            n_units = int(effects.size)
+            if n_units < 1:
+                return None
+            observed = float(effects.mean())
+            abs_observed = abs(observed)
+            n_exact = 1 << n_units
+            if (n_units <= 20) and (n_exact <= int(n_permutations)):
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = signs @ effects / n_units
+                return float(np.count_nonzero(np.abs(null_means) >= abs_observed) / n_exact)
+            rng = np.random.default_rng(random_state)
+            null_means = np.empty(int(n_permutations), dtype=float)
+            sign_choices = np.array([1.0, -1.0])
+            for i in range(int(n_permutations)):
+                signs = rng.choice(sign_choices, size=n_units)
+                null_means[i] = float(np.mean(signs * effects))
+            ## END for i in range(int(n_permutations))...
+
+            return float((1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (int(n_permutations) + 1))
+
+        if isinstance(results, pd.DataFrame):
+            summary = results.copy()
+        elif isinstance(results, dict):
+            if ('session_summary' not in results) or (results['session_summary'] is None):
+                raise ValueError('p_opposite_summary_payload requires session_summary.')
+            summary = results['session_summary'].copy()
+        else:
+            raise TypeError(f'p_opposite_summary_payload expected a run() dict or session_summary DataFrame, got {type(results)!r}.')
+        if (pre_col not in summary.columns) or (post_col not in summary.columns):
+            raise ValueError(f'p_opposite_summary_payload session_summary is missing {pre_col!r} or {post_col!r}.')
+        summary[post_col] = 1.0 - summary[post_col].to_numpy(dtype=float) # P_Long
+        if 'mean_difference_post_minus_pre' in summary.columns:
+            summary['mean_difference_post_minus_pre'] = summary[post_col].to_numpy(dtype=float) - summary[pre_col].to_numpy(dtype=float)
+        effects = summary[post_col].to_numpy(dtype=float) - summary[pre_col].to_numpy(dtype=float)
+        return {
+            'session_summary': summary,
+            'p_value': _subfn_sign_flip_p(effects),
+            'value': 'P_opposite',
+        }
+
+
+    @classmethod
+    def p_same_summary_payload(cls, results, pre_col: str = 'mean_pre', post_col: str = 'mean_post', n_permutations: int = 10000, random_state=0):
+        """Plot payload with pre-delta session means as ``P_Long = 1 - P_Short``.
+
+        Post-delta values stay session-mean ``P_Short``. The y-axis for both is session-mean ``P_same``.
+        ``p_value`` is a two-sided session sign-flip of displayed post minus pre, so the bracket matches the bars.
+        """
+        if results is None:
+            return None
+
+        def _subfn_sign_flip_p(effects: np.ndarray) -> Optional[float]:
+            effects = np.asarray(effects, dtype=float)
+            effects = effects[np.isfinite(effects)]
+            n_units = int(effects.size)
+            if n_units < 1:
+                return None
+            observed = float(effects.mean())
+            abs_observed = abs(observed)
+            n_exact = 1 << n_units
+            if (n_units <= 20) and (n_exact <= int(n_permutations)):
+                sign_bits = ((np.arange(n_exact, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                signs = 1.0 - 2.0 * sign_bits.astype(float)
+                null_means = signs @ effects / n_units
+                return float(np.count_nonzero(np.abs(null_means) >= abs_observed) / n_exact)
+            rng = np.random.default_rng(random_state)
+            null_means = np.empty(int(n_permutations), dtype=float)
+            sign_choices = np.array([1.0, -1.0])
+            for i in range(int(n_permutations)):
+                signs = rng.choice(sign_choices, size=n_units)
+                null_means[i] = float(np.mean(signs * effects))
+            ## END for i in range(int(n_permutations))...
+
+            return float((1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (int(n_permutations) + 1))
+
+        if isinstance(results, pd.DataFrame):
+            summary = results.copy()
+        elif isinstance(results, dict):
+            if ('session_summary' not in results) or (results['session_summary'] is None):
+                raise ValueError('p_same_summary_payload requires session_summary.')
+            summary = results['session_summary'].copy()
+        else:
+            raise TypeError(f'p_same_summary_payload expected a run() dict or session_summary DataFrame, got {type(results)!r}.')
+        if (pre_col not in summary.columns) or (post_col not in summary.columns):
+            raise ValueError(f'p_same_summary_payload session_summary is missing {pre_col!r} or {post_col!r}.')
+        summary[pre_col] = 1.0 - summary[pre_col].to_numpy(dtype=float) # P_Long
+        if 'mean_difference_post_minus_pre' in summary.columns:
+            summary['mean_difference_post_minus_pre'] = summary[post_col].to_numpy(dtype=float) - summary[pre_col].to_numpy(dtype=float)
+        effects = summary[post_col].to_numpy(dtype=float) - summary[pre_col].to_numpy(dtype=float)
+        return {
+            'session_summary': summary,
+            'p_value': _subfn_sign_flip_p(effects),
+            'value': 'P_same',
+        }
+
+
+    @classmethod
+    def _filter_track_identity_analysis_kwargs(cls, analysis_kwargs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Keep only parameters ``compute_track_identity_transition_analysis`` accepts."""
+        import inspect
+        raw: Dict[str, Any] = dict(analysis_kwargs or {})
+        params = inspect.signature(PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis).parameters
+        allowed = {name for name in params.keys() if name not in ('cls', 'laps_df', 'pbe_df')}
+        unknown = sorted(set(raw).difference(allowed))
+        if unknown:
+            raise TypeError(f'track_identity_analysis_kwargs has unsupported keys {unknown}. Supported: {sorted(allowed)}')
+        return raw
+
+
+
+    @classmethod
+    def _track_identity_plot_payload(cls, analysis: Dict[str, Any]) -> Dict[str, Any]:
+        """Session-summary payload for the four-bar plot, without within-series pre/post brackets.
+
+        Planned contrasts stay on the full analysis dict. The four-bar brackets are a different test.
+        """
+        payload: Dict[str, Any] = dict(analysis)
+        payload.pop('p_value', None)
+        payload.pop('p_value_session_sensitivity', None)
+        return payload
+
+
+
+    @classmethod
+    def _apply_figure_constraint_keys(cls, df: pd.DataFrame, constraint_keys: Sequence[str], additional_filter_predicates: Dict) -> pd.DataFrame:
+        """Apply the same row masks ``FigureS8.main`` uses after ``constrain_df_cols`` (no scatter)."""
+        active: pd.DataFrame = df
+        for constraint_key in constraint_keys:
+            if constraint_key not in additional_filter_predicates:
+                raise KeyError(f'constraint {constraint_key!r} is not in additional_filter_predicates keys: {list(additional_filter_predicates.keys())}')
+            mask_arr = np.asarray(additional_filter_predicates[constraint_key](active)).astype(bool)
+            if mask_arr.shape[0] != len(active):
+                raise ValueError(f'constraint {constraint_key!r} returned {mask_arr.shape[0]} values for {len(active)} rows')
+            active = active.iloc[np.flatnonzero(mask_arr)].copy()
+        ## END for constraint_key in constraint_keys...
+
+        return active
+
+
+    @classmethod
+    def _final_per_time_bin_track_identity_frames(cls, captured_base_frames: Dict[str, Any], additional_filter_predicates: Dict) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Final `_perTimeBin` Laps and PBEs frames from a ``FigureS8.main`` capture.
+
+        ``enabled_epoch_kinds`` does not apply here: Laps are the track-identity control even when scatters are PBEs-only.
+        """
+        base_df_dict_dict = captured_base_frames['base_df_dict_dict']
+        constraint_keys = captured_base_frames['base_constraint_keys_dict']['_perTimeBin']
+        per_time_bin = base_df_dict_dict['_perTimeBin']
+        laps_df = cls._apply_figure_constraint_keys(per_time_bin['Laps'], constraint_keys, additional_filter_predicates)
+        pbe_df = cls._apply_figure_constraint_keys(per_time_bin['PBEs'], constraint_keys, additional_filter_predicates)
+        return laps_df, pbe_df
+
+
+
+    @function_attributes(short_name=None, tags=['stats', 'track-identity', 'figure', 'summary'], input_requires=[], output_provides=['track_identity_results'], uses=['PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis'], used_by=['FigureS8.main_all_figs'], creation_date='2026-12-16', related_items=['compute_track_identity_transition_analysis', 'plot_fig2_style_summary_four_bar'])
+    @classmethod
+    def compute_track_identity_summary_groups(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, *,
+                                              overlay_filter_panels: Optional[Sequence[Tuple[Any, Optional[str]]]] = None, additional_filter_predicates: Optional[Dict] = None,
+                                              analysis_kwargs: Optional[Dict[str, Any]] = None, split_by_column: Optional[str] = None, color_by_time_bin_size: bool = False) -> Dict[str, Any]:
+        """Run track-identity transition analysis per summary group, including overlay PBE populations.
+
+        Laps are always the control. PBE-only overlay predicates do not filter Laps. Predicates that apply to both
+        event types (for example ``is_not_novel_exposure``) filter both frames in that overlay's analysis.
+        Different ``time_bin_size`` values are never pooled. Incomplete groups are returned with ``skipped=True``.
+        """
+        filtered_kwargs: Dict[str, Any] = cls._filter_track_identity_analysis_kwargs(analysis_kwargs)
+        predicates: Dict = dict(additional_filter_predicates or {})
+
+        def _subfn_unique_values(frames: Sequence[pd.DataFrame], column: str) -> List[str]:
+            seen: List[str] = []
+            for frame in frames:
+                if column not in frame.columns:
+                    continue
+                for raw_value in frame[column].dropna().tolist():
+                    key = str(raw_value)
+                    if key not in seen:
+                        seen.append(key)
+                ## END for raw_value in frame[column].dropna().tolist()...
+            ## END for frame in frames...
+            return cls._sorted_split_values(seen, split_by_column=column)
+
+        def _subfn_take(frame: pd.DataFrame, column: str, value: str) -> pd.DataFrame:
+            if column not in frame.columns:
+                return frame.iloc[0:0].copy()
+            return frame.loc[frame[column].astype(str) == str(value)].copy()
+
+        def _subfn_filter(frame: pd.DataFrame, pred_key: str) -> Optional[pd.DataFrame]:
+            if pred_key not in predicates:
+                return None
+            mask_arr = np.asarray(predicates[pred_key](frame)).astype(bool)
+            if mask_arr.shape[0] != len(frame):
+                raise ValueError(f'predicate {pred_key!r} returned {mask_arr.shape[0]} values for {len(frame)} rows')
+            return frame.iloc[np.flatnonzero(mask_arr)].copy()
+
+        def _subfn_run(laps_part: pd.DataFrame, pbe_part: pd.DataFrame) -> Dict[str, Any]:
+            try:
+                return PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis(laps_part, pbe_part, **filtered_kwargs)
+            except (TypeError, ValueError, KeyError) as exc:
+                print(f'WARN: track-identity analysis skipped: {exc}')
+                return {'skipped': True, 'status': str(exc)}
+
+        frames = (laps_df, pbe_df)
+        time_bin_values: List[str] = _subfn_unique_values(frames, 'time_bin_size') if any(('time_bin_size' in frame.columns) for frame in frames) else []
+        multiple_time_bins: bool = len(time_bin_values) > 1
+        if multiple_time_bins and (not color_by_time_bin_size):
+            print('WARN: track-identity summary found multiple time_bin_size values with color_by_time_bin_size=False; analyzing each time bin separately.')
+        split_groups_by_column: bool = bool(split_by_column) and (split_by_column != 'time_bin_size') and any((split_by_column in frame.columns) for frame in frames)
+        if split_by_column and (not split_groups_by_column) and (split_by_column != 'time_bin_size'):
+            print(f'WARN: track-identity split_by_column={split_by_column!r} is not on the time-bin frames; using a pooled group.')
+        split_by_time_bin: bool = bool(color_by_time_bin_size or multiple_time_bins) and (len(time_bin_values) > 1)
+        if split_groups_by_column and split_by_time_bin:
+            grouping = 'split_and_time_bin_size'
+        elif split_by_time_bin:
+            grouping = 'time_bin_size'
+        elif split_groups_by_column:
+            grouping = str(split_by_column)
+        else:
+            grouping = 'pooled'
+
+        group_frames: List[Tuple[str, pd.DataFrame, pd.DataFrame]] = []
+        if grouping == 'pooled':
+            group_frames.append(('all', laps_df, pbe_df))
+        elif grouping == str(split_by_column):
+            for split_value in _subfn_unique_values(frames, str(split_by_column)):
+                group_frames.append((split_value, _subfn_take(laps_df, str(split_by_column), split_value), _subfn_take(pbe_df, str(split_by_column), split_value)))
+            ## END for split_value in _subfn_unique_values(frames, str(split_by_column))...
+        elif grouping == 'time_bin_size':
+            for time_bin_value in time_bin_values:
+                group_frames.append((time_bin_value, _subfn_take(laps_df, 'time_bin_size', time_bin_value), _subfn_take(pbe_df, 'time_bin_size', time_bin_value)))
+            ## END for time_bin_value in time_bin_values...
+        else:
+            for split_value in _subfn_unique_values(frames, str(split_by_column)):
+                laps_split = _subfn_take(laps_df, str(split_by_column), split_value)
+                pbe_split = _subfn_take(pbe_df, str(split_by_column), split_value)
+                for time_bin_value in _subfn_unique_values((laps_split, pbe_split), 'time_bin_size'):
+                    group_key = f'{split_value}__{time_bin_value}'
+                    group_frames.append((group_key, _subfn_take(laps_split, 'time_bin_size', time_bin_value), _subfn_take(pbe_split, 'time_bin_size', time_bin_value)))
+                ## END for time_bin_value in _subfn_unique_values((laps_split, pbe_split), 'time_bin_size')...
+            ## END for split_value in _subfn_unique_values(frames, str(split_by_column))...
+
+        groups: Dict[str, Any] = {}
+        for group_name, laps_part, pbe_part in group_frames:
+            analysis = _subfn_run(laps_part, pbe_part)
+            overlay_analyses: Dict[str, Any] = {}
+            overlay_plot_series: List[Dict[str, Any]] = []
+            seen_predicates: Set[str] = set()
+            for series_i, panel_spec in enumerate(list(overlay_filter_panels or [])):
+                if (panel_spec is None) or (len(panel_spec) < 2) or (panel_spec[1] is None):
+                    continue
+                panel_id, pred_key_raw = panel_spec[0], panel_spec[1]
+                pred_key = str(pred_key_raw)
+                if pred_key in seen_predicates:
+                    continue
+                seen_predicates.add(pred_key)
+                try:
+                    pbe_overlay = _subfn_filter(pbe_part, pred_key)
+                except (TypeError, ValueError, KeyError) as exc:
+                    print(f'WARN: track-identity overlay {pred_key!r} skipped for {group_name!r}: {exc}')
+                    overlay_analyses[pred_key] = {'skipped': True, 'status': str(exc)}
+                    continue
+                if pbe_overlay is None:
+                    print(f'WARN: track-identity overlay predicate {pred_key!r} is not in additional_filter_predicates')
+                    continue
+                pbe_only: bool = pred_key in cls.PBE_ONLY_OVERLAY_FILTER_PREDICATES
+                if pbe_only:
+                    laps_overlay = laps_part
+                else:
+                    try:
+                        laps_overlay = _subfn_filter(laps_part, pred_key)
+                    except (TypeError, ValueError, KeyError) as exc:
+                        print(f'WARN: track-identity overlay {pred_key!r} skipped for {group_name!r}: {exc}')
+                        overlay_analyses[pred_key] = {'skipped': True, 'status': str(exc)}
+                        continue
+                    if laps_overlay is None:
+                        laps_overlay = laps_part
+                overlay_result = _subfn_run(laps_overlay, pbe_overlay)
+                overlay_analyses[pred_key] = overlay_result
+                if overlay_result.get('skipped'):
+                    continue
+                overlay_plot_series.append(dict(
+                    results=cls._track_identity_plot_payload(overlay_result['pbes']),
+                    predicate_key=pred_key,
+                    label=cls.filter_predicate_display_label(pred_key),
+                    color=cls.overlay_filter_passing_color(pred_key, series_index=int(series_i)),
+                    panel_id=panel_id,
+                ))
+            ## END for series_i, panel_spec in enumerate(list(overlay_filter_panels or []))...
+            groups[group_name] = dict(analysis=analysis, overlay_analyses=overlay_analyses, overlay_plot_series=overlay_plot_series)
+        ## END for group_name, laps_part, pbe_part in group_frames...
+
+        return {'grouping': grouping, 'group_order': [name for name, _laps, _pbes in group_frames], 'groups': groups}
+
+
+
+    @function_attributes(short_name=None, tags=['main', 'figure', 'output', 'batch'], input_requires=[], output_provides=[], uses=['cls.main', 'PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar', 'PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis'], used_by=[], creation_date='2026-10-28 16:33', related_items=['FigureS8.main'])
     @classmethod
     def main_all_figs(cls, df_filter, plotly_helpers: PlotlyHelpers, additional_filter_predicates: Dict,
                       earliest_delta_aligned_t_start: Optional[float] = None, latest_delta_aligned_t_end: Optional[float] = None,
@@ -7728,14 +8500,20 @@ class FigureS8:
         Figure S3 uses `color_by_time_bin_size=True` with multi-value `time_bin_size` constraints (overridable). S3 scatter panels hide the time-bin legend by default; pass `show_scatter_legend=True` in the Figure S3 config to show it.
         Figure S4 overlays non-novel sessions (`is_not_novel_exposure` / `~is_novel_exposure`) on Laps+PBEs scatters.
         `enable_main_figures=False` skips main scatter build/export but still computes stats and summary bars (faster iteration).
-        Summary bars always export both metrics when ``should_compute_stats``:
+        Summary bars always export both legacy metrics when ``should_compute_stats``:
             - extreme Short-like/Long-like via ``compute_extreme_context_occupancy`` (pre ``P_Short>0.9`` vs post ``P_Short<0.1``)
             - session-mean ``P_Short`` from ``run()``
         Default primacy is extreme: stored as ``fig_summary`` with the usual ``*_SummaryStats_*`` stems (VectorCraft-compatible).
         Session-mean is secondary: ``fig_summary_mean_P_Short`` with ``mean_P_Short_*`` stems.
         Escape hatch: per-figure ``summary_bar_primary='mean_P_Short'`` restores mean primacy (extreme → ``fig_summary_extreme`` / ``extreme_*`` stems).
-        Legacy ``enable_extreme_occupancy_summary_bars=False`` (when ``summary_bar_primary`` is omitted) also selects mean primacy.
+        ``summary_bar_primary='mean_P_opposite'`` uses the same session means, with post-delta bars as ``P_Long = 1 - P_Short`` and ylabel ``Session-mean P_opposite``. That export is ``fig_summary`` / ``fig_summary_mean_P_opposite``; extreme and raw mean stay on their secondary stems.
+        ``summary_bar_primary='mean_P_same'`` uses the same session means, with pre-delta bars as ``P_Long = 1 - P_Short`` and post-delta bars as ``P_Short`` (ylabel ``Session-mean P_same``). That export is ``fig_summary`` / ``fig_summary_mean_P_same``; extreme and raw mean stay on their secondary stems.
         When extreme is primary, ``fig_summary_extreme`` aliases ``fig_summary``. Overlay filter series (S8a–c) use the same metric as their parent export.
+        ``summary_bar_primary='track_identity'`` adds a third metric: the per-session fraction of short-like decoded time bins
+        (``P_Short > 0.5``; exact ties stay unclassified). ``fig_summary`` and ``fig_summary_track_identity`` both hold that figure;
+        filenames contain ``track_identity``. Extreme and mean exports stay on their secondary stems. Full inference
+        (planned tests, interaction, equivalence, entropy) is ``track_identity_results``. Figure S8 scatters stay PBEs-only;
+        the track-identity summary still uses same-constraint Laps time bins as the control.
         """
         if earliest_delta_aligned_t_start is not None:
             plotly_helpers.earliest_delta_aligned_t_start = earliest_delta_aligned_t_start
@@ -7820,27 +8598,18 @@ class FigureS8:
                 fig_overlay_filter_panels = fig_config_dict.get('overlay_filter_panels', None)
                 fig_enabled_epoch_kinds = fig_config_dict.get('enabled_epoch_kinds', None)
                 fig_enable_main_figures: bool = bool(fig_config_dict.pop('enable_main_figures', enable_main_figures))
-                ## Summary-bar primacy: extreme occupancy (default) vs session-mean P_Short
-                _legacy_enable_extreme = fig_config_dict.pop('enable_extreme_occupancy_summary_bars', None)
-                fig_summary_bar_primary: str = str(fig_config_dict.pop('summary_bar_primary', None) or '').strip()
-                if not fig_summary_bar_primary:
-                    # Legacy: enable_extreme_occupancy_summary_bars=False → mean primary when new key absent
-                    if _legacy_enable_extreme is False:
-                        fig_summary_bar_primary = 'mean_P_Short'
-                    else:
-                        fig_summary_bar_primary = 'extreme_occupancy'
-                if fig_summary_bar_primary not in ('extreme_occupancy', 'mean_P_Short'):
-                    raise ValueError(f'summary_bar_primary must be "extreme_occupancy" or "mean_P_Short", got {fig_summary_bar_primary!r}')
-                fig_primary_is_extreme: bool = (fig_summary_bar_primary == 'extreme_occupancy')
-                # Summary-bar title overrides (Figure 4a/b) — apply to mean-P_Short export; pop before **fig_config_dict → main()
-                _summary_panel_title_keys = ('laps_panel_title', 'laps_panel_metric_name', 'laps_panel_title_subtitle', 'pbe_panel_title', 'pbe_panel_metric_name', 'pbe_panel_title_subtitle')
-                fig_summary_bar_kwargs: Dict[str, Any] = dict(fig_config_dict.pop('summary_bar_kwargs', None) or {})
-                for _k in _summary_panel_title_keys:
-                    if _k in fig_config_dict:
-                        fig_summary_bar_kwargs[_k] = fig_config_dict.pop(_k)
-                ## END for _k in _summary_panel_title_keys...
-                # Extreme-occupancy four-bar overrides (title / title_x / panel titles). Does not affect mean-P_Short bars.
-                fig_extreme_summary_bar_kwargs: Dict[str, Any] = dict(fig_config_dict.pop('extreme_summary_bar_kwargs', None) or {})
+                ## Summary-bar primacy: extreme occupancy (default), session-mean P_Short, session-mean P_opposite, or track-identity fraction.
+                # Pops summary-only keys before **fig_config_dict is forwarded into FigureS8.main().
+                _summary_cfg: Dict[str, Any] = cls.consume_summary_bar_figure_config(fig_config_dict)
+                fig_summary_bar_primary: str = _summary_cfg['summary_bar_primary']
+                fig_primary_is_extreme: bool = bool(_summary_cfg['primary_is_extreme'])
+                fig_primary_is_track_identity: bool = bool(_summary_cfg['primary_is_track_identity'])
+                fig_primary_is_p_opposite: bool = bool(_summary_cfg['primary_is_p_opposite'])
+                fig_primary_is_p_same: bool = bool(_summary_cfg['primary_is_p_same'])
+                fig_summary_bar_kwargs: Dict[str, Any] = _summary_cfg['summary_bar_kwargs']
+                fig_extreme_summary_bar_kwargs: Dict[str, Any] = _summary_cfg['extreme_summary_bar_kwargs']
+                fig_track_identity_analysis_kwargs: Dict[str, Any] = _summary_cfg['track_identity_analysis_kwargs']
+                fig_track_identity_summary_bar_kwargs: Dict[str, Any] = _summary_cfg['track_identity_summary_bar_kwargs']
                 # full_width: S3/S4/S8 (separate combined summary); reduced_width: Figure 4 / S9 (summary side-by-side).
                 fig_pub_fig_size_key: str = cls.resolve_pub_fig_size_key(fig_config_dict.pop('pub_fig_size_key', None), fig_name=fig_name)
                 fig_include_laps: bool = (fig_enabled_epoch_kinds is None) or ('Laps' in fig_enabled_epoch_kinds)
@@ -7851,10 +8620,12 @@ class FigureS8:
                 try:
                     if fig_legend_groups_to_hide is not None:
                         plotly_helpers.legend_groups_to_hide = fig_legend_groups_to_hide
+                    _captured_base_frames: Optional[Dict[str, Any]] = {} if (fig_primary_is_track_identity and fig_should_compute_stats) else None
                     _out = cls.main(df_filter=df_filter, plotly_helpers=plotly_helpers, additional_filter_predicates=additional_filter_predicates, figures_parent_folder=figures_parent_folder,
                                     should_concatenate_figures=should_concatenate_figures, split_by_column=split_by_column,
                                     should_compute_stats=fig_should_compute_stats, enable_add_stats_to_figures=fig_enable_add_stats_to_figures, store_debug_values=store_debug_values,
                                     legend_groups_to_hide=fig_legend_groups_to_hide, enable_main_figures=fig_enable_main_figures, pub_fig_size_key=fig_pub_fig_size_key,
+                                    _captured_base_frames=_captured_base_frames,
                                     **{**kwargs, **fig_config_dict},
                     )
                 finally:
@@ -8057,9 +8828,16 @@ class FigureS8:
                                 pdf_paths.append(a_path)
                         ## END for a_path in (plot_out.get('saved_paths') or [])...
 
-                    def _subfn_plot_mean_four_bar_summaries(*, is_primary: bool) -> Dict[str, Any]:
-                        """Session-mean P_Short four-bar export. Primary uses Laps/PBEs/all stems; secondary uses mean_P_Short_*."""
-                        kind_prefix: str = '' if is_primary else 'mean_P_Short_'
+                    def _subfn_plot_mean_four_bar_summaries(*, is_primary: bool, as_p_opposite: bool = False, as_p_same: bool = False) -> Dict[str, Any]:
+                        """Session-mean four-bar export. Primary uses Laps/PBEs/all stems; secondary uses mean_P_Short_*, mean_P_opposite_*, or mean_P_same_*."""
+                        if as_p_opposite and as_p_same:
+                            raise ValueError('Cannot set both as_p_opposite=True and as_p_same=True.')
+                        if as_p_opposite:
+                            kind_prefix: str = '' if is_primary else 'mean_P_opposite_'
+                        elif as_p_same:
+                            kind_prefix = '' if is_primary else 'mean_P_same_'
+                        else:
+                            kind_prefix = '' if is_primary else 'mean_P_Short_'
                         out_dict: Dict[str, Any] = {}
                         for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs:
                             kind_token: str = 'all' if ((laps_key is not None) and (pbes_key is not None)) else ('PBEs' if pbes_key is not None else 'Laps')
@@ -8080,15 +8858,51 @@ class FigureS8:
                             # Mean-oriented panel titles (notebook / figures_config_dict overrides)
                             if fig_summary_bar_kwargs:
                                 plot_kwargs.update(fig_summary_bar_kwargs)
-                            elif fig_name == 'Figure 4':
+                            elif (fig_name == 'Figure 4') and (not as_p_opposite) and (not as_p_same):
                                 plot_kwargs.setdefault('laps_panel_title', r'Laps $P_{Short}$')
                                 plot_kwargs.setdefault('laps_panel_metric_name', '')
                                 plot_kwargs.setdefault('laps_panel_title_subtitle', '')
                                 plot_kwargs.setdefault('pbe_panel_title', r'PBEs $P_{Short}$')
                                 plot_kwargs.setdefault('pbe_panel_metric_name', '')
                                 plot_kwargs.setdefault('pbe_panel_title_subtitle', '')
+                            if as_p_opposite:
+                                plot_kwargs.setdefault('ylabel', 'Session-mean P_opposite')
+                                plot_kwargs.setdefault('title', r'Session-mean $P_{\mathrm{opposite}}$')
+                                plot_kwargs.setdefault('laps_panel_title', None)
+                                plot_kwargs.setdefault('laps_panel_metric_name', '')
+                                plot_kwargs.setdefault('laps_panel_title_subtitle', '')
+                                plot_kwargs.setdefault('pbe_panel_title', None)
+                                plot_kwargs.setdefault('pbe_panel_metric_name', '')
+                                plot_kwargs.setdefault('pbe_panel_title_subtitle', '')
+                            elif as_p_same:
+                                plot_kwargs.setdefault('ylabel', r'Session-mean $P_{\mathrm{same}}$')
+                                plot_kwargs.setdefault('title', r'Session-mean $P_{\mathrm{same}}$')
+                                # Reduced-width panels (Figure 4, 1.35 in) clip a rotated ylabel drawn left of the default margin.
+                                _p_same_figsize = plot_kwargs.get('figsize')
+                                if (_p_same_figsize is not None) and (float(_p_same_figsize[0]) <= 1.6):
+                                    plot_kwargs.setdefault('left_margin', 0.34)
+                                    plot_kwargs.setdefault('title_x', 0.02)
+                                plot_kwargs.setdefault('laps_panel_title', None)
+                                plot_kwargs.setdefault('laps_panel_metric_name', '')
+                                plot_kwargs.setdefault('laps_panel_title_subtitle', '')
+                                plot_kwargs.setdefault('pbe_panel_title', None)
+                                plot_kwargs.setdefault('pbe_panel_metric_name', '')
+                                plot_kwargs.setdefault('pbe_panel_title_subtitle', '')
                             if group_name is not None:
-                                plot_kwargs['title'] = f'Decoded $P_{{Short}}$ | {group_name}'
+                                _group_title = 'Session-mean P_opposite' if as_p_opposite else ('Session-mean P_same' if as_p_same else 'Decoded $P_{Short}$')
+                                if 'title' not in fig_summary_bar_kwargs:
+                                    plot_kwargs['title'] = f'{_group_title} | {group_name}'
+                            if not is_primary:
+                                # Same animal markers and overlay series as the primary summary; do not write another legend pair.
+                                plot_kwargs['export_legend_separately'] = False
+                            laps_plot_results = None if laps_key is None else pre_post_delta_stats_results_dict[laps_key]
+                            pbes_plot_results = None if pbes_key is None else pre_post_delta_stats_results_dict[pbes_key]
+                            if as_p_opposite:
+                                laps_plot_results = cls.p_opposite_summary_payload(laps_plot_results)
+                                pbes_plot_results = cls.p_opposite_summary_payload(pbes_plot_results)
+                            elif as_p_same:
+                                laps_plot_results = cls.p_same_summary_payload(laps_plot_results)
+                                pbes_plot_results = cls.p_same_summary_payload(pbes_plot_results)
                             pbe_extra_filter_series: Optional[List[Dict[str, Any]]] = None
                             if overlay_series_specs:
                                 pbe_extra_filter_series = []
@@ -8096,8 +8910,13 @@ class FigureS8:
                                     _rk = _spec['results_key']
                                     if _rk not in pre_post_delta_stats_results_dict:
                                         continue
+                                    _overlay_results = pre_post_delta_stats_results_dict[_rk]
+                                    if as_p_opposite:
+                                        _overlay_results = cls.p_opposite_summary_payload(_overlay_results)
+                                    elif as_p_same:
+                                        _overlay_results = cls.p_same_summary_payload(_overlay_results)
                                     pbe_extra_filter_series.append(dict(
-                                        results=pre_post_delta_stats_results_dict[_rk],
+                                        results=_overlay_results,
                                         predicate_key=_spec['predicate_key'],
                                         label=_spec['label'],
                                         color=_spec['color'],
@@ -8106,8 +8925,8 @@ class FigureS8:
                                 if len(pbe_extra_filter_series) < 1:
                                     pbe_extra_filter_series = None
                             _out_extra_plot = PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
-                                None if laps_key is None else pre_post_delta_stats_results_dict[laps_key],
-                                None if pbes_key is None else pre_post_delta_stats_results_dict[pbes_key],
+                                laps_plot_results,
+                                pbes_plot_results,
                                 pbe_extra_filter_series=pbe_extra_filter_series,
                                 **plot_kwargs,
                             )
@@ -8171,6 +8990,9 @@ class FigureS8:
                                 extreme_plot_kwargs['fignum'] = extreme_plot_kwargs['laps_fig_file_name'] if laps_extreme is not None else extreme_plot_kwargs['pbe_fig_file_name']
                             if (group_name is not None) and ('title' not in fig_extreme_summary_bar_kwargs):
                                 extreme_plot_kwargs['title'] = f'{extreme_plot_kwargs.get("title", "Pre Short-like vs post Long-like")} | {group_name}'
+                            if not is_primary:
+                                # Same animal markers and overlay series as the primary summary; do not write another legend pair.
+                                extreme_plot_kwargs['export_legend_separately'] = False
                             if laps_extreme is not None:
                                 print(f'\textreme occupancy Laps: n_sessions={laps_extreme.get("n_sessions")}, p={laps_extreme.get("p_value")}')
                             if pbe_extreme is not None:
@@ -8183,8 +9005,174 @@ class FigureS8:
                         ## END for group_name, laps_key, pbes_key, overlay_series_specs in summary_specs...
                         return out_dict
 
+                    def _subfn_track_identity_plot_defaults() -> Dict[str, Any]:
+                        defaults: Dict[str, Any] = dict(
+                            ylabel='Fraction of short-like decoded time bins',
+                            title='Decoded track identity across Δ',
+                            laps_panel_title=None, laps_panel_metric_name='', laps_panel_title_subtitle='',
+                            pbe_panel_title=None, pbe_panel_metric_name='', pbe_panel_title_subtitle='',
+                        )
+                        defaults.update(fig_track_identity_summary_bar_kwargs)
+                        return defaults
+
+                    def _subfn_finalize_track_identity_dict(summary_dict: Dict[str, Any], out_key: str, stacked_suffix: str = '') -> None:
+                        content_keys = [key for key in list(summary_dict.keys()) if not str(key).startswith('_')]
+                        if content_keys == ['all']:
+                            _out_figs_dict_dict_dict[out_key] = summary_dict['all']
+                            return
+                        group_svg_paths = [Path(p) for p in (summary_dict.get('_group_svg_paths') or [])]
+                        group_pdf_paths = [Path(p) for p in (summary_dict.get('_group_pdf_paths') or [])]
+                        summary_dict.pop('_group_svg_paths', None)
+                        summary_dict.pop('_group_pdf_paths', None)
+                        if len(group_svg_paths) > 1:
+                            stacked_svg_path = figures_parent_folder.joinpath(f'{fig_name}_SummaryStats_{grainularity_token}_by_{summary_split_column}{stacked_suffix}.svg')
+                            SVGHelpers.concatenate_svgs_vertically(svg_paths=group_svg_paths, output_path=stacked_svg_path, padding=0)
+                            summary_dict['stacked_svg'] = stacked_svg_path
+                            print(f'\tstacked {summary_split_column} summary rows ({out_key}): "{stacked_svg_path.as_posix()}"')
+                        if len(group_pdf_paths) > 1:
+                            stacked_pdf_path = figures_parent_folder.joinpath(f'{fig_name}_SummaryStats_{grainularity_token}_by_{summary_split_column}{stacked_suffix}.pdf')
+                            PDFHelpers.concatenate_pdfs_vertically(pdf_paths=group_pdf_paths, output_path=stacked_pdf_path, padding=0)
+                            summary_dict['stacked_pdf'] = stacked_pdf_path
+                        _out_figs_dict_dict_dict[out_key] = summary_dict
+
+                    def _subfn_publish_track_identity_results(bundle: Dict[str, Any]) -> None:
+                        published: Dict[str, Any] = {}
+                        for group_name in bundle['group_order']:
+                            entry = bundle['groups'][group_name]
+                            item: Dict[str, Any] = dict(entry['analysis'])
+                            item['overlays'] = entry['overlay_analyses']
+                            published[group_name] = item
+                            if item.get('skipped'):
+                                print(f'\ttrack identity {group_name}: skipped ({item.get("status")})')
+                                continue
+                            interaction = item.get('interaction') or {}
+                            print(f'\ttrack identity {group_name}: n_sessions={item.get("n_complete_sessions")}, n_animals={item.get("n_complete_animals")}, interaction_p={interaction.get("p_value")}')
+                        ## END for group_name in bundle['group_order']...
+
+                        if (bundle['grouping'] == 'pooled') and ('all' in published):
+                            published['all']['grouping'] = bundle['grouping']
+                            _out_figs_dict_dict_dict['track_identity_results'] = published['all']
+                            return
+                        _out_figs_dict_dict_dict['track_identity_results'] = dict(grouping=bundle['grouping'], groups=published)
+
+                    def _subfn_plot_track_identity_four_bars(bundle: Dict[str, Any]) -> Dict[str, Any]:
+                        out_dict: Dict[str, Any] = {}
+                        user_set_title: bool = 'title' in fig_track_identity_summary_bar_kwargs
+                        for group_name in bundle['group_order']:
+                            entry = bundle['groups'][group_name]
+                            analysis = entry['analysis']
+                            if analysis.get('skipped'):
+                                continue
+                            plot_group: Optional[str] = None if group_name == 'all' else str(group_name)
+                            combined_basename: str = _subfn_summary_fig_file_name('track_identity_all', plot_group)
+                            save_folder = figures_parent_folder
+                            if plot_group is not None:
+                                intermediates_folder = cls.figures_intermediates_parent_folder()
+                                if intermediates_folder is not None:
+                                    save_folder = intermediates_folder
+                            plot_kwargs: Dict[str, Any] = dict(
+                                fignum=combined_basename, fig_file_name=combined_basename, save_figure=True, export_folder=save_folder,
+                                separate_laps_pbes_figures=fig_separate_laps_pbes_figures,
+                                active_context=IdentifyingContext(display_fn_name=combined_basename),
+                                figsize=cls.summary_bar_figsize_for_fig_name(fig_name),
+                                show_animal_legend=(fig_name != 'Figure 4'), **cls.SUMMARY_BAR_STYLE,
+                            )
+                            plot_kwargs.update(_subfn_track_identity_plot_defaults())
+                            if fig_separate_laps_pbes_figures:
+                                plot_kwargs['laps_fig_file_name'] = _subfn_summary_fig_file_name('track_identity_Laps', plot_group)
+                                plot_kwargs['pbe_fig_file_name'] = _subfn_summary_fig_file_name('track_identity_PBEs', plot_group)
+                                plot_kwargs['fignum'] = plot_kwargs['laps_fig_file_name']
+                            if (plot_group is not None) and (not user_set_title):
+                                plot_kwargs['title'] = f'{plot_kwargs.get("title", "Decoded track identity across Δ")} | {plot_group}'
+                            extra_series = entry['overlay_plot_series'] or None
+                            plot_out = PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
+                                cls._track_identity_plot_payload(analysis['laps']),
+                                cls._track_identity_plot_payload(analysis['pbes']),
+                                pbe_extra_filter_series=extra_series,
+                                **plot_kwargs,
+                            )
+                            out_dict[group_name] = plot_out
+                            _subfn_append_saved_paths(out_dict, plot_out)
+                        ## END for group_name in bundle['group_order']...
+                        return out_dict
+
+                    def _subfn_plot_track_identity_multi_tbin(bundle: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                        results_by_tbin: Dict[str, Tuple[Any, Any]] = {}
+                        for group_name in bundle['group_order']:
+                            analysis = bundle['groups'][group_name]['analysis']
+                            if analysis.get('skipped'):
+                                continue
+                            results_by_tbin[str(group_name)] = (
+                                cls._track_identity_plot_payload(analysis['laps']),
+                                cls._track_identity_plot_payload(analysis['pbes']),
+                            )
+                        ## END for group_name in bundle['group_order']...
+                        if len(results_by_tbin) < 2:
+                            return None
+                        defaults = _subfn_track_identity_plot_defaults()
+                        basename: str = f'{fig_name}_SummaryStats_track_identity_{grainularity_token}_by_time_bin_size'
+                        tbin_color_map = PrePostDeltaDistributionComparison.time_bin_size_discrete_color_map(list(results_by_tbin.keys()))
+                        return PrePostDeltaDistributionComparison.plot_fig2_style_summary_multi_tbin_bars(
+                            results_by_tbin, time_bin_color_map=tbin_color_map,
+                            fignum=basename, fig_file_name=basename, save_figure=True, export_folder=figures_parent_folder,
+                            ylabel=defaults['ylabel'], title=defaults['title'],
+                            active_context=IdentifyingContext(display_fn_name=basename),
+                            defer_show=True, figsize=cls.summary_bar_figsize_for_fig_name(fig_name),
+                        )
+
+                    def _subfn_export_track_identity_summaries() -> None:
+                        """Short-like time-bin fraction for Laps and PBEs. Laps stay in the summary when scatters are PBEs-only."""
+                        if (not _captured_base_frames) or ('base_df_dict_dict' not in _captured_base_frames):
+                            print(f'WARN: track-identity summary skipped for "{fig_name}" (no captured time-bin frames).')
+                            return
+                        try:
+                            laps_final, pbes_final = cls._final_per_time_bin_track_identity_frames(_captured_base_frames, additional_filter_predicates)
+                        except (KeyError, TypeError, ValueError) as exc:
+                            print(f'WARN: track-identity summary skipped for "{fig_name}": {exc}')
+                            return
+                        bundle = cls.compute_track_identity_summary_groups(
+                            laps_final, pbes_final,
+                            overlay_filter_panels=fig_overlay_filter_panels,
+                            additional_filter_predicates=additional_filter_predicates,
+                            analysis_kwargs=fig_track_identity_analysis_kwargs,
+                            split_by_column=split_by_column,
+                            color_by_time_bin_size=fig_color_by_time_bin_size,
+                        )
+                        print(f'\ttrack identity grouping={bundle["grouping"]} groups={bundle["group_order"]}')
+                        _subfn_publish_track_identity_results(bundle)
+                        plottable = [name for name in bundle['group_order'] if not bundle['groups'][name]['analysis'].get('skipped')]
+                        if len(plottable) < 1:
+                            print(f'WARN: track-identity summary has no plottable groups for "{fig_name}"')
+                        else:
+                            use_multi_tbin: bool = (bundle['grouping'] == 'time_bin_size') and (len(plottable) > 1)
+                            multi_tbin_plot = _subfn_plot_track_identity_multi_tbin(bundle) if use_multi_tbin else None
+                            has_overlay_series: bool = any(len(bundle['groups'][name]['overlay_plot_series']) > 0 for name in plottable)
+                            four_bar_dict: Optional[Dict[str, Any]] = None
+                            if (multi_tbin_plot is None) or has_overlay_series:
+                                four_bar_dict = _subfn_plot_track_identity_four_bars(bundle)
+                            if multi_tbin_plot is not None:
+                                _out_figs_dict_dict_dict['fig_summary'] = multi_tbin_plot
+                                _out_figs_dict_dict_dict['fig_summary_track_identity'] = multi_tbin_plot
+                                print(f'\ttrack-identity multi-tbin summary saved_paths={multi_tbin_plot.get("saved_paths")}')
+                                if four_bar_dict:
+                                    _subfn_finalize_track_identity_dict(four_bar_dict, 'fig_summary_track_identity_overlays', stacked_suffix='_track_identity_overlays')
+                            elif four_bar_dict:
+                                _subfn_finalize_track_identity_dict(four_bar_dict, 'fig_summary', stacked_suffix='_track_identity')
+                                _out_figs_dict_dict_dict['fig_summary_track_identity'] = _out_figs_dict_dict_dict['fig_summary']
+                        if len(summary_specs) == 0:
+                            print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for mean/extreme summary figures. Skipping those for fig_name: "{fig_name}"')
+                            return
+                        fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=False)
+                        fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=False)
+                        if len(fig_extreme_summary_dict) > 0:
+                            _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
+                        if len(fig_mean_summary_dict) > 0:
+                            _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary_mean_P_Short', stacked_suffix='_mean_P_Short')
+
                     summary_specs = list(_subfn_iter_summary_four_bar_specs(pre_post_delta_stats_results_dict, grainularity=grainularity))
-                    if len(summary_specs) == 0:
+                    if fig_primary_is_track_identity:
+                        _subfn_export_track_identity_summaries()
+                    elif len(summary_specs) == 0:
                         print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for summary figure. Skipping for fig_name: "{fig_name}"')
                     elif fig_color_by_time_bin_size and (len(summary_specs) >= 1) and (summary_specs[0][0] is not None):
                         # Figure S3: one panel with side-by-side bars per time_bin_size (colors match scatter)
@@ -8219,7 +9207,61 @@ class FigureS8:
                                 defer_show=True, figsize=_summary_figsize,
                             )
 
-                        if fig_primary_is_extreme and (len(results_by_tbin_extreme) > 0):
+                        if fig_primary_is_p_opposite and (len(results_by_tbin_mean) > 0):
+                            results_by_tbin_opposite = {
+                                group_name: (cls.p_opposite_summary_payload(pair[0]), cls.p_opposite_summary_payload(pair[1]))
+                                for group_name, pair in results_by_tbin_mean.items()
+                            }
+                            _out_primary = _subfn_plot_multi_tbin(
+                                results_by_tbin_opposite, basename=combined_basename_primary,
+                                ylabel='Session-mean P_opposite', title=r'Session-mean $P_{\mathrm{opposite}}$',
+                            )
+                            _out_figs_dict_dict_dict['fig_summary'] = _out_primary
+                            _out_figs_dict_dict_dict['fig_summary_mean_P_opposite'] = _out_primary
+                            print(f'\tFigure S3 multi-tbin summary (P_opposite primary): "{combined_basename_primary}" saved_paths={_out_primary.get("saved_paths")}')
+                            if len(results_by_tbin_mean) > 0:
+                                mean_basename: str = f'{combined_basename_primary}_mean_P_Short'
+                                _out_mean = _subfn_plot_multi_tbin(
+                                    results_by_tbin_mean, basename=mean_basename,
+                                    ylabel=r'Session-mean $P_{Short}$', title='Decoded $P_{Short}$',
+                                )
+                                _out_figs_dict_dict_dict['fig_summary_mean_P_Short'] = _out_mean
+                            if len(results_by_tbin_extreme) > 0:
+                                extreme_basename: str = f'{combined_basename_primary}_extreme'
+                                _out_extreme = _subfn_plot_multi_tbin(
+                                    results_by_tbin_extreme, basename=extreme_basename,
+                                    ylabel=r'Session extreme-bin fraction',
+                                    title=r'Pre Short-like ($P_{Short}>0.9$) vs post Long-like ($P_{Short}<0.1$)',
+                                )
+                                _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_extreme
+                        elif fig_primary_is_p_same and (len(results_by_tbin_mean) > 0):
+                            results_by_tbin_same = {
+                                group_name: (cls.p_same_summary_payload(pair[0]), cls.p_same_summary_payload(pair[1]))
+                                for group_name, pair in results_by_tbin_mean.items()
+                            }
+                            _out_primary = _subfn_plot_multi_tbin(
+                                results_by_tbin_same, basename=combined_basename_primary,
+                                ylabel=r'Session-mean $P_{\mathrm{same}}$', title=r'Session-mean $P_{\mathrm{same}}$',
+                            )
+                            _out_figs_dict_dict_dict['fig_summary'] = _out_primary
+                            _out_figs_dict_dict_dict['fig_summary_mean_P_same'] = _out_primary
+                            print(f'\tFigure S3 multi-tbin summary (P_same primary): "{combined_basename_primary}" saved_paths={_out_primary.get("saved_paths")}')
+                            if len(results_by_tbin_mean) > 0:
+                                mean_basename: str = f'{combined_basename_primary}_mean_P_Short'
+                                _out_mean = _subfn_plot_multi_tbin(
+                                    results_by_tbin_mean, basename=mean_basename,
+                                    ylabel=r'Session-mean $P_{Short}$', title='Decoded $P_{Short}$',
+                                )
+                                _out_figs_dict_dict_dict['fig_summary_mean_P_Short'] = _out_mean
+                            if len(results_by_tbin_extreme) > 0:
+                                extreme_basename: str = f'{combined_basename_primary}_extreme'
+                                _out_extreme = _subfn_plot_multi_tbin(
+                                    results_by_tbin_extreme, basename=extreme_basename,
+                                    ylabel=r'Session extreme-bin fraction',
+                                    title=r'Pre Short-like ($P_{Short}>0.9$) vs post Long-like ($P_{Short}<0.1$)',
+                                )
+                                _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_extreme
+                        elif fig_primary_is_extreme and (len(results_by_tbin_extreme) > 0):
                             _out_primary = _subfn_plot_multi_tbin(
                                 results_by_tbin_extreme, basename=combined_basename_primary,
                                 ylabel=r'Session extreme-bin fraction',
@@ -8255,19 +9297,42 @@ class FigureS8:
                                 print(f'\tFigure S3 multi-tbin summary (extreme secondary): "{extreme_basename}" saved_paths={_out_extreme.get("saved_paths")}')
                     else:
                         # Four-bar path (Figure 4 / S4 / S8 / S9): always export both metrics; assign primacy by config
-                        fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=fig_primary_is_extreme)
-                        fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=(not fig_primary_is_extreme))
-                        if fig_primary_is_extreme:
+                        if fig_primary_is_p_opposite:
+                            fig_p_opposite_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=True, as_p_opposite=True)
+                            fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=False)
+                            fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=False)
+                            if len(fig_p_opposite_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_p_opposite_summary_dict, 'fig_summary', stacked_suffix='')
+                                _out_figs_dict_dict_dict['fig_summary_mean_P_opposite'] = _out_figs_dict_dict_dict['fig_summary']
                             if len(fig_extreme_summary_dict) > 0:
-                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary', stacked_suffix='')
-                                _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_figs_dict_dict_dict['fig_summary']
+                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
+                            if len(fig_mean_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary_mean_P_Short', stacked_suffix='_mean_P_Short')
+                        elif fig_primary_is_p_same:
+                            fig_p_same_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=True, as_p_same=True)
+                            fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=False)
+                            fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=False)
+                            if len(fig_p_same_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_p_same_summary_dict, 'fig_summary', stacked_suffix='')
+                                _out_figs_dict_dict_dict['fig_summary_mean_P_same'] = _out_figs_dict_dict_dict['fig_summary']
+                            if len(fig_extreme_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
                             if len(fig_mean_summary_dict) > 0:
                                 _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary_mean_P_Short', stacked_suffix='_mean_P_Short')
                         else:
-                            if len(fig_mean_summary_dict) > 0:
-                                _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary', stacked_suffix='')
-                            if len(fig_extreme_summary_dict) > 0:
-                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
+                            fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=fig_primary_is_extreme)
+                            fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=(not fig_primary_is_extreme))
+                            if fig_primary_is_extreme:
+                                if len(fig_extreme_summary_dict) > 0:
+                                    _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary', stacked_suffix='')
+                                    _out_figs_dict_dict_dict['fig_summary_extreme'] = _out_figs_dict_dict_dict['fig_summary']
+                                if len(fig_mean_summary_dict) > 0:
+                                    _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary_mean_P_Short', stacked_suffix='_mean_P_Short')
+                            else:
+                                if len(fig_mean_summary_dict) > 0:
+                                    _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary', stacked_suffix='')
+                                if len(fig_extreme_summary_dict) > 0:
+                                    _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
                     ## END summary bar export (multi-tbin or four-bar)...
                 ## END if should_compute_stats
 
@@ -8751,12 +9816,16 @@ class Figure5:
                                                                         active_measured_positions_dfs_dict=active_measured_positions_dfs_dict,
                                                                         time_bin_size=time_bin_size, measured_x_col = 'binned_x_meas',
                                                                         split_by_session=split_by_session,
-                                                                    )
+                                                                        )
 
     """
+    ## Long/Short (and LR/RL) occupancy stair colors. Across-all separate-animal series are lightness shades of these.
+    _OCCUPANCY_DECODER_COLORS: ClassVar[Dict[str, str]] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311', 'long': '#0099ff', 'short': '#f51616'}
+
+
     # @function_attributes(short_name=None, tags=['occupancy', 'fig-5'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-10-21 07:17', related_items=[])
     @classmethod
-    def _process_result(cls, p_x_given_n_dict: Dict[types.DecoderName, List[NDArray]], t_bin_centers_flat: Optional[NDArray]=None, curr_session_t_delta: Optional[float]=None, 
+    def _process_result(cls, p_x_given_n_dict: Dict[types.DecoderName, List[NDArray]], t_bin_centers_flat: Optional[NDArray]=None, curr_session_t_delta: Optional[float]=None,
             use_all_decoders_simultaneously_occupancy: bool = True, use_most_likely_pos_only_pseudo_occupancy: bool = False, 
             use_joint_P_x_d_given_t_occupancy: bool = False, debug_print: bool = False):
         """ compute occupancy by summing posteriors over time. Does not handle most_likely_positions.
@@ -9161,6 +10230,9 @@ class Figure5:
         Pass `session_track_bounds` (DataFrame with ``session``, ``long_notable_x``, ``short_notable_x``) plus `xbin_centers_by_session` to overlay long/short platform/endcap vlines in cm on each session mosaic.
         Pass ``show_only_track_body=True`` (requires ``session_track_bounds``) to crop each mosaic panel's xlim to the long-track innermost endcaps (``long_inner_L``/``long_inner_R``) and autoscale ylims to the occupancy visible in that window.
         Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim on every mosaic panel across sessions/animals/exports (overrides ``show_only_track_body`` xlim when both are set); pass ``None`` to leave xlim free.
+        Pass ``xbin_centers`` (cm, one vector) with ``split_by_session=False`` to draw the single mosaic in position space (across-all-animals export).
+        With ``split_by_session=False``, pass ``session_track_bounds`` plus ``xbin_centers`` to overlay mean Long/Short endcaps (and export the endcap legend SVG when ``export_legend_separately=True``).
+        Pass ``decoder_color_overrides`` to color extra series keys (e.g. ``long|gor01``) and ``decoded_line_alpha`` to set decoded stair opacity (default 0.65).
         """
         if enable_figure:
             import matplotlib.pyplot as plt
@@ -9178,6 +10250,9 @@ class Figure5:
         epoch_row_names = kwargs.pop('epoch_row_names', None)
         dpi = int(kwargs.pop('dpi', 220))
         figsize = kwargs.pop('figsize', None)
+        _decoder_color_overrides = kwargs.pop('decoder_color_overrides', None)
+        _line_alpha: float = float(kwargs.pop('decoded_line_alpha', 0.65))
+        _single_mosaic_xbin_centers = kwargs.pop('xbin_centers', None)
         pre_post_all_epoch_names = ['pre-delta', 'post-delta', 'all']
         _PERIOD_KEYS = set(pre_post_all_epoch_names)
         _plot_period_names = ['pre-delta', 'post-delta'] if skip_plotting_all else list(pre_post_all_epoch_names)
@@ -9188,7 +10263,9 @@ class Figure5:
         }
         _PREFERRED_EPOCH_ROW_ORDER: Tuple[str, ...] = ('laps', 'PBEs', 'Replays')
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0099ff', 'long_RL': '#1b115a', 'short_LR': '#f51616', 'short_RL': '#891111'}
-        decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311', 'long': '#0099ff', 'short': '#f51616'}  # 4-decoder + Long/Short merged
+        decoder_color_dict: Dict[str, str] = dict(cls._OCCUPANCY_DECODER_COLORS)  # 4-decoder + Long/Short merged
+        if _decoder_color_overrides:
+            decoder_color_dict.update({str(k): str(v) for k, v in _decoder_color_overrides.items()})
         # decoder_color_dict: Dict[types.DecoderName, str] = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#AA0000', 'short_RL': '#FF0206'}  # blue / cyan / orange / red (colorblind-friendlier than navy+dark-red pair)
 
         fig5_pub_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': str(dpi), 'figure.frameon': False})
@@ -9238,7 +10315,7 @@ class Figure5:
             _required_bounds_cols = {'session', 'long_notable_x', 'short_notable_x'}
             _missing_bounds_cols = _required_bounds_cols.difference(set(session_track_bounds.columns))
             assert len(_missing_bounds_cols) == 0, f"session_track_bounds missing required columns: {_missing_bounds_cols}"
-            assert xbin_centers_by_session is not None, "session_track_bounds requires xbin_centers_by_session so occupancy stairs use cm x-axis (cannot overlay cm endcaps on bin-index axes)"
+            assert (xbin_centers_by_session is not None) or (_single_mosaic_xbin_centers is not None), "session_track_bounds requires xbin_centers_by_session (split mosaics) or xbin_centers (single across-all mosaic) so occupancy stairs use cm x-axis (cannot overlay cm endcaps on bin-index axes)"
             bounds_by_session = session_track_bounds.set_index('session', drop=False)
         if show_only_track_body:
             assert bounds_by_session is not None, "show_only_track_body=True requires session_track_bounds (long innermost endcaps define xlim)"
@@ -9396,7 +10473,10 @@ class Figure5:
             return measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict
 
         def _format_publication_decoder_legend_label(decoder_name: str) -> str:
-            """Map internal decoder names to matplotlib-safe publication legend text (mathtext black triangles; SVG-embeddable)."""
+            """Map internal decoder names to matplotlib-safe publication legend text (mathtext black triangles; SVG-embeddable).
+
+            Animal-separate series keys ``'{decoder}|{animal}'`` become ``Long (gor)`` / ``Short (pin)``.
+            """
             pub_map = {
                 'long_LR': r'Long$\blacktriangleleft$',
                 'long_RL': r'Long$\blacktriangleright$',
@@ -9406,14 +10486,19 @@ class Figure5:
                 'short': 'Short',
             }
             key_str: str = str(decoder_name)
+            animal_suffix: str = ''
+            if '|' in key_str:
+                key_str, animal_name = key_str.split('|', 1)
+                _animal_short = {'gor01': 'gor', 'vvp01': 'vvp', 'pin01': 'pin'}
+                animal_suffix = f" ({_animal_short.get(animal_name, animal_name)})"
             if key_str in pub_map:
-                return pub_map[key_str]
+                return f'{pub_map[key_str]}{animal_suffix}'
             out_str: str = key_str.replace('_LR', r'$\blacktriangleleft$').replace('_RL', r'$\blacktriangleright$')
             if out_str.startswith('long'):
                 out_str = 'Long' + out_str[4:]
             elif out_str.startswith('short'):
                 out_str = 'Short' + out_str[5:]
-            return out_str
+            return f'{out_str}{animal_suffix}'
 
 
         def _proxify_legend_handles(handles, labels):
@@ -9426,14 +10511,14 @@ class Figure5:
             out_handles, out_labels = [], []
             for _h, lab in zip(handles, labels):
                 if lab == 'measured':
-                    out_handles.append(Line2D([0], [0], color='0.25', linestyle=(0, (1.0, 0.8)), linewidth=0.75, alpha=0.65))
+                    out_handles.append(Line2D([0], [0], color='0.25', linestyle=(0, (1.0, 0.8)), linewidth=0.75, alpha=_line_alpha))
                     out_labels.append(lab)
                 elif isinstance(lab, str) and lab.startswith('decoded[') and lab.endswith(']'):
                     decoder_name = lab[len('decoded['):-1]
-                    out_handles.append(Line2D([0], [0], color=decoder_color_dict.get(decoder_name, 'C0'), linewidth=_lw, alpha=0.65))
+                    out_handles.append(Line2D([0], [0], color=decoder_color_dict.get(decoder_name, 'C0'), linewidth=_lw, alpha=_line_alpha))
                     out_labels.append(_format_publication_decoder_legend_label(decoder_name) if prepare_for_publication else lab)
                 else:
-                    out_handles.append(Line2D([0], [0], color='C0', linewidth=_lw, alpha=0.65))
+                    out_handles.append(Line2D([0], [0], color='C0', linewidth=_lw, alpha=_line_alpha))
                     out_labels.append(lab)
             ## END for _h, lab in zip(handles, labels)...
             return out_handles, out_labels
@@ -9571,7 +10656,6 @@ class Figure5:
             # _plot_kwargs = dict(plot_pos_bin_axes=False, should_max_normalize=False)
             _plot_kwargs = dict(plot_pos_bin_axes=plot_pos_bin_axes, should_max_normalize=should_max_normalize)
 
-            _line_alpha: float = 0.65
             _measured_ylabel_period: str = _plot_period_names[-1]  # 'all' normally; 'post-delta' when skip_plotting_all
 
             def _color_last_occupancy_stairs(ax, color, linestyle: str = '-', linewidth: Optional[float] = None, alpha: float = _line_alpha, gid: Optional[str] = None):
@@ -9628,7 +10712,7 @@ class Figure5:
                     for decoder_name, decoder_occ in decoded_active.items():
                         perform_plot_occupancy(decoder_occ, xbin_centers=xbin_centers, xbin_edges=xbin_edges, fig=fig, ax=ax,
                                             label=f'decoded[{decoder_name}]', **_plot_kwargs, alpha=_line_alpha)
-                        _color_last_occupancy_stairs(ax, decoder_color_dict[decoder_name], gid=f'decoded_{decoder_name}')
+                        _color_last_occupancy_stairs(ax, decoder_color_dict[decoder_name], gid=f'decoded_{str(decoder_name).replace("|", "_")}')
                     ## END for decoder_name, decoder_occ in decoded_active.items()....
 
                 else:
@@ -9911,11 +10995,41 @@ class Figure5:
         merged_svg_path = None
         _single_forced_xlim: Optional[Tuple[float, float]] = None
         if enable_figure:
-            ## single figure mode
+            ## single figure mode (across-all-animals / non-split mosaic)
+            _single_bounds_row = None
+            if bounds_by_session is not None:
+                if _single_mosaic_xbin_centers is None:
+                    print('WARN: Figure5.main: single mosaic has session_track_bounds but no xbin_centers; skipping track-bounds overlay (stairs stay in bin-index space)')
+                else:
+                    _single_bounds_row = cls._mean_track_bounds_row_from_session_track_bounds(session_track_bounds)
+            ## END if bounds_by_session is not None...
             with fig5_pub_style.rc_context():
                 _n_epoch_rows: int = len(_resolve_epoch_row_names(full_epoch_occupancy_seconds_dict_dict))
                 fig = _subfn_new_mosaic_figure(num_str=str(num), n_epoch_rows=_n_epoch_rows)
-                ax_dict, _captured_legend_handles, _captured_legend_labels, _data_ax_keys = _plot_occupancy_mosaic(fig, full_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_seconds_dict_dict, include_fig_legend=_include_fig_legend)
+                ax_dict, _captured_legend_handles, _captured_legend_labels, _data_ax_keys = _plot_occupancy_mosaic(fig, full_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_seconds_dict_dict, include_fig_legend=_include_fig_legend, xbin_centers=_single_mosaic_xbin_centers)
+                if _single_bounds_row is not None:
+                    for _ax_key in _data_ax_keys:
+                        _long_lc, _short_lc = perform_add_vertical_track_bounds_lines(
+                            long_notable_x_platform_positions=tuple(_single_bounds_row.long_notable_x),
+                            short_notable_x_platform_positions=tuple(_single_bounds_row.short_notable_x),
+                            ax=ax_dict[_ax_key], include_long=True, include_short=True, include_labels=False,
+                        )
+                        for _bounds_lc in (_long_lc, _short_lc):
+                            if _bounds_lc is not None:
+                                _bounds_lc.set_linewidths(np.asarray(_bounds_lc.get_linewidths(), dtype=float) * 0.5)
+                                _bounds_lc.set_zorder(0)  # behind occupancy stairs (zorder=3)
+                            ## END if _bounds_lc is not None...
+                        ## END for _bounds_lc in (_long_lc, _short_lc)...
+                        if (_captured_endcap_long_lc is None) and (_long_lc is not None):
+                            _captured_endcap_long_lc = _long_lc
+                        if (_captured_endcap_short_lc is None) and (_short_lc is not None):
+                            _captured_endcap_short_lc = _short_lc
+                    ## END for _ax_key in _data_ax_keys...
+                    if (_global_xlim is None) and show_only_track_body:
+                        _single_forced_xlim = _subfn_apply_show_only_track_body(ax_dict, _data_ax_keys, _single_bounds_row)
+                        print(f'Figure5.main: show_only_track_body (single mosaic) xlim={_single_forced_xlim}')
+                    ## END if (_global_xlim is None) and show_only_track_body...
+                ## END if _single_bounds_row is not None...
                 if _global_xlim is not None:
                     _single_forced_xlim = _subfn_apply_fixed_xlim(ax_dict, _data_ax_keys, _global_xlim[0], _global_xlim[1])
                     print(f'Figure5.main: global_bounds_max (single mosaic) xlim={_single_forced_xlim}')
@@ -9954,6 +11068,21 @@ class Figure5:
                     _leg_out = Path('output') / 'Figure5_legend.svg'
                 legend_svg_path = _export_standalone_legend(_captured_legend_handles, _captured_legend_labels, _leg_out)
             ## END if export_legend_separately and (_captured_legend_handles is not None)...
+            if export_legend_separately and ((_captured_endcap_long_lc is not None) or (_captured_endcap_short_lc is not None)):
+                if pdf_export_path is not None:
+                    _merged = Path(pdf_export_path)
+                    if _merged.suffix.lower() != '.svg':
+                        _merged = _merged.with_suffix('.svg')
+                    _endcap_leg_out = _merged.with_name(f'{_merged.stem}_endcap_legend.svg')
+                elif legend_export_path is not None:
+                    _leg_base = Path(legend_export_path)
+                    if _leg_base.suffix.lower() != '.svg':
+                        _leg_base = _leg_base.with_suffix('.svg')
+                    _endcap_leg_out = _leg_base.with_name(f'{_leg_base.stem}_endcap_legend.svg' if (not _leg_base.stem.endswith('_legend')) else f'{_leg_base.stem[:-len("_legend")]}_endcap_legend.svg')
+                else:
+                    _endcap_leg_out = Path('output') / 'Figure5_endcap_legend.svg'
+                endcap_legend_svg_path = _export_standalone_endcap_legend(_endcap_leg_out, long_lc=_captured_endcap_long_lc, short_lc=_captured_endcap_short_lc)
+            ## END if export_legend_separately and ((_captured_endcap_long_lc is not None) or (_captured_endcap_short_lc is not None))...
             # _out_figs_dict[a_lap_pbe_epoch_name] = (fig, ax_dict)
         else:
             fig = None
@@ -11039,6 +12168,128 @@ class Figure5:
 
 
     @classmethod
+    def stack_animals_as_separate_occupancy_series(cls, occupancy_by_animal: Dict[str, Dict[str, Dict[str, Any]]], base_decoder_colors: Optional[Dict[str, str]] = None) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+        """Flatten animal-nested occupancy into one mosaic dict with one series per animal.
+
+        Leaf keys are ``'{decoder}|{animal}'`` (or ``'{animal}'`` when the leaf is a single array).
+        The returned color map shades each parent track/decoder color by animal (``gor01``, ``vvp01``, ``pin01``, then any others).
+        Pass the color map to ``Figure5.main(..., split_by_session=False, decoder_color_overrides=...)``.
+        """
+        import colorsys
+        from matplotlib.colors import to_hex, to_rgb
+
+        def _subfn_ordered_animals(names: Sequence[str]) -> List[str]:
+            preferred = ('gor01', 'vvp01', 'pin01')
+            present = set(names)
+            ordered = [a for a in preferred if a in present]
+            ordered.extend(sorted(a for a in names if a not in preferred))
+            return ordered
+
+        def _subfn_lightness_shades(base_hex: str, n: int) -> List[str]:
+            """Slightly darker → base → slightly lighter shades, centered on the track color."""
+            r, g, b = to_rgb(base_hex)
+            hue, lum, sat = colorsys.rgb_to_hls(r, g, b)
+            if n <= 1:
+                return [to_hex((r, g, b))]
+            half = (n - 1) / 2.0
+            step = 0.12
+            shades: List[str] = []
+            for i in range(n):
+                lum_i = float(np.clip(lum + (float(i) - half) * step, 0.24, 0.76))
+                sat_i = float(np.clip(sat * (1.0 - 0.05 * abs(float(i) - half)), 0.55, 1.0))
+                shades.append(to_hex(colorsys.hls_to_rgb(hue, lum_i, sat_i)))
+            ## END for i in range(n)...
+
+            return shades
+
+        assert occupancy_by_animal is not None and len(occupancy_by_animal) > 0, "occupancy_by_animal is empty"
+        if base_decoder_colors is None:
+            base_decoder_colors = dict(cls._OCCUPANCY_DECODER_COLORS)
+        animals: List[str] = _subfn_ordered_animals(list(occupancy_by_animal.keys()))
+        decoder_names: List[str] = []
+        array_leaf_mode: Optional[bool] = None
+        for animal in animals:
+            for period, epoch_dict in occupancy_by_animal[animal].items():
+                for epoch, leaf in epoch_dict.items():
+                    is_dict_leaf = isinstance(leaf, dict)
+                    if array_leaf_mode is None:
+                        array_leaf_mode = (not is_dict_leaf)
+                    assert is_dict_leaf == (not array_leaf_mode), f"mixed occupancy leaf types at {animal}/{period}/{epoch}"
+                    if is_dict_leaf:
+                        for dec_name in leaf.keys():
+                            if dec_name not in decoder_names:
+                                decoder_names.append(dec_name)
+                        ## END for dec_name in leaf.keys()...
+                ## END for epoch, leaf in epoch_dict.items()...
+            ## END for period, epoch_dict in occupancy_by_animal[animal].items()...
+        ## END for animal in animals...
+        assert array_leaf_mode is not None, "occupancy_by_animal has no period/epoch leaves"
+
+        ref = occupancy_by_animal[animals[0]]
+        for animal in animals:
+            other = occupancy_by_animal[animal]
+            assert set(other.keys()) == set(ref.keys()), f"period keys differ for {animal}: {list(other.keys())} vs {list(ref.keys())}"
+            for period, epoch_dict in ref.items():
+                assert set(other[period].keys()) == set(epoch_dict.keys()), f"epoch keys differ for {animal}/{period}: {list(other[period].keys())} vs {list(epoch_dict.keys())}"
+                if not array_leaf_mode:
+                    for epoch, leaf in epoch_dict.items():
+                        assert set(other[period][epoch].keys()) == set(leaf.keys()), f"decoder keys differ for {animal}/{period}/{epoch}: {list(other[period][epoch].keys())} vs {list(leaf.keys())}"
+                    ## END for epoch, leaf in epoch_dict.items()...
+            ## END for period, epoch_dict in ref.items()...
+        ## END for animal in animals...
+
+        series_colors: Dict[str, str] = {}
+        if array_leaf_mode:
+            shades = _subfn_lightness_shades('#555555', len(animals))
+            for animal, shade in zip(animals, shades):
+                series_colors[animal] = shade
+            ## END for animal, shade in zip(animals, shades)...
+        else:
+            for dec_name in decoder_names:
+                base_hex = base_decoder_colors.get(dec_name)
+                assert base_hex is not None, f"no base track color for decoder {dec_name!r} (known={list(base_decoder_colors.keys())})"
+                shades = _subfn_lightness_shades(str(base_hex), len(animals))
+                for animal, shade in zip(animals, shades):
+                    series_colors[f'{dec_name}|{animal}'] = shade
+                ## END for animal, shade in zip(animals, shades)...
+            ## END for dec_name in decoder_names...
+
+        out: Dict[str, Dict[str, Any]] = {}
+        for period, epoch_dict in ref.items():
+            out[period] = {}
+            for epoch in epoch_dict.keys():
+                series: Dict[str, NDArray] = {}
+                ref_shape = None
+                if array_leaf_mode:
+                    for animal in animals:
+                        arr = np.asarray(occupancy_by_animal[animal][period][epoch], dtype=float).copy()
+                        if ref_shape is None:
+                            ref_shape = arr.shape
+                        else:
+                            assert arr.shape == ref_shape, f"n_pos mismatch {animal} {period}/{epoch}: {arr.shape} vs {ref_shape}"
+                        series[animal] = arr
+                    ## END for animal in animals...
+                else:
+                    for dec_name in decoder_names:
+                        for animal in animals:
+                            arr = np.asarray(occupancy_by_animal[animal][period][epoch][dec_name], dtype=float).copy()
+                            if ref_shape is None:
+                                ref_shape = arr.shape
+                            else:
+                                assert arr.shape == ref_shape, f"n_pos mismatch {dec_name}|{animal} {period}/{epoch}: {arr.shape} vs {ref_shape}"
+                            series[f'{dec_name}|{animal}'] = arr
+                        ## END for animal in animals...
+                    ## END for dec_name in decoder_names...
+                out[period][epoch] = series
+            ## END for epoch in epoch_dict.keys()...
+        ## END for period, epoch_dict in ref.items()...
+
+        _leaf_kind = 'array' if array_leaf_mode else f'decoders={decoder_names}'
+        print(f'Figure5.stack_animals_as_separate_occupancy_series: animals={animals} {_leaf_kind} → {len(series_colors)} series')
+        return out, series_colors
+
+
+    @classmethod
     def _animal_track_bounds_from_session_track_bounds(cls, session_track_bounds: pd.DataFrame) -> pd.DataFrame:
         """Mean-aggregate session track-bound rows over ``animal``; set ``session = animal`` for ``Figure5.main`` lookup."""
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionIdentityDataframeAccessor  # for split_session_key_col...
@@ -11070,6 +12321,40 @@ class Figure5:
         animal_track_bounds_df: pd.DataFrame = df.groupby('animal', as_index=False).agg(agg_spec)
         animal_track_bounds_df['session'] = animal_track_bounds_df['animal']
         return animal_track_bounds_df
+
+
+    @classmethod
+    def _mean_track_bounds_row_from_session_track_bounds(cls, session_track_bounds: pd.DataFrame) -> pd.Series:
+        """Mean-aggregate all session/animal track-bound rows into one Series for across-all-animals endcap overlays."""
+        animal_df = cls._animal_track_bounds_from_session_track_bounds(session_track_bounds)
+        if len(animal_df) == 1:
+            row = animal_df.iloc[0].copy()
+            row['session'] = 'all'
+            if 'animal' in row.index:
+                row['animal'] = 'all'
+            return row
+
+        def _subfn_mean_tuple(values) -> Tuple[float, ...]:
+            return tuple(np.mean(np.vstack(list(values)), axis=0))
+
+        out: Dict[str, Any] = {'session': 'all', 'animal': 'all'}
+        for col in animal_df.columns:
+            if col in ('session', 'animal'):
+                continue
+            if col in ('long_notable_x', 'short_notable_x'):
+                out[col] = _subfn_mean_tuple(animal_df[col].to_list())
+            elif col in ('loaded_track_limits',):
+                keys = animal_df[col].iloc[0].keys()
+                out[col] = {k: np.mean(np.vstack([np.asarray(d[k], dtype=float) for d in animal_df[col]]), axis=0) for k in keys}
+            elif col in ('new_cm_grid_bin_bounds',):
+                out[col] = np.mean(np.vstack([np.asarray(x, dtype=float) for x in animal_df[col]]), axis=0)
+            elif pd.api.types.is_numeric_dtype(animal_df[col]):
+                out[col] = float(np.nanmean(animal_df[col].to_numpy(dtype=float)))
+            else:
+                out[col] = animal_df[col].iloc[0]
+            ## END if col in ('long_notable_x', 'short_notable_x')...
+        ## END for col in animal_df.columns...
+        return pd.Series(out)
 
 
     @classmethod
@@ -11398,9 +12683,9 @@ class Figure5:
 
 
     @classmethod
-    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False,
+    def export_decoded_occupancy_mosaics(cls, decoded_seconds_by_session_dict: Dict[str, Dict[str, Dict[str, Any]]], measured_seconds_by_session: Optional[Dict[str, Dict[str, Dict[str, NDArray]]]], time_bin_size: float, export_folder: Union[str, Path], should_max_normalize: bool = False, enable_heuristic_filtered_row: bool = False, enable_spearman_filtered_row: bool = False, enable_subsequence_filtered_row: bool = False, enable_spatial_trajectory_filtered_row: bool = False, replace_pbes_with_config_key: Optional[str] = None, export_by_session: bool = False, export_by_animal: bool = True, export_across_all_animals: bool = False, all_animals_separate_series: bool = False,
             session_track_bounds: Optional[pd.DataFrame] = None, xbin_centers_by_session: Optional[Dict[str, NDArray]] = None, use_joint_P_x_d_given_t_occupancy: bool = False, show_only_track_body: bool = False, global_bounds_max: Optional[Tuple[float, float]] = (30.0, 252.0), export_name_suffix: str = '', merge_across_direction: bool = True, export_legend_separately: bool = True,
-            long_short_variants: Optional[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]] = None) -> Dict[str, Any]:
+            long_short_variants: Optional[Dict[str, Dict[str, Dict[str, Dict[str, Any]]]]] = None, mosaic_rows_to_disable: Optional[List[str]] = None) -> Dict[str, Any]:
         """Build occupancy mosaics (session / animal / sum-across-animals) and optionally export via ``Figure5.main``.
 
         Always includes ``laps`` + ``PBEs`` from ``decoded_seconds_by_session_dict['all']`` (unless ``replace_pbes_with_config_key`` is set).
@@ -11416,17 +12701,24 @@ class Figure5:
         When ``long_short_variants`` is provided (from ``build_long_short_variant_decoded_seconds`` / load 8th return), appends Long/Short
         variant PBE rows below the standard ones (``Conf90PBEs`` / ``MAPPBEs`` / ``SubseqRejectPBEs``), plus matching ``*Replays`` rows when
         that variant includes ``heuristic-filtered``. Requires ``merge_across_direction=True`` (variants are already Long/Short leaves).
+        Pass ``mosaic_rows_to_disable`` (e.g. ``['MAPPBEs', 'SubseqRejectReplays']``) to omit those epoch rows from every mosaic export after they are built;
+        unknown names warn, and at least one row must remain.
         Export stems: ``Figure5_by_session.pdf``, ``Figure5_by_animal.pdf``, ``Figure5_sum_across_animals.pdf`` under ``export_folder``.
+        When ``export_across_all_animals=True`` and ``all_animals_separate_series=True``, the across-all mosaic keeps one stair per animal
+        (lightness shades of that track's color; legend ``Long (gor)`` / ``Short (pin)``) and writes ``Figure5_all_animals_separate_series.pdf`` instead of the summed profile.
         When ``use_joint_P_x_d_given_t_occupancy=True``, appends ``_soft_Pr`` before each export path's extension (e.g. ``Figure5_by_animal_soft_Pr.pdf``).
         When ``show_only_track_body=True``, appends ``_trackBodyOnly`` (e.g. ``Figure5_by_animal_trackBodyOnly.pdf``; stacks after ``_soft_Pr`` when both are set).
         When ``merge_across_direction=True``, merges ``long_LR``+``long_RL`` → ``long`` and ``short_LR``+``short_RL`` → ``short`` (and appends ``_LongShort`` unless ``export_name_suffix`` already contains ``LongShort``).
         ``export_name_suffix`` (e.g. ``_LongShort_conf90``) is appended after ``_soft_Pr`` / ``_trackBodyOnly`` / ``_LongShort``.
-        When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays.
+        When ``session_track_bounds`` is provided, by-animal export auto-averages bounds over animal (and builds animal-keyed xbin centers) for endcap overlays;
+        across-all-animals also overlays mean Long/Short endcaps (and writes the standalone endcap legend SVG when ``export_legend_separately=True``).
         Pass ``show_only_track_body=True`` through to ``Figure5.main`` to crop mosaics to long-track body innermost endcaps and autoscale ylims.
         Pass ``global_bounds_max=(x_min, x_max)`` to force the same cm xlim across all mosaic exports (default ``(30.0, 252.0)``); pass ``None`` to leave xlim free.
         Pass ``export_legend_separately=False`` to skip standalone decoder/endcap legend SVGs (e.g. Long/Short variant re-exports that share the primary legend).
         """
         assert 'all' in decoded_seconds_by_session_dict, "decoded_seconds_by_session_dict must include 'all'"
+        if all_animals_separate_series:
+            assert export_across_all_animals, "all_animals_separate_series=True requires export_across_all_animals=True"
         export_folder = Path(export_folder)
         ## Fixed order / row keys for Long/Short variants appended below standard mosaic rows:
         _LS_VARIANT_ROW_SPECS: Tuple[Tuple[str, str, str], ...] = (
@@ -11450,6 +12742,22 @@ class Figure5:
                     _suf = f'_{_suf}'
                 stem = f'{stem}{_suf}'
             return path.with_name(f'{stem}{path.suffix}')
+
+
+        def _subfn_shared_xbin_centers(xbin_centers_by_group: Dict[str, NDArray]) -> NDArray:
+            """One cm x-axis for the across-all mosaic. Mean of per-animal centers when they are not identical."""
+            group_names = list(xbin_centers_by_group.keys())
+            assert len(group_names) > 0, "xbin_centers_by_group is empty"
+            arrays = [np.asarray(xbin_centers_by_group[name], dtype=float) for name in group_names]
+            n_pos = int(len(arrays[0]))
+            for name, arr in zip(group_names, arrays):
+                assert len(arr) == n_pos, f"xbin_centers length mismatch for {name}: {len(arr)} vs {n_pos}"
+            ## END for name, arr in zip(group_names, arrays)...
+
+            stacked = np.vstack(arrays)
+            if not np.allclose(stacked, stacked[0:1], rtol=0.0, atol=1e-3):
+                print(f'WARN: Figure5 across-all xbin centers differ across {group_names}; using the mean cm axis')
+            return np.mean(stacked, axis=0)
 
 
         _base_key: str = 'all'
@@ -11510,6 +12818,17 @@ class Figure5:
                 ## END if 'heuristic-filtered' in _vdict...
             ## END for _variant_key, _pbes_row_key, _replays_row_key in _LS_VARIANT_ROW_SPECS...
         ## END if long_short_variants...
+        _disabled_rows: List[str] = [] if mosaic_rows_to_disable is None else [str(r) for r in mosaic_rows_to_disable]
+        if len(_disabled_rows) > 0:
+            _disabled_set = set(_disabled_rows)
+            _unknown_disable = sorted(_disabled_set.difference(epoch_row_names_list))
+            if len(_unknown_disable) > 0:
+                print(f'WARN: Figure5 mosaic_rows_to_disable names not in built rows (ignored): {_unknown_disable}; built={epoch_row_names_list}')
+            _kept_rows = [r for r in epoch_row_names_list if r not in _disabled_set]
+            assert len(_kept_rows) > 0, f"mosaic_rows_to_disable hid every row; built={epoch_row_names_list}, disable={_disabled_rows}"
+            print(f'Figure5 mosaic_rows_to_disable: hiding {[r for r in epoch_row_names_list if r in _disabled_set]} → keeping {_kept_rows}')
+            epoch_row_names_list = _kept_rows
+        ## END if len(_disabled_rows) > 0...
         epoch_row_names: Tuple[str, ...] = tuple(epoch_row_names_list)
         title_suffix = f" ({' + '.join(title_parts)})" if title_parts else ''
 
@@ -11517,10 +12836,10 @@ class Figure5:
         decoded_seconds_summed_across_animals = cls.sum_group_nested_occupancy(decoded_seconds_by_animal)
         _main_common = dict(active_measured_positions_dfs_dict=None, time_bin_size=time_bin_size, should_max_normalize=should_max_normalize,
                             skip_plotting_measured=True, skip_plotting_all=True, prepare_for_publication=True, export_legend_separately=export_legend_separately, epoch_row_names=epoch_row_names, show_only_track_body=show_only_track_body, global_bounds_max=global_bounds_max)
-        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, enable_spatial_trajectory_filtered_row=enable_spatial_trajectory_filtered_row, replace_pbes_with_config_key=replace_pbes_with_config_key, epoch_row_names=epoch_row_names,
+        out: Dict[str, Any] = dict(enable_heuristic_filtered_row=enable_heuristic_filtered_row, enable_spearman_filtered_row=enable_spearman_filtered_row, enable_subsequence_filtered_row=enable_subsequence_filtered_row, enable_spatial_trajectory_filtered_row=enable_spatial_trajectory_filtered_row, replace_pbes_with_config_key=replace_pbes_with_config_key, epoch_row_names=epoch_row_names, mosaic_rows_to_disable=list(_disabled_rows),
                                    decoded_seconds_by_session=decoded_seconds_by_session, decoded_seconds_by_animal=decoded_seconds_by_animal,
                                    decoded_seconds_summed_across_animals=decoded_seconds_summed_across_animals, measured_seconds_by_animal=measured_seconds_by_animal,
-                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max, merge_across_direction=merge_across_direction, long_short_variants=long_short_variants)
+                                   use_joint_P_x_d_given_t_occupancy=use_joint_P_x_d_given_t_occupancy, global_bounds_max=global_bounds_max, merge_across_direction=merge_across_direction, long_short_variants=long_short_variants, all_animals_separate_series=all_animals_separate_series)
 
         if export_by_session:
             out['by_session'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_by_session, precomputed_measured_occupancy_seconds_dict_dict=measured_seconds_by_session,
@@ -11540,9 +12859,40 @@ class Figure5:
                                         split_by_session=True, outer_group_label_prefix='Animal', num=f'Figure 5 - measured vs most_likely_positions_1D - by animal{title_suffix}',
                                         pdf_export_path=_subfn_export_path('Figure5_by_animal.pdf'), **_animal_track_bounds_kw, **_main_common)
         if export_across_all_animals:
-            out['sum_across_animals'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_summed_across_animals, split_by_session=False,
-                                                 num=f'Figure 5 - measured vs most_likely_positions_1D - sum across animals{title_suffix}',
-                                                 pdf_export_path=_subfn_export_path('Figure5_sum_across_animals.pdf'), **_main_common)
+            _across_main_extra: Dict[str, Any] = {}
+            if session_track_bounds is not None:
+                assert xbin_centers_by_session is not None, "session_track_bounds requires xbin_centers_by_session so across-all occupancy stairs use cm x-axis (cannot overlay cm endcaps on bin-index axes)"
+                if 'animal_track_bounds_df' not in out:
+                    out['animal_track_bounds_df'] = cls._animal_track_bounds_from_session_track_bounds(session_track_bounds)
+                if 'xbin_centers_by_animal' not in out:
+                    out['xbin_centers_by_animal'] = cls._xbin_centers_by_animal_from_session(xbin_centers_by_session)
+                out['across_animals_track_bounds_row'] = cls._mean_track_bounds_row_from_session_track_bounds(session_track_bounds)
+                _across_main_extra['session_track_bounds'] = out['animal_track_bounds_df']
+                _across_main_extra['xbin_centers'] = _subfn_shared_xbin_centers(out['xbin_centers_by_animal'])
+            elif xbin_centers_by_session is not None:
+                if 'xbin_centers_by_animal' not in out:
+                    out['xbin_centers_by_animal'] = cls._xbin_centers_by_animal_from_session(xbin_centers_by_session)
+                _across_main_extra['xbin_centers'] = _subfn_shared_xbin_centers(out['xbin_centers_by_animal'])
+            ## END if session_track_bounds is not None...
+            _animal_periods = next(iter(decoded_seconds_by_animal.values()))
+            _epoch_dict = next(iter(_animal_periods.values()))
+            _across_leaf = next(iter(_epoch_dict.values()))
+            _across_arr = next(iter(_across_leaf.values())) if isinstance(_across_leaf, dict) else _across_leaf
+            _across_arr = np.asarray(_across_arr)
+            if 'xbin_centers' in _across_main_extra:
+                assert len(_across_main_extra['xbin_centers']) == len(_across_arr), f"across-all xbin_centers length {len(_across_main_extra['xbin_centers'])} != occupancy n_pos {len(_across_arr)}"
+            if all_animals_separate_series:
+                _separate_occ, _series_colors = cls.stack_animals_as_separate_occupancy_series(decoded_seconds_by_animal)
+                out['decoded_seconds_all_animals_separate_series'] = _separate_occ
+                out['all_animals_separate_series_colors'] = _series_colors
+                out['all_animals_separate_series'] = cls.main(full_epoch_occupancy_seconds_dict_dict=_separate_occ, split_by_session=False,
+                                                             num=f'Figure 5 - measured vs most_likely_positions_1D - separate animal series{title_suffix}',
+                                                             pdf_export_path=_subfn_export_path('Figure5_all_animals_separate_series.pdf'),
+                                                             decoder_color_overrides=_series_colors, decoded_line_alpha=0.9, **_across_main_extra, **_main_common)
+            else:
+                out['sum_across_animals'] = cls.main(full_epoch_occupancy_seconds_dict_dict=decoded_seconds_summed_across_animals, split_by_session=False,
+                                                     num=f'Figure 5 - measured vs most_likely_positions_1D - sum across animals{title_suffix}',
+                                                     pdf_export_path=_subfn_export_path('Figure5_sum_across_animals.pdf'), **_across_main_extra, **_main_common)
         return out
 
 
@@ -14231,6 +15581,8 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 
     debounce_timer: Optional[threading.Timer] = non_serialized_field(default=None) 
     debounce_delay_ms: int = non_serialized_field(default=300)  # milliseconds
+    # True while __attrs_post_init__ assigns widget values. Observers must not start a Timer until the one synchronous first plot returns.
+    _suspend_widget_change_updates: bool = non_serialized_field(init=False, default=False)
     _update_lock: threading.RLock = non_serialized_field(default=Factory(threading.RLock))
     _hover_posterior_debounce_timer: Optional[threading.Timer] = non_serialized_field(default=None)
     hover_posterior_debounce_delay_ms: int = non_serialized_field(default=75)
@@ -14382,31 +15734,37 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 
     def __attrs_post_init__(self):
         # This method runs after the generated __init__
-        self._init_filtered_dataframes()
-        if self.hover_posterior_data is not None and (not isinstance(self.hover_posterior_data, PosteriorPlottingDatasource)):
-            self.hover_posterior_data = PosteriorPlottingDatasource.from_loaded_containers(self.hover_posterior_data)
+        # Widget .value writes notify _on_widget_change, which would start a Timer while time_bin_size is still ().
+        # That Timer plots the same FigureWidget the synchronous update below is still drawing (xref becomes 'x2 domain domain').
+        self._suspend_widget_change_updates = True
+        try:
+            self._init_filtered_dataframes()
+            if self.hover_posterior_data is not None and (not isinstance(self.hover_posterior_data, PosteriorPlottingDatasource)):
+                self.hover_posterior_data = PosteriorPlottingDatasource.from_loaded_containers(self.hover_posterior_data)
 
-        self._setup_widgets()
-        self._apply_extra_controls_dict()
+            self._setup_widgets()
+            self._apply_extra_controls_dict()
 
-        # Button widgets before first filter update / debounce (on_widget_update_filename needs filename_label)
-        if self.is_figure_widget_mode:
-            self._setup_widgets_buttons()
+            # Button widgets before first filter update / debounce (on_widget_update_filename needs filename_label)
+            if self.is_figure_widget_mode:
+                self._setup_widgets_buttons()
 
-        ## Apply init kwargs (replay_name= / time_bin_size=) onto widgets before first filter update
-        if self._init_replay_name is not None:
-            self.replay_name = self._init_replay_name
-        if self._init_time_bin_size is not None:
-            self.time_bin_size = self._init_time_bin_size
-        else:
-            ## default: first time_bin_size option
-            self.set_initial_selection(a_widget=self.time_bin_size_widget, initial_selection_mode=InitialSelectionModeEnum.FIRST_SELECTED)
+            ## Apply init kwargs (replay_name= / time_bin_size=) onto widgets before first filter update
+            if self._init_replay_name is not None:
+                self.replay_name = self._init_replay_name
+            if self._init_time_bin_size is not None:
+                self.time_bin_size = self._init_time_bin_size
+            else:
+                ## default: first time_bin_size option
+                self.set_initial_selection(a_widget=self.time_bin_size_widget, initial_selection_mode=InitialSelectionModeEnum.FIRST_SELECTED)
 
-        # Initial filtering with default / init-kwarg widget values
-        if getattr(self, 'time_bin_size_widget', None) is not None:
-            self.update_filtered_dataframes(self.replay_name_widget.value, self.time_bin_size_widget.value)
-        # else:
-        #     self.update_filtered_dataframes(self.replay_name_widget.value)
+            # Initial filtering with default / init-kwarg widget values. One main-thread plot; no Timer is running.
+            if getattr(self, 'time_bin_size_widget', None) is not None:
+                self.update_filtered_dataframes(self.replay_name_widget.value, self.time_bin_size_widget.value)
+            # else:
+            #     self.update_filtered_dataframes(self.replay_name_widget.value)
+        finally:
+            self._suspend_widget_change_updates = False
 
 
     
@@ -14936,7 +16294,12 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 
         """
         import threading
-        
+
+        # Init assigns several widgets before time_bin_size is valid. Those notifies must not schedule a plot.
+        if self._suspend_widget_change_updates:
+            self._cancel_pending_debounce()
+            return
+
         # Cancel any pending timer
         if self.debounce_timer:
             self.debounce_timer.cancel()
@@ -16011,7 +17374,10 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         # if time_bin_sizes is None:
         #     print("WARN: time_bin_sizes is None, falling back to widget's values.")
         #     time_bin_sizes = self.time_bin_size
-            
+
+        # A sync plot (init, update_filters) must not overlap a Timer that was scheduled by the widget write that just happened.
+        self._cancel_pending_debounce()
+
         if not time_bin_sizes:
             print("Please select at least one Time Bin Size.")
             return
@@ -16154,20 +17520,20 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                 if did_applying_predicate_fail_for_df_dict[self.active_plot_df_name]:
                     print(f'!!! Warning!!! applying predicates failed for the current active plot df (self.active_plot_df_name: {self.active_plot_df_name})!\n\tthe plotted output has NOT been filtered!')
             ## END with self.output_widget
-        ## END with self._update_lock
-        
-        for k, a_callback_fn in self.on_filtered_dataframes_changed_callback_fns.items():
-            # print(f'k: {k}')
-            try:
-                a_callback_fn(self)
-            except Exception as e:
-                print(f'WARNING: callback_fn[{k}] failed with error: {e}, skipping.')
-                raise
-            
-        ## END for k, a_callback_fn in self.on_filtered_dataframes_changed_callback_fns.items()...
 
-        ## Update the preferred_filename from the dataframe metadata:
-        self.on_widget_update_filename()
+            # Plot callback stays inside the lock. FigureWidget.add_hline is not safe if a Timer thread runs it at the same time.
+            for k, a_callback_fn in self.on_filtered_dataframes_changed_callback_fns.items():
+                # print(f'k: {k}')
+                try:
+                    a_callback_fn(self)
+                except Exception as e:
+                    print(f'WARNING: callback_fn[{k}] failed with error: {e}, skipping.')
+                    raise
+            ## END for k, a_callback_fn in self.on_filtered_dataframes_changed_callback_fns.items()...
+
+            ## Update the preferred_filename from the dataframe metadata:
+            self.on_widget_update_filename()
+        ## END with self._update_lock
 
     
 
