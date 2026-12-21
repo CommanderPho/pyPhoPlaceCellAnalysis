@@ -4331,9 +4331,10 @@ class PrePostDeltaDistributionComparison:
         }
 
 
-    @function_attributes(short_name=None, tags=['stats', 'anova', 'P_Short', 'laps', 'pbe', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['anova_table', 'interaction', 'session_summary'], uses=[], used_by=[], creation_date='2026-12-21', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_track_identity_transition_analysis'])
+    @function_attributes(short_name=None, tags=['stats', 'anova', 'P_Short', 'P_same', 'laps', 'pbe', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['anova_table', 'interaction', 'session_summary'], uses=[], used_by=[], creation_date='2026-12-21', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_track_identity_transition_analysis', 'plot_pre_post_p_same'])
     @classmethod
-    def compute_laps_pbe_two_way_anova(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name', pre_label='pre-delta', post_label='post-delta', aggregation: str = 'mean', short_like_threshold: float = 0.5, use_p_opposite: bool = False) -> Dict[str, Any]:
+    def compute_laps_pbe_two_way_anova(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', long_col: str = 'P_Long', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name',
+                                       pre_label='pre-delta', post_label='post-delta', aggregation: str = 'mean', short_like_threshold: float = 0.5, use_p_opposite: bool = False, use_p_same: bool = False) -> Dict[str, Any]:
         """Repeated-measures 2-way ANOVA of Laps vs PBEs across pre-delta and post-delta.
 
         Session is the subject. The within-session factors are event type (`Laps`, `PBEs`)
@@ -4344,8 +4345,10 @@ class PrePostDeltaDistributionComparison:
         Each session-cell value is either the unweighted mean of finite time-bin `value_col`
         (`aggregation='mean'`) or the fraction of bins with `value_col > short_like_threshold`
         (`aggregation='short_like_fraction'`). If `use_p_opposite=True`, post-delta bins are
-        scored as `1 - value_col` before aggregation. Pass one time-bin size; this method does
-        not split on `time_bin_size`. Only sessions with all four cells enter the ANOVA.
+        scored as `1 - value_col` before aggregation. If `use_p_same=True`, bins are scored as
+        `P_same`: pre-delta `long_col` (default `P_Long`) and post-delta `value_col` (default
+        `P_Short`). Pass one time-bin size; this method does not split on `time_bin_size`.
+        Only sessions with all four cells enter the ANOVA.
 
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
@@ -4361,9 +4364,13 @@ class PrePostDeltaDistributionComparison:
 
         if aggregation not in ('mean', 'short_like_fraction'):
             raise ValueError("aggregation must be 'mean' or 'short_like_fraction'.")
+        if use_p_opposite and use_p_same:
+            raise ValueError('use_p_opposite and use_p_same cannot both be True.')
         if not (0.0 <= short_like_threshold < 1.0):
             raise ValueError('Require 0 <= short_like_threshold < 1.')
         required_cols = [value_col, condition_col, animal_col, session_col]
+        if use_p_same:
+            required_cols = [value_col, long_col, condition_col, animal_col, session_col]
         for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
             missing_cols = set(required_cols).difference(frame.columns)
             if missing_cols:
@@ -4372,19 +4379,31 @@ class PrePostDeltaDistributionComparison:
 
         def _subfn_session_values(df: pd.DataFrame, event_type: str) -> pd.DataFrame:
             empty = pd.DataFrame(columns=['animal', 'session', 'event_type', 'period', 'n_bins', 'value'])
-            work = df.loc[df[condition_col].isin([pre_label, post_label]), [value_col, condition_col, animal_col, session_col]].copy()
+            keep_cols = [value_col, condition_col, animal_col, session_col]
+            if use_p_same:
+                keep_cols = [value_col, long_col, condition_col, animal_col, session_col]
+            work = df.loc[df[condition_col].isin([pre_label, post_label]), keep_cols].copy()
             if work.empty:
                 return empty
             work[value_col] = pd.to_numeric(work[value_col], errors='raise')
-            work = work.dropna(subset=[value_col, condition_col, animal_col, session_col])
+            if use_p_same:
+                work[long_col] = pd.to_numeric(work[long_col], errors='raise')
+            work = work.dropna(subset=keep_cols)
             if work.empty:
                 return empty
             y = work[value_col].to_numpy(dtype=float)
             if (not np.isfinite(y).all()) or np.any((y < 0.0) | (y > 1.0)):
                 raise ValueError(f'{value_col} must contain finite probabilities in [0, 1].')
+            if use_p_same:
+                y_long = work[long_col].to_numpy(dtype=float)
+                if (not np.isfinite(y_long).all()) or np.any((y_long < 0.0) | (y_long > 1.0)):
+                    raise ValueError(f'{long_col} must contain finite probabilities in [0, 1].')
             rows = []
             for (animal, session, period), sess in work.groupby([animal_col, session_col, condition_col], dropna=False, sort=False):
-                vals = sess[value_col].to_numpy(dtype=float)
+                if use_p_same and (period == pre_label):
+                    vals = sess[long_col].to_numpy(dtype=float)
+                else:
+                    vals = sess[value_col].to_numpy(dtype=float)
                 if use_p_opposite and (period == post_label):
                     vals = 1.0 - vals
                 if aggregation == 'mean':
@@ -4448,6 +4467,8 @@ class PrePostDeltaDistributionComparison:
         value_name = value_col
         if use_p_opposite:
             value_name = f'P_opposite({value_col})'
+        if use_p_same:
+            value_name = f'P_same({pre_label}={long_col}, {post_label}={value_col})'
         if aggregation == 'short_like_fraction':
             value_name = f'frac({value_name} > {short_like_threshold:g})'
 
@@ -4459,6 +4480,8 @@ class PrePostDeltaDistributionComparison:
             'aggregation': aggregation,
             'short_like_threshold': float(short_like_threshold) if aggregation == 'short_like_fraction' else None,
             'use_p_opposite': bool(use_p_opposite),
+            'use_p_same': bool(use_p_same),
+            'long_col': long_col,
             'n_sessions': n_sessions,
             'n_animals': n_animals,
             'cell_means': cell_means,
