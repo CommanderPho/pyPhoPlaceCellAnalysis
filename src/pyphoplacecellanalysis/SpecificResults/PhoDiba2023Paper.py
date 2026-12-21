@@ -4331,6 +4331,153 @@ class PrePostDeltaDistributionComparison:
         }
 
 
+    @function_attributes(short_name=None, tags=['stats', 'anova', 'P_Short', 'laps', 'pbe', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['anova_table', 'interaction', 'session_summary'], uses=[], used_by=[], creation_date='2026-12-21', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_track_identity_transition_analysis'])
+    @classmethod
+    def compute_laps_pbe_two_way_anova(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name', pre_label='pre-delta', post_label='post-delta', aggregation: str = 'mean', short_like_threshold: float = 0.5, use_p_opposite: bool = False) -> Dict[str, Any]:
+        """Repeated-measures 2-way ANOVA of Laps vs PBEs across pre-delta and post-delta.
+
+        Session is the subject. The within-session factors are event type (`Laps`, `PBEs`)
+        and period (`pre_label`, `post_label`). The interaction tests whether the pre-to-post
+        change differs between Laps and PBEs:
+            (PBE post - PBE pre) - (Lap post - Lap pre)
+
+        Each session-cell value is either the unweighted mean of finite time-bin `value_col`
+        (`aggregation='mean'`) or the fraction of bins with `value_col > short_like_threshold`
+        (`aggregation='short_like_fraction'`). If `use_p_opposite=True`, post-delta bins are
+        scored as `1 - value_col` before aggregation. Pass one time-bin size; this method does
+        not split on `time_bin_size`. Only sessions with all four cells enter the ANOVA.
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            out = PrePostDeltaDistributionComparison.compute_laps_pbe_two_way_anova(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            out['interaction']['p_value']
+            out['anova_table']
+        """
+        from statsmodels.stats.anova import AnovaRM
+
+        if aggregation not in ('mean', 'short_like_fraction'):
+            raise ValueError("aggregation must be 'mean' or 'short_like_fraction'.")
+        if not (0.0 <= short_like_threshold < 1.0):
+            raise ValueError('Require 0 <= short_like_threshold < 1.')
+        required_cols = [value_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            missing_cols = set(required_cols).difference(frame.columns)
+            if missing_cols:
+                raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        def _subfn_session_values(df: pd.DataFrame, event_type: str) -> pd.DataFrame:
+            empty = pd.DataFrame(columns=['animal', 'session', 'event_type', 'period', 'n_bins', 'value'])
+            work = df.loc[df[condition_col].isin([pre_label, post_label]), [value_col, condition_col, animal_col, session_col]].copy()
+            if work.empty:
+                return empty
+            work[value_col] = pd.to_numeric(work[value_col], errors='raise')
+            work = work.dropna(subset=[value_col, condition_col, animal_col, session_col])
+            if work.empty:
+                return empty
+            y = work[value_col].to_numpy(dtype=float)
+            if (not np.isfinite(y).all()) or np.any((y < 0.0) | (y > 1.0)):
+                raise ValueError(f'{value_col} must contain finite probabilities in [0, 1].')
+            rows = []
+            for (animal, session, period), sess in work.groupby([animal_col, session_col, condition_col], dropna=False, sort=False):
+                vals = sess[value_col].to_numpy(dtype=float)
+                if use_p_opposite and (period == post_label):
+                    vals = 1.0 - vals
+                if aggregation == 'mean':
+                    cell_value = float(vals.mean())
+                else:
+                    cell_value = float(np.mean(vals > short_like_threshold))
+                rows.append({
+                    'animal': animal,
+                    'session': session,
+                    'event_type': event_type,
+                    'period': period,
+                    'n_bins': int(vals.size),
+                    'value': cell_value,
+                })
+            ## END for (animal, session, period), sess in work.groupby([animal_col, session_col, condition_col], dropna=False, sort=False)...
+
+            if not rows:
+                return empty
+            return pd.DataFrame(rows)
+
+        long = pd.concat([
+            _subfn_session_values(laps_df, 'Laps'),
+            _subfn_session_values(pbe_df, 'PBEs'),
+        ], ignore_index=True)
+        if long.empty:
+            raise ValueError('No finite session cells were available for the 2-way ANOVA.')
+
+        long['subject'] = long['animal'].astype(str) + '|' + long['session'].astype(str)
+        required_cells = {('Laps', pre_label), ('Laps', post_label), ('PBEs', pre_label), ('PBEs', post_label)}
+        complete_subjects = []
+        for subject, sub in long.groupby('subject', sort=False):
+            observed_cells = set(zip(sub['event_type'], sub['period']))
+            if (len(sub) == 4) and (observed_cells == required_cells):
+                complete_subjects.append(subject)
+        ## END for subject, sub in long.groupby('subject', sort=False)...
+        long = long.loc[long['subject'].isin(complete_subjects)].copy().reset_index(drop=True)
+        n_sessions = int(long['subject'].nunique()) if not long.empty else 0
+        n_animals = int(long['animal'].nunique()) if n_sessions > 0 else 0
+        if n_sessions < 2:
+            raise ValueError('Need at least 2 sessions with Laps and PBEs in both pre-delta and post-delta.')
+
+        session_summary = long.pivot(index=['animal', 'session', 'subject'], columns=['event_type', 'period'], values='value')
+        session_summary.columns = [f'{event_type}_{period}' for event_type, period in session_summary.columns]
+        session_summary = session_summary.reset_index()
+        n_bins_wide = long.pivot(index=['animal', 'session', 'subject'], columns=['event_type', 'period'], values='n_bins')
+        n_bins_wide.columns = [f'n_bins_{event_type}_{period}' for event_type, period in n_bins_wide.columns]
+        session_summary = session_summary.merge(n_bins_wide.reset_index(), on=['animal', 'session', 'subject'], how='left')
+
+        cell_means = long.groupby(['event_type', 'period'], sort=False)['value'].mean().unstack('period')
+        rm_fit = AnovaRM(long, depvar='value', subject='subject', within=['event_type', 'period']).fit()
+        anova_table = rm_fit.anova_table.reset_index().rename(columns={'index': 'effect'})
+        interaction_row = anova_table.loc[anova_table['effect'] == 'event_type:period']
+        if interaction_row.empty:
+            raise RuntimeError('Repeated-measures ANOVA table is missing the event_type:period interaction.')
+        interaction_f = float(interaction_row['F Value'].iloc[0])
+        interaction_df_num = float(interaction_row['Num DF'].iloc[0])
+        interaction_df_den = float(interaction_row['Den DF'].iloc[0])
+        interaction_p = float(interaction_row['Pr > F'].iloc[0])
+        interaction_partial_eta_sq = float((interaction_f * interaction_df_num) / ((interaction_f * interaction_df_num) + interaction_df_den))
+
+        value_name = value_col
+        if use_p_opposite:
+            value_name = f'P_opposite({value_col})'
+        if aggregation == 'short_like_fraction':
+            value_name = f'frac({value_name} > {short_like_threshold:g})'
+
+        return {
+            'comparison': f'2-way RM ANOVA: event type (Laps, PBEs) x period ({pre_label}, {post_label}) on {value_name}',
+            'sampling_unit': 'session',
+            'value_col': value_col,
+            'value_name': value_name,
+            'aggregation': aggregation,
+            'short_like_threshold': float(short_like_threshold) if aggregation == 'short_like_fraction' else None,
+            'use_p_opposite': bool(use_p_opposite),
+            'n_sessions': n_sessions,
+            'n_animals': n_animals,
+            'cell_means': cell_means,
+            'session_summary': session_summary,
+            'anova_table': anova_table,
+            'p_value': interaction_p,
+            'interaction': {
+                'effect': 'event_type:period',
+                'estimate_name': '(PBE post - PBE pre) - (Lap post - Lap pre)',
+                'F': interaction_f,
+                'df_num': interaction_df_num,
+                'df_den': interaction_df_den,
+                'p_value': interaction_p,
+                'partial_eta_sq': interaction_partial_eta_sq,
+            },
+            'status': 'ok; repeated-measures 2-way ANOVA with session as subject. Interaction is the Laps vs PBEs x pre/post-delta term.',
+        }
+
+
     @function_attributes(short_name=None, tags=['stats', 'P_Long', 'P_Short', 'laps', 'pbe', 'long-like', 'short-like', 'occupancy', 'pre-post-delta'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-17', related_items=['compute_extreme_context_occupancy', 'compute_laps_vs_pbe_session_mean_p_short', 'plot_fig2_style_summary_four_bar'])
     @classmethod
     def compute_pre_long_like_vs_post_short_like_occupancy(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, long_col: str = 'P_Long', short_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category', animal_col: str = 'animal', session_col: str = 'session_name',
