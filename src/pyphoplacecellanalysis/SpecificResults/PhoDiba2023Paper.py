@@ -4122,6 +4122,11 @@ class PrePostDeltaDistributionComparison:
         session-mean PBE minus session-mean Laps. Inference is a two-sided session-level
         sign-flip test (sessions treated as exchangeable; within-animal dependence ignored).
 
+        Also returns `p_opposite_did` for sessions with Laps and PBEs in both periods.
+        Pre-delta `P_opposite` is `P_Short`; post-delta `P_opposite` is `P_Long = 1 - P_Short`.
+        The plotted gaps are `P_opposite_PBE - P_opposite_Laps`. The DiD effect is
+        `(post gap) - (pre gap)`, tested with the same two-sided session sign-flip.
+
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
 
@@ -4131,6 +4136,7 @@ class PrePostDeltaDistributionComparison:
             )
             out['pre-delta']['p_value']
             out['post-delta']['mean_difference_pbe_minus_laps']
+            out['p_opposite_did']['p_value']
         """
         if n_permutations < 1:
             raise ValueError('n_permutations must be >= 1.')
@@ -4141,7 +4147,7 @@ class PrePostDeltaDistributionComparison:
                 raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
         ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
 
-        def _subfn_paired_sign_flip(effects: np.ndarray, n_permutations: int, rng: np.random.Generator) -> Dict[str, Any]:
+        def _subfn_paired_sign_flip(effects: np.ndarray, n_permutations: int, rng: np.random.Generator, effect: str = 'mean_difference_pbe_minus_laps') -> Dict[str, Any]:
             effects = np.asarray(effects, dtype=float)
             n_units = int(effects.size)
             if n_units < 1:
@@ -4149,7 +4155,7 @@ class PrePostDeltaDistributionComparison:
                     'p_value': None,
                     'observed_mean_difference_pbe_minus_laps': None,
                     'null_mean_differences': None,
-                    'effect': 'mean_difference_pbe_minus_laps',
+                    'effect': effect,
                     'sampling_unit': 'session',
                     'n_units': n_units,
                     'exact': False,
@@ -4180,7 +4186,7 @@ class PrePostDeltaDistributionComparison:
                 'p_value': float(p_value),
                 'observed_mean_difference_pbe_minus_laps': observed,
                 'null_mean_differences': null_means,
-                'effect': 'mean_difference_pbe_minus_laps',
+                'effect': effect,
                 'sampling_unit': 'session',
                 'n_units': n_units,
                 'exact': bool(use_exact),
@@ -4273,6 +4279,47 @@ class PrePostDeltaDistributionComparison:
         session_summary = pre_wide.merge(post_wide, on=['animal', 'session'], how='outer')
         session_summary = session_summary.reindex(columns=summary_cols).reset_index(drop=True)
 
+        complete_mean_cols = ['mean_laps_pre', 'mean_pbe_pre', 'mean_laps_post', 'mean_pbe_post']
+        complete_sessions = session_summary.dropna(subset=complete_mean_cols).copy()
+        did_gap_cols = ['p_opposite_laps_pre', 'p_opposite_pbe_pre', 'p_opposite_laps_post', 'p_opposite_pbe_post', 'pre_gap', 'post_gap', 'did']
+        if len(complete_sessions) > 0:
+            complete_sessions['p_opposite_laps_pre'] = complete_sessions['mean_laps_pre'].to_numpy(dtype=float)
+            complete_sessions['p_opposite_pbe_pre'] = complete_sessions['mean_pbe_pre'].to_numpy(dtype=float)
+            complete_sessions['p_opposite_laps_post'] = 1.0 - complete_sessions['mean_laps_post'].to_numpy(dtype=float) # P_Long
+            complete_sessions['p_opposite_pbe_post'] = 1.0 - complete_sessions['mean_pbe_post'].to_numpy(dtype=float) # P_Long
+            complete_sessions['pre_gap'] = complete_sessions['p_opposite_pbe_pre'].to_numpy(dtype=float) - complete_sessions['p_opposite_laps_pre'].to_numpy(dtype=float)
+            complete_sessions['post_gap'] = complete_sessions['p_opposite_pbe_post'].to_numpy(dtype=float) - complete_sessions['p_opposite_laps_post'].to_numpy(dtype=float)
+            complete_sessions['did'] = complete_sessions['post_gap'].to_numpy(dtype=float) - complete_sessions['pre_gap'].to_numpy(dtype=float)
+            did_effects = complete_sessions['did'].to_numpy(dtype=float)
+            did_permutation_results = _subfn_paired_sign_flip(did_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
+            did_p_value = did_permutation_results.get('p_value')
+            mean_pre_gap = float(np.mean(complete_sessions['pre_gap'].to_numpy(dtype=float)))
+            mean_post_gap = float(np.mean(complete_sessions['post_gap'].to_numpy(dtype=float)))
+            mean_did = float(np.mean(did_effects))
+        else:
+            complete_sessions = complete_sessions.reindex(columns=[*summary_cols, *did_gap_cols])
+            did_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
+            did_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
+            did_p_value = None
+            mean_pre_gap = np.nan
+            mean_post_gap = np.nan
+            mean_did = np.nan
+        n_complete_sessions = int(len(complete_sessions))
+        n_complete_animals = int(complete_sessions['animal'].nunique()) if n_complete_sessions > 0 else 0
+        p_opposite_did = {
+            'comparison': f'P_opposite PBE-Laps gap {post_label} minus {pre_label}',
+            'sampling_unit': 'session',
+            'p_value_effect': 'mean_did_post_gap_minus_pre_gap',
+            'pre_gap': mean_pre_gap,
+            'post_gap': mean_post_gap,
+            'did': mean_did,
+            'p_value': did_p_value,
+            'permutation_results': did_permutation_results,
+            'n_sessions': n_complete_sessions,
+            'n_animals': n_complete_animals,
+            'session_summary': complete_sessions.reset_index(drop=True),
+        }
+
         return {
             'comparison': f'Laps {pre_label} vs PBEs {pre_label}; Laps {post_label} vs PBEs {post_label}',
             'sampling_unit': 'session',
@@ -4280,6 +4327,7 @@ class PrePostDeltaDistributionComparison:
             'session_summary': session_summary,
             pre_label: pre_result,
             post_label: post_result,
+            'p_opposite_did': p_opposite_did,
         }
 
 
