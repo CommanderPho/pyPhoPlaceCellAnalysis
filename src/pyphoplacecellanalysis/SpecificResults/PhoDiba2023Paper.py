@@ -17465,7 +17465,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                     legend_groups_to_hide = (deepcopy(non_selected_options))
                 else:
                     legend_groups_to_hide = [] # Hide none. df_filter.time_bin_size # [0.05]
-                    
+                
                 #TODO 2025-04-09 14:00: - [ ] Customization here -- which are enabled by default            
 
                 # extra_plot_kwargs = deepcopy(extra_plot_kwargs)
