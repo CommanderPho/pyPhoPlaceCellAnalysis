@@ -25,7 +25,7 @@ import re
 from copy import deepcopy
 
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Any
+from typing import List, Dict, Optional, Tuple, Any, Sequence
 import nptyping as ND
 from nptyping import NDArray
 import numpy as np
@@ -3323,12 +3323,13 @@ def is_file_most_recent(all_parsed_df: pd.DataFrame, most_recent_parsed_df: pd.D
 
 
 @function_attributes(short_name=None, tags=['MAIN', 'across_sessions'], input_requires=[], output_provides=[], uses=['find_csv_files', 'find_HDF5_files', 'find_most_recent_files', '_new_process_csv_files', '_common_cleanup_operations'], used_by=[], creation_date='2024-04-15 08:47', related_items=[])
-def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None, collected_outputs_directory: Optional[Path]=None, debug_print: bool = False, include_h5: bool = False):
+def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None, collected_outputs_directory: Optional[Path]=None, debug_print: bool = False, include_h5: bool = False, enabled_fat_time_bin_sizes: Optional[Sequence[float]] = None):
     """ Discovers all exported CSV files in collected_outputs, parses their filenames to determine the most recent one for each session, and builds joined dataframes from these values.
     
     #TODO 2024-10-23 05:12: - [ ] updated to use the modern `_new_process_csv_files`-based approach
 
     include_h5 (bool): If True, also discover/parse H5 export metadata (contents are still not loaded here). Default False to avoid scanning large H5 directories when only CSVs are needed.
+    enabled_fat_time_bin_sizes (Optional[Sequence[float]]): If set, only FAT CSVs whose filename tbin matches one of these sizes are read/concatenated. None loads every cutoff-eligible FAT tbin. Non-FAT exports are not filtered.
     
     from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import load_across_sessions_exported_files
     final_sessions, sessions_t_delta_tuple, df_results, (most_recent_parsed_csv_files_df, all_parsed_csv_files_df, csv_files, csv_sessions), (most_recent_parsed_h5_files_df, all_parsed_h5_files_df, h5_files, h5_sessions), excluded_or_outdated_files_list = load_across_sessions_exported_files(collected_outputs_directory=collected_outputs_directory, cuttoff_date=cuttoff_date, debug_print=True)
@@ -3427,7 +3428,7 @@ def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None,
     Assert.path_exists(all_session_experiment_experience_csv_path)
     ## NEW `parsed_csv_files_df1-based approach 2024-07-11 - 
     ## INPUTS: parsed_csv_files_df
-    dict_results, df_results, excluded_or_outdated_files_list = _new_process_csv_files(parsed_csv_files_df=most_recent_parsed_csv_files_df, t_delta_dict=t_delta_dict, cuttoff_date=cuttoff_date, known_bad_session_strs=known_bad_session_strs, all_session_experiment_experience_csv_path=all_session_experiment_experience_csv_path, debug_print=False) # , known_bad_session_strs=known_bad_session_strs
+    dict_results, df_results, excluded_or_outdated_files_list = _new_process_csv_files(parsed_csv_files_df=most_recent_parsed_csv_files_df, t_delta_dict=t_delta_dict, cuttoff_date=cuttoff_date, known_bad_session_strs=known_bad_session_strs, all_session_experiment_experience_csv_path=all_session_experiment_experience_csv_path, debug_print=False, enabled_fat_time_bin_sizes=enabled_fat_time_bin_sizes) # , known_bad_session_strs=known_bad_session_strs
     ## Drop per-session dict copies immediately — only concatenated dfs are needed here
     del dict_results
     (all_sessions_laps_df, all_sessions_ripple_df, all_sessions_laps_time_bin_df, all_sessions_ripple_time_bin_df, all_sessions_simple_pearson_laps_df, all_sessions_simple_pearson_ripple_df, all_sessions_wcorr_laps_df, all_sessions_wcorr_ripple_df, all_sessions_all_scores_ripple_df, all_sessions_merged_complete_epoch_stats_df, *final_sessions_loaded_extra_dfs_list) = df_results
@@ -3722,7 +3723,7 @@ def _subfn_new_df_process_and_load_exported_file(file_path, loaded_dict: Dict, s
 
 
 @function_attributes(short_name=None, tags=['csv'], input_requires=[], output_provides=[], uses=['_new_df_process_and_load_exported_file', 'recover_user_annotation_and_is_valid_columns', '_concat_all_dicts_to_dfs', 'load_and_apply_session_experience_rank_csv'], used_by=[], creation_date='2024-07-11 17:11', related_items=[])
-def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict, cuttoff_date=None, known_bad_session_strs=[], all_session_experiment_experience_csv_path:Path=None, debug_print=False):
+def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict, cuttoff_date=None, known_bad_session_strs=[], all_session_experiment_experience_csv_path:Path=None, debug_print=False, enabled_fat_time_bin_sizes: Optional[Sequence[float]] = None):
     """  NEW `parsed_csv_files_df1-based approach 2024-07-11 
     # We now have the correct and parsed filepaths for each of the exported .csvs, now we need to actually load them and concatenate them toggether across sessions.
     # Extract each of the separate files from the sessions:
@@ -3798,6 +3799,7 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
     fat_session_replay_keys = set((str(a_row.session), a_row.custom_replay_name) for a_row in parsed_csv_files_df.itertuples(index=False) if a_row.file_type == 'FAT')
 
     excluded_or_outdated_files_list = []
+    _enabled_fat_tbins = None if (enabled_fat_time_bin_sizes is None) else np.asarray(list(enabled_fat_time_bin_sizes), dtype=float)
     for index, row in parsed_csv_files_df.iterrows():
         session_str = str(row['session'])
         if session_str in known_bad_session_strs:
@@ -3820,6 +3822,16 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
             if export_datetime < cuttoff_date:
                 if debug_print:
                     print(f'Skipping "{session_str}" because export_datetime = "{export_datetime}" is less than cuttoff_date = "{cuttoff_date}".')
+                excluded_or_outdated_files_list.append(row['path']) ## mark file for exclusion/removal
+                continue
+
+        if (file_type == 'FAT') and (_enabled_fat_tbins is not None):
+            ## Skip unread FAT CSVs whose filename tbin is not in enabled_fat_time_bin_sizes (compare as float so '0.025' matches 0.025)
+            _fat_tbin = try_convert_to_float(decoding_time_bin_size_str, default_val=np.nan)
+            _is_enabled_fat_tbin = (not np.isnan(_fat_tbin)) and bool(np.any(np.isclose(_enabled_fat_tbins, float(_fat_tbin), rtol=0.0, atol=1e-9, equal_nan=False)))
+            if not _is_enabled_fat_tbin:
+                if debug_print:
+                    print(f"Skipping FAT '{row['path']}' because decoding_time_bin_size_str='{decoding_time_bin_size_str}' is not in enabled_fat_time_bin_sizes={list(enabled_fat_time_bin_sizes)}.")
                 excluded_or_outdated_files_list.append(row['path']) ## mark file for exclusion/removal
                 continue
             
@@ -5273,7 +5285,6 @@ class AcrossSessionHelpers:
         if (fat_df is None) or (len(fat_df) == 0) or (shuffle_df is None) or (len(shuffle_df) == 0):
             return fat_df
 
-        fat_df = deepcopy(fat_df)
         n_rows_before: int = len(fat_df)
         shuffle_df, transfer_col_names = cls.prepare_epoch_score_shuffle_transfer_columns(shuffle_df)
         transfer_col_names = [c for c in transfer_col_names if c not in fat_df.columns]
@@ -5282,7 +5293,23 @@ class AcrossSessionHelpers:
                 print('WARN: merge_epoch_score_shuffle_onto_fat_df: no new shuffle transfer columns to add; skipping.')
             return fat_df
 
-        left_df: pd.DataFrame = deepcopy(fat_df)
+        left_join_col: Optional[str] = None
+        for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start'):
+            if a_candidate_col in fat_df.columns:
+                left_join_col = a_candidate_col
+                break
+        ## END for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start')....
+
+        if left_join_col is None:
+            if debug_print:
+                print('WARN: merge_epoch_score_shuffle_onto_fat_df: FAT_df missing epoch-start join column; skipping.')
+            return fat_df
+
+        ## Slim join frame only: do not deepcopy the full FAT table. Transfer columns are written onto fat_df in place.
+        left_col_names: List[str] = [c for c in ('session_name', 'custom_replay_name', 'time_bin_size', 'known_named_decoding_epochs_type') if c in fat_df.columns]
+        if left_join_col not in left_col_names:
+            left_col_names.append(left_join_col)
+        left_df: pd.DataFrame = fat_df.loc[:, left_col_names].copy()
         right_df: pd.DataFrame = deepcopy(shuffle_df)
         for a_df in (left_df, right_df):
             if 'session_name' in a_df.columns:
@@ -5295,17 +5322,6 @@ class AcrossSessionHelpers:
                 a_df['time_bin_size'] = pd.to_numeric(a_df['time_bin_size'], errors='coerce')
         ## END for a_df in (left_df, right_df)....
 
-        left_join_col: Optional[str] = None
-        for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start'):
-            if a_candidate_col in left_df.columns:
-                left_join_col = a_candidate_col
-                break
-        ## END for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start')....
-
-        if left_join_col is None:
-            if debug_print:
-                print('WARN: merge_epoch_score_shuffle_onto_fat_df: FAT_df missing epoch-start join column; skipping.')
-            return fat_df
         if 'start' not in right_df.columns:
             if debug_print:
                 print('WARN: merge_epoch_score_shuffle_onto_fat_df: shuffle_df missing "start"; skipping.')
@@ -5364,7 +5380,6 @@ class AcrossSessionHelpers:
         if (fat_df is None) or (len(fat_df) == 0) or (pbe_flickering_df is None) or (len(pbe_flickering_df) == 0):
             return fat_df
 
-        fat_df = deepcopy(fat_df)
         n_rows_before: int = len(fat_df)
         right_df: pd.DataFrame = deepcopy(pbe_flickering_df)
         if 'epoch_type' in right_df.columns:
@@ -5382,21 +5397,9 @@ class AcrossSessionHelpers:
                 print('WARN: merge_pbe_flickering_onto_fat_df: no new flickering transfer columns to add; skipping.')
             return fat_df
 
-        left_df: pd.DataFrame = deepcopy(fat_df)
-        for a_df in (left_df, right_df):
-            if 'session_name' in a_df.columns:
-                a_df['session_name'] = a_df['session_name'].astype(str).str.replace('_', '-')
-            if 'custom_replay_name' in a_df.columns:
-                a_df['custom_replay_name'] = a_df['custom_replay_name'].astype(str)
-                a_df['custom_replay_name'] = ExportValueNameCleaner.clean_all(name_list=a_df['custom_replay_name'].to_list(), return_only_unique=False)
-                a_df['custom_replay_name'] = a_df['custom_replay_name'].str.replace('_', '-')
-            if 'time_bin_size' in a_df.columns:
-                a_df['time_bin_size'] = pd.to_numeric(a_df['time_bin_size'], errors='coerce')
-        ## END for a_df in (left_df, right_df)....
-
         left_join_col: Optional[str] = None
         for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start'):
-            if a_candidate_col in left_df.columns:
+            if a_candidate_col in fat_df.columns:
                 left_join_col = a_candidate_col
                 break
         ## END for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start')....
@@ -5408,6 +5411,22 @@ class AcrossSessionHelpers:
             if debug_print:
                 print('WARN: merge_pbe_flickering_onto_fat_df: pbe_flickering_df missing "start"; skipping.')
             return fat_df
+
+        ## Slim join frame only: do not deepcopy the full FAT table. Transfer columns are written onto fat_df in place.
+        left_col_names: List[str] = [c for c in ('session_name', 'custom_replay_name', 'time_bin_size', 'known_named_decoding_epochs_type') if c in fat_df.columns]
+        if left_join_col not in left_col_names:
+            left_col_names.append(left_join_col)
+        left_df: pd.DataFrame = fat_df.loc[:, left_col_names].copy()
+        for a_df in (left_df, right_df):
+            if 'session_name' in a_df.columns:
+                a_df['session_name'] = a_df['session_name'].astype(str).str.replace('_', '-')
+            if 'custom_replay_name' in a_df.columns:
+                a_df['custom_replay_name'] = a_df['custom_replay_name'].astype(str)
+                a_df['custom_replay_name'] = ExportValueNameCleaner.clean_all(name_list=a_df['custom_replay_name'].to_list(), return_only_unique=False)
+                a_df['custom_replay_name'] = a_df['custom_replay_name'].str.replace('_', '-')
+            if 'time_bin_size' in a_df.columns:
+                a_df['time_bin_size'] = pd.to_numeric(a_df['time_bin_size'], errors='coerce')
+        ## END for a_df in (left_df, right_df)....
 
         left_df['_flicker_join_start'] = pd.to_numeric(left_df[left_join_col], errors='coerce')
         right_df['_flicker_join_start'] = pd.to_numeric(right_df['start'], errors='coerce')
