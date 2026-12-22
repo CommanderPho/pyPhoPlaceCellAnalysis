@@ -4545,10 +4545,118 @@ class PrePostDeltaDistributionComparison:
         }
 
 
-    @function_attributes(short_name=None, tags=['stats', 'P_Long', 'P_Short', 'laps', 'pbe', 'long-like', 'short-like', 'occupancy', 'pre-post-delta'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-17', related_items=['compute_extreme_context_occupancy', 'compute_laps_vs_pbe_session_mean_p_short', 'plot_fig2_style_summary_four_bar'])
+    @function_attributes(short_name=None, tags=['stats', 'histogram', 'P_Long', 'P_Short', 'laps', 'pbe', 'pre-post-delta'], input_requires=[], output_provides=['hist_counts_df'], uses=[], used_by=['compute_pre_long_like_vs_post_short_like_occupancy'], creation_date='2026-12-22', related_items=['compute_pre_long_like_vs_post_short_like_occupancy'])
+    @classmethod
+    def compute_session_matching_context_hist_counts(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, long_col: str = 'P_Long', short_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category', animal_col: str = 'animal', session_col: str = 'session_name',
+                                                     pre_label: str = 'pre-delta', post_label: str = 'post-delta',
+                                                     hist_n_bins: int = 11, hist_range: Tuple[float, float] = (0.0, 1.0), hist_bin_edges: Optional[Sequence[float]] = None) -> Dict[str, Any]:
+        """Raw matching-context histogram bin counts for each session, pre/post-delta, Laps and PBEs.
+
+        For every `(event_type, animal, session, period)` slice with valid bins:
+            pre-delta: histogram of `long_col` (`P_Long`)
+            post-delta: histogram of `short_col` (`P_Short`)
+        One row per histogram bin. Default bins match Figure 4: `hist_n_bins=11` on `[0, 1]`
+        (`np.histogram(..., bins=11, range=(0.0, 1.0))`). Pass `hist_bin_edges` to override.
+        Pass one time-bin size; this method does not split on `time_bin_size`.
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            hist_out = PrePostDeltaDistributionComparison.compute_session_matching_context_hist_counts(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            hist_out['hist_counts_df']
+        """
+        if hist_n_bins < 1:
+            raise ValueError('hist_n_bins must be >= 1.')
+        if hist_bin_edges is None:
+            hist_range_lo, hist_range_hi = float(hist_range[0]), float(hist_range[1])
+            if not (hist_range_lo < hist_range_hi):
+                raise ValueError('Require hist_range[0] < hist_range[1].')
+            resolved_hist_bin_edges = np.linspace(hist_range_lo, hist_range_hi, int(hist_n_bins) + 1)
+        else:
+            resolved_hist_bin_edges = np.asarray(hist_bin_edges, dtype=float)
+            if (resolved_hist_bin_edges.ndim != 1) or (resolved_hist_bin_edges.size < 2):
+                raise ValueError('hist_bin_edges must be a 1D sequence of at least 2 edges.')
+            if np.any(np.diff(resolved_hist_bin_edges) <= 0.0):
+                raise ValueError('hist_bin_edges must be strictly increasing.')
+        required_cols = [long_col, short_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            missing_cols = set(required_cols).difference(frame.columns)
+            if missing_cols:
+                raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        def _subfn_period_hist_counts(df: pd.DataFrame, event_type: str, period_label: str, prob_col: str, hist_edges: np.ndarray) -> List[Dict[str, Any]]:
+            rows: List[Dict[str, Any]] = []
+            period = df.loc[df[condition_col] == period_label, [prob_col, animal_col, session_col]].copy()
+            if period.empty:
+                return rows
+            period[prob_col] = pd.to_numeric(period[prob_col], errors='raise')
+            period = period.dropna(subset=[prob_col, animal_col, session_col])
+            if period.empty:
+                return rows
+            y = period[prob_col].to_numpy(dtype=float)
+            if (not np.isfinite(y).all()) or np.any((y < 0.0) | (y > 1.0)):
+                raise ValueError(f'{prob_col} must contain finite probabilities in [0, 1].')
+            n_hist_bins_local = int(hist_edges.size - 1)
+            for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False):
+                vals = sess[prob_col].to_numpy(dtype=float)
+                n_time_bins = int(vals.size)
+                counts, _ = np.histogram(vals, bins=hist_edges)
+                for bin_idx in range(n_hist_bins_local):
+                    bin_left = float(hist_edges[bin_idx])
+                    bin_right = float(hist_edges[bin_idx + 1])
+                    count = int(counts[bin_idx])
+                    rows.append({
+                        'event_type': event_type,
+                        'animal': animal,
+                        'session': session,
+                        'period': period_label,
+                        'value_col': prob_col,
+                        'n': n_time_bins,
+                        'bin_idx': int(bin_idx),
+                        'bin_left': bin_left,
+                        'bin_right': bin_right,
+                        'bin_center': 0.5 * (bin_left + bin_right),
+                        'count': count,
+                        'density': (float(count) / float(n_time_bins)) if n_time_bins > 0 else np.nan,
+                    })
+                ## END for bin_idx in range(n_hist_bins_local)...
+
+            ## END for (animal, session), sess in period.groupby([animal_col, session_col], dropna=False, sort=False)...
+
+            return rows
+
+        hist_rows: List[Dict[str, Any]] = []
+        for event_type, df in (('laps', laps_df), ('pbes', pbe_df)):
+            for period_label, prob_col in ((pre_label, long_col), (post_label, short_col)):
+                hist_rows.extend(_subfn_period_hist_counts(df, event_type, period_label, prob_col, resolved_hist_bin_edges))
+            ## END for period_label, prob_col in ((pre_label, long_col), (post_label, short_col))...
+
+        ## END for event_type, df in (('laps', laps_df), ('pbes', pbe_df))...
+
+        hist_count_cols = [
+            'event_type', 'animal', 'session', 'period', 'value_col', 'n',
+            'bin_idx', 'bin_left', 'bin_right', 'bin_center', 'count', 'density',
+        ]
+        hist_counts_df = pd.DataFrame(hist_rows, columns=hist_count_cols)
+        return {
+            'long_col': long_col,
+            'short_col': short_col,
+            'hist_n_bins': int(resolved_hist_bin_edges.size - 1),
+            'hist_bin_edges': resolved_hist_bin_edges,
+            'hist_counts_df': hist_counts_df,
+            'status': 'ok; matching-context histogram counts (pre P_Long, post P_Short) for each session, Laps and PBEs.',
+        }
+
+
+    @function_attributes(short_name=None, tags=['stats', 'P_Long', 'P_Short', 'laps', 'pbe', 'long-like', 'short-like', 'occupancy', 'pre-post-delta', 'histogram'], input_requires=[], output_provides=['session_summary', 'hist_counts_df'], uses=['compute_session_matching_context_hist_counts'], used_by=[], creation_date='2026-12-17', related_items=['compute_session_matching_context_hist_counts', 'compute_extreme_context_occupancy', 'compute_laps_vs_pbe_session_mean_p_short', 'plot_fig2_style_summary_four_bar'])
     @classmethod
     def compute_pre_long_like_vs_post_short_like_occupancy(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, long_col: str = 'P_Long', short_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category', animal_col: str = 'animal', session_col: str = 'session_name',
-                                                           pre_label: str = 'pre-delta', post_label: str = 'post-delta', threshold: float = 0.9, n_permutations: int = 10000, random_state=None) -> Dict[str, Any]:
+                                                           pre_label: str = 'pre-delta', post_label: str = 'post-delta', threshold: float = 0.9, n_permutations: int = 10000, random_state=None,
+                                                           hist_n_bins: int = 11, hist_range: Tuple[float, float] = (0.0, 1.0), hist_bin_edges: Optional[Sequence[float]] = None) -> Dict[str, Any]:
         """For Laps and PBEs separately, compare pre-delta Long-like fraction (`P_Long > threshold`)
         to post-delta Short-like fraction (`P_Short > threshold`).
 
@@ -4570,6 +4678,10 @@ class PrePostDeltaDistributionComparison:
         `mean_post = frac_short_like_post`, and `mean_difference_post_minus_pre` aliases in
         their `session_summary` for direct use with `plot_fig2_style_summary_four_bar`.
 
+        `out['hist_counts_df']` is produced by `compute_session_matching_context_hist_counts`:
+        raw matching-context histogram bin counts for every session that has valid bins in a
+        given `(event_type, period)` slice (pre-delta `long_col`, post-delta `short_col`).
+
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
 
@@ -4578,6 +4690,7 @@ class PrePostDeltaDistributionComparison:
                 filtered_all_sessions_ripple_time_bin_df,
             )
             out['laps']['p_value'], out['pbes']['p_value']
+            out['hist_counts_df']  # or call compute_session_matching_context_hist_counts(...) directly
             PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar(
                 out['laps'], out['pbes'],
                 ylabel='Session matching-context bin fraction',
@@ -4745,6 +4858,11 @@ class PrePostDeltaDistributionComparison:
         ]
         session_summary = laps_wide.merge(pbe_wide, on=['animal', 'session'], how='outer').reindex(columns=combined_cols).reset_index(drop=True)
 
+        hist_out = cls.compute_session_matching_context_hist_counts(
+            laps_df, pbe_df, long_col=long_col, short_col=short_col, condition_col=condition_col, animal_col=animal_col, session_col=session_col,
+            pre_label=pre_label, post_label=post_label, hist_n_bins=hist_n_bins, hist_range=hist_range, hist_bin_edges=hist_bin_edges,
+        )
+
         return {
             'comparison': f'Laps and PBEs separately: {pre_label} Long-like ({long_col} > {threshold:g}) vs {post_label} Short-like ({short_col} > {threshold:g})',
             'sampling_unit': 'session',
@@ -4754,6 +4872,9 @@ class PrePostDeltaDistributionComparison:
             'laps': laps_result,
             'pbes': pbe_result,
             'session_summary': session_summary,
+            'hist_n_bins': hist_out['hist_n_bins'],
+            'hist_bin_edges': hist_out['hist_bin_edges'],
+            'hist_counts_df': hist_out['hist_counts_df'],
             'status': 'ok; companion to compute_extreme_context_occupancy comparing pre-delta Long-like (P_Long) vs post-delta Short-like (P_Short) separately for Laps and PBEs.',
         }
 
