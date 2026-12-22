@@ -2603,7 +2603,7 @@ def kdiba_session_post_fixup_completion_function(self, global_data_root_parent_p
 
 @function_attributes(short_name=None, tags=['save_custom', 'versioning', 'backup', 'export', 'hdf5', 'h5'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-10-28 14:25', related_items=[])
 def save_custom_session_files_completion_function(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict: dict, export_filename_extra_suffix_parts: Optional[List[str]]=None,
-        enable_save_pipeline_pkl: bool=False, enable_save_global_computations_pkl: bool=True, enable_save_h5: bool=True, should_write_posterior_h5: bool=True,
+        enable_save_pipeline_pkl: bool=False, enable_save_global_computations_pkl: bool=True, enable_save_h5: bool=True, should_write_posterior_h5: bool=True, should_write_ratemaps_h5: bool=True,
     ) -> dict:
     """ Saves a copy of this pipeline's files (pkl, HDF5) with custom suffix derived from parameters.
     Also optionally exports decoded-posteriors HDF5 into collected_outputs (formerly export_session_h5_file_completion_function).
@@ -2612,6 +2612,7 @@ def save_custom_session_files_completion_function(self, global_data_root_parent_
 
     Session pipeline H5: under self.collected_outputs_path via build_complete_session_identifier_filename_string (data_identifier_str='(pipeline_results)'); not session output/.
     Posteriors H5: PosteriorExporting under self.collected_outputs_path with data_identifier_str='(decoded_posteriors)'.
+    When should_write_ratemaps_h5, also appends the merged Pseudo2D decoder ratemap (tuning_curves + neuron_ids) onto that same posteriors H5 under key `pseudo2D_ratemap`.
     Pickles: via custom_save_pipeline_as(..., enable_save_h5=False) under session output/.
 
     from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.UserCompletionHelpers.batch_user_completion_helpers import save_custom_session_files_completion_function
@@ -2636,7 +2637,7 @@ def save_custom_session_files_completion_function(self, global_data_root_parent_
     custom_save_filepaths_dict, custom_save_filenames, custom_suffix = curr_active_pipeline.get_custom_pipeline_filenames_from_parameters()
 
     print(f'<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<')
-    print(f'save_custom_session_files_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, enable_save_pipeline_pkl={enable_save_pipeline_pkl}, enable_save_global_computations_pkl={enable_save_global_computations_pkl}, enable_save_h5={enable_save_h5}, should_write_posterior_h5={should_write_posterior_h5},...)')
+    print(f'save_custom_session_files_completion_function(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, enable_save_pipeline_pkl={enable_save_pipeline_pkl}, enable_save_global_computations_pkl={enable_save_global_computations_pkl}, enable_save_h5={enable_save_h5}, should_write_posterior_h5={should_write_posterior_h5}, should_write_ratemaps_h5={should_write_ratemaps_h5},...)')
 
     print(f'custom_save_filenames: {custom_save_filenames}')
     print(f'custom_suffix: "{custom_suffix}"')
@@ -2754,6 +2755,29 @@ def save_custom_session_files_completion_function(self, global_data_root_parent_
             if self.fail_on_exception:
                 raise err.exc
     # END if should_write_posterior_h5
+
+    if should_write_ratemaps_h5:
+        posteriors_save_path = callback_outputs.get('posteriors_h5', None)
+        if not isinstance(posteriors_save_path, Path) or (not posteriors_save_path.exists()):
+            print(f'\tskipping pseudo2D_ratemap append: posteriors H5 was not written (should_write_posterior_h5={should_write_posterior_h5})')
+        else:
+            try:
+                directional_merged_decoders_result = curr_active_pipeline.global_computation_results.computed_data['DirectionalMergedDecoders']
+                ratemap = directional_merged_decoders_result.all_directional_pf1D_Decoder.pf.ratemap
+                ratemap.to_hdf(posteriors_save_path, key='pseudo2D_ratemap')
+                callback_outputs['pseudo2D_ratemap_h5'] = posteriors_save_path
+                print(f'\t wrote pseudo2D_ratemap (n_neurons={ratemap.n_neurons}, tuning_curves.shape={np.shape(ratemap.tuning_curves)}) to "{posteriors_save_path}"')
+            except Exception as e:
+                exception_info = sys.exc_info()
+                err = CapturedException(e, exception_info)
+                callback_outputs.pop('pseudo2D_ratemap_h5', None)
+                print(f"\tERROR: encountered exception {err} while trying to append pseudo2D_ratemap onto the session POSTERIORS HDF output for {curr_session_context}")
+                if self.fail_on_exception:
+                    raise err.exc
+        # END if not isinstance(posteriors_save_path, Path) or (not posteriors_save_path.exists())...
+    else:
+        print(f'\tskipping pseudo2D_ratemap append (should_write_ratemaps_h5=False)')
+    # END if should_write_ratemaps_h5
 
     across_session_results_extended_dict['save_custom_session_files_completion_function'] = callback_outputs
 
