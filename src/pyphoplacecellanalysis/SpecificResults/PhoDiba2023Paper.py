@@ -4545,7 +4545,7 @@ class PrePostDeltaDistributionComparison:
         }
 
 
-    @function_attributes(short_name=None, tags=['stats', 'histogram', 'P_Long', 'P_Short', 'laps', 'pbe', 'pre-post-delta'], input_requires=[], output_provides=['hist_counts_df'], uses=[], used_by=['compute_pre_long_like_vs_post_short_like_occupancy'], creation_date='2026-12-22', related_items=['compute_pre_long_like_vs_post_short_like_occupancy'])
+    @function_attributes(short_name=None, tags=['stats', 'histogram', 'P_Long', 'P_Short', 'laps', 'pbe', 'pre-post-delta'], input_requires=[], output_provides=['hist_counts_df', 'session_hist_counts_dict'], uses=[], used_by=['compute_pre_long_like_vs_post_short_like_occupancy'], creation_date='2026-12-22', related_items=['compute_pre_long_like_vs_post_short_like_occupancy'])
     @classmethod
     def compute_session_matching_context_hist_counts(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, long_col: str = 'P_Long', short_col: str = 'P_Short', condition_col: str = 'pre_post_delta_category', animal_col: str = 'animal', session_col: str = 'session_name',
                                                      pre_label: str = 'pre-delta', post_label: str = 'post-delta',
@@ -4559,6 +4559,9 @@ class PrePostDeltaDistributionComparison:
         (`np.histogram(..., bins=11, range=(0.0, 1.0))`). Pass `hist_bin_edges` to override.
         Pass one time-bin size; this method does not split on `time_bin_size`.
 
+        `session_hist_counts_dict` maps each session name to
+        `(laps_pre_counts, laps_post_counts, pbe_pre_counts, pbe_post_counts)`.
+
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
 
@@ -4567,7 +4570,21 @@ class PrePostDeltaDistributionComparison:
                 filtered_all_sessions_ripple_time_bin_df,
             )
             hist_out['hist_counts_df']
+            hist_out['session_hist_counts_dict']
         """
+        def _subfn_session_hist_counts_dict(hist_counts_df: pd.DataFrame) -> Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+            session_hist_counts_dict: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
+            for session_name in hist_counts_df['session'].unique():
+                session_hist_counts_df = hist_counts_df.loc[hist_counts_df['session'] == session_name]
+                laps_pre_counts = session_hist_counts_df.loc[(session_hist_counts_df['event_type'] == 'laps') & (session_hist_counts_df['period'] == pre_label), 'count'].to_numpy(dtype=int)
+                laps_post_counts = session_hist_counts_df.loc[(session_hist_counts_df['event_type'] == 'laps') & (session_hist_counts_df['period'] == post_label), 'count'].to_numpy(dtype=int)
+                pbe_pre_counts = session_hist_counts_df.loc[(session_hist_counts_df['event_type'] == 'pbes') & (session_hist_counts_df['period'] == pre_label), 'count'].to_numpy(dtype=int)
+                pbe_post_counts = session_hist_counts_df.loc[(session_hist_counts_df['event_type'] == 'pbes') & (session_hist_counts_df['period'] == post_label), 'count'].to_numpy(dtype=int)
+                session_hist_counts_dict[session_name] = (laps_pre_counts, laps_post_counts, pbe_pre_counts, pbe_post_counts)
+            ## END for session_name in hist_counts_df['session'].unique()...
+
+            return session_hist_counts_dict
+
         if hist_n_bins < 1:
             raise ValueError('hist_n_bins must be >= 1.')
         if hist_bin_edges is None:
@@ -4642,12 +4659,14 @@ class PrePostDeltaDistributionComparison:
             'bin_idx', 'bin_left', 'bin_right', 'bin_center', 'count', 'density',
         ]
         hist_counts_df = pd.DataFrame(hist_rows, columns=hist_count_cols)
+        session_hist_counts_dict = _subfn_session_hist_counts_dict(hist_counts_df)
         return {
             'long_col': long_col,
             'short_col': short_col,
             'hist_n_bins': int(resolved_hist_bin_edges.size - 1),
             'hist_bin_edges': resolved_hist_bin_edges,
             'hist_counts_df': hist_counts_df,
+            'session_hist_counts_dict': session_hist_counts_dict,
             'status': 'ok; matching-context histogram counts (pre P_Long, post P_Short) for each session, Laps and PBEs.',
         }
 

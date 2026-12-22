@@ -3697,6 +3697,19 @@ def _subfn_new_df_process_and_load_exported_file(file_path, loaded_dict: Dict, s
             else:
                 ## get the extant one:
                 exant_df = loaded_dict[loaded_dict_key]
+                ## FAT concat is across time bins only: keep one already-loaded run per time_bin_size
+                if ('time_bin_size' in df.columns) and ('time_bin_size' in exant_df.columns):
+                    incoming_tbin_vals = pd.to_numeric(df['time_bin_size'], errors='coerce')
+                    extant_tbin_vals = pd.to_numeric(exant_df['time_bin_size'], errors='coerce').to_numpy(dtype=float)
+                    is_new_tbin_row = np.ones((len(df),), dtype=bool)
+                    for incoming_tbin in incoming_tbin_vals.dropna().unique():
+                        if np.any(np.isclose(extant_tbin_vals, float(incoming_tbin), rtol=0.0, atol=1e-9, equal_nan=False)):
+                            is_new_tbin_row = np.logical_and(is_new_tbin_row, ~np.isclose(incoming_tbin_vals.to_numpy(dtype=float), float(incoming_tbin), rtol=0.0, atol=1e-9, equal_nan=False))
+                    ## END for incoming_tbin in incoming_tbin_vals.dropna().unique()...
+
+                    df = df.loc[is_new_tbin_row].copy()
+                    if len(df) < 1:
+                        return True
                 loaded_dict[loaded_dict_key] = pd.concat((exant_df, df), axis='index', ignore_index=True)
 
         return True
@@ -3904,7 +3917,8 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
             elif file_type == 'FAT':
                 # 2025-03-01 - a bulk export .CSV format where all results are stacked vertically and fields duplicated as needed (no attentioned paid to disk
                 # Prefer FAT alone for this sink (classic laps_time_bin_marginals_df skipped above when FAT exists for the key)
-                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_laps_time_bin_dict, session_name, curr_session_t_delta, time_key='t_bin_center', allow_CONCAT_to_existing=False, **common_additional_columns_dict)
+                # Concat cutoff-eligible FAT files across decoding time bins; pre-cutoff rows are already skipped above
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_laps_time_bin_dict, session_name, curr_session_t_delta, time_key='t_bin_center', allow_CONCAT_to_existing=True, **common_additional_columns_dict)
             elif file_type == 'fig5_occupancy':
                 ## long-form measured/decoded occupancy vectors (no epoch time column); concat across sessions into final_sessions_loaded_extra_dfs['fig5_occupancy']
                 _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
