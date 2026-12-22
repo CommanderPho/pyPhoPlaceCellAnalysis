@@ -22,7 +22,7 @@ from typing import Any, List, Dict, Literal, NamedTuple, Optional, Tuple, Union,
 from pyphocorehelpers.Filesystem.path_helpers import find_first_extant_path, set_posix_windows, convert_filelist_to_new_parent, find_matching_parent_path
 from pyphocorehelpers.Filesystem.metadata_helpers import FilesystemMetadata
 from pyphocorehelpers.function_helpers import function_attributes
-from pyphocorehelpers.notebook_helpers import convert_script_to_notebook
+# convert_script_to_notebook is imported lazily in generate_batch_single_session_scripts when notebooks are requested
 
 # NeuroPy (Diba Lab Python Repo) Loading
 ## For computation parameters:
@@ -1321,6 +1321,7 @@ def generate_batch_single_session_scripts(global_data_root_parent_path, session_
 
             # script_dir = script_path.parent.resolve()
             notebook_path = script_path.with_suffix('.ipynb')
+            from pyphocorehelpers.notebook_helpers import convert_script_to_notebook
             convert_script_to_notebook(_temp_notebook_python_script_path, notebook_path, enable_auto_reload=False)
             ## remove temporary script when done
             try:
