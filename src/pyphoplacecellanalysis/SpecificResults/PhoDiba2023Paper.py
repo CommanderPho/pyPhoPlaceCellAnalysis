@@ -4122,9 +4122,10 @@ class PrePostDeltaDistributionComparison:
         session-mean PBE minus session-mean Laps. Inference is a two-sided session-level
         sign-flip test (sessions treated as exchangeable; within-animal dependence ignored).
 
-        Also returns `p_opposite_did` for sessions with Laps and PBEs in both periods.
+        Also returns `p_opposite_did` and `p_same_did` for sessions with Laps and PBEs in both periods.
         Pre-delta `P_opposite` is `P_Short`; post-delta `P_opposite` is `P_Long = 1 - P_Short`.
-        The plotted gaps are `P_opposite_PBE - P_opposite_Laps`. The DiD effect is
+        Pre-delta `P_same` is `P_Long = 1 - P_Short`; post-delta `P_same` is `P_Short`.
+        The plotted gaps are `P_*_PBE - P_*_Laps`. The DiD effect is
         `(post gap) - (pre gap)`, tested with the same two-sided session sign-flip.
 
         Usage:
@@ -4137,6 +4138,7 @@ class PrePostDeltaDistributionComparison:
             out['pre-delta']['p_value']
             out['post-delta']['mean_difference_pbe_minus_laps']
             out['p_opposite_did']['p_value']
+            out['p_same_did']['p_value']
         """
         if n_permutations < 1:
             raise ValueError('n_permutations must be >= 1.')
@@ -4281,43 +4283,84 @@ class PrePostDeltaDistributionComparison:
 
         complete_mean_cols = ['mean_laps_pre', 'mean_pbe_pre', 'mean_laps_post', 'mean_pbe_post']
         complete_sessions = session_summary.dropna(subset=complete_mean_cols).copy()
-        did_gap_cols = ['p_opposite_laps_pre', 'p_opposite_pbe_pre', 'p_opposite_laps_post', 'p_opposite_pbe_post', 'pre_gap', 'post_gap', 'did']
+        opposite_gap_cols = ['p_opposite_laps_pre', 'p_opposite_pbe_pre', 'p_opposite_laps_post', 'p_opposite_pbe_post', 'pre_gap', 'post_gap', 'did']
+        same_gap_cols = ['p_same_laps_pre', 'p_same_pbe_pre', 'p_same_laps_post', 'p_same_pbe_post', 'pre_gap', 'post_gap', 'did']
         if len(complete_sessions) > 0:
-            complete_sessions['p_opposite_laps_pre'] = complete_sessions['mean_laps_pre'].to_numpy(dtype=float)
-            complete_sessions['p_opposite_pbe_pre'] = complete_sessions['mean_pbe_pre'].to_numpy(dtype=float)
-            complete_sessions['p_opposite_laps_post'] = 1.0 - complete_sessions['mean_laps_post'].to_numpy(dtype=float) # P_Long
-            complete_sessions['p_opposite_pbe_post'] = 1.0 - complete_sessions['mean_pbe_post'].to_numpy(dtype=float) # P_Long
-            complete_sessions['pre_gap'] = complete_sessions['p_opposite_pbe_pre'].to_numpy(dtype=float) - complete_sessions['p_opposite_laps_pre'].to_numpy(dtype=float)
-            complete_sessions['post_gap'] = complete_sessions['p_opposite_pbe_post'].to_numpy(dtype=float) - complete_sessions['p_opposite_laps_post'].to_numpy(dtype=float)
-            complete_sessions['did'] = complete_sessions['post_gap'].to_numpy(dtype=float) - complete_sessions['pre_gap'].to_numpy(dtype=float)
-            did_effects = complete_sessions['did'].to_numpy(dtype=float)
-            did_permutation_results = _subfn_paired_sign_flip(did_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
-            did_p_value = did_permutation_results.get('p_value')
-            mean_pre_gap = float(np.mean(complete_sessions['pre_gap'].to_numpy(dtype=float)))
-            mean_post_gap = float(np.mean(complete_sessions['post_gap'].to_numpy(dtype=float)))
-            mean_did = float(np.mean(did_effects))
+            mean_laps_pre = complete_sessions['mean_laps_pre'].to_numpy(dtype=float)
+            mean_pbe_pre = complete_sessions['mean_pbe_pre'].to_numpy(dtype=float)
+            mean_laps_post = complete_sessions['mean_laps_post'].to_numpy(dtype=float)
+            mean_pbe_post = complete_sessions['mean_pbe_post'].to_numpy(dtype=float)
+            opposite_sessions = complete_sessions.copy()
+            opposite_sessions['p_opposite_laps_pre'] = mean_laps_pre # P_Short
+            opposite_sessions['p_opposite_pbe_pre'] = mean_pbe_pre # P_Short
+            opposite_sessions['p_opposite_laps_post'] = 1.0 - mean_laps_post # P_Long
+            opposite_sessions['p_opposite_pbe_post'] = 1.0 - mean_pbe_post # P_Long
+            opposite_sessions['pre_gap'] = opposite_sessions['p_opposite_pbe_pre'].to_numpy(dtype=float) - opposite_sessions['p_opposite_laps_pre'].to_numpy(dtype=float)
+            opposite_sessions['post_gap'] = opposite_sessions['p_opposite_pbe_post'].to_numpy(dtype=float) - opposite_sessions['p_opposite_laps_post'].to_numpy(dtype=float)
+            opposite_sessions['did'] = opposite_sessions['post_gap'].to_numpy(dtype=float) - opposite_sessions['pre_gap'].to_numpy(dtype=float)
+            opposite_did_effects = opposite_sessions['did'].to_numpy(dtype=float)
+            opposite_did_permutation_results = _subfn_paired_sign_flip(opposite_did_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
+            opposite_did_p_value = opposite_did_permutation_results.get('p_value')
+            opposite_mean_pre_gap = float(np.mean(opposite_sessions['pre_gap'].to_numpy(dtype=float)))
+            opposite_mean_post_gap = float(np.mean(opposite_sessions['post_gap'].to_numpy(dtype=float)))
+            opposite_mean_did = float(np.mean(opposite_did_effects))
+
+            same_sessions = complete_sessions.copy()
+            same_sessions['p_same_laps_pre'] = 1.0 - mean_laps_pre # P_Long
+            same_sessions['p_same_pbe_pre'] = 1.0 - mean_pbe_pre # P_Long
+            same_sessions['p_same_laps_post'] = mean_laps_post # P_Short
+            same_sessions['p_same_pbe_post'] = mean_pbe_post # P_Short
+            same_sessions['pre_gap'] = same_sessions['p_same_pbe_pre'].to_numpy(dtype=float) - same_sessions['p_same_laps_pre'].to_numpy(dtype=float)
+            same_sessions['post_gap'] = same_sessions['p_same_pbe_post'].to_numpy(dtype=float) - same_sessions['p_same_laps_post'].to_numpy(dtype=float)
+            same_sessions['did'] = same_sessions['post_gap'].to_numpy(dtype=float) - same_sessions['pre_gap'].to_numpy(dtype=float)
+            same_did_effects = same_sessions['did'].to_numpy(dtype=float)
+            same_did_permutation_results = _subfn_paired_sign_flip(same_did_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
+            same_did_p_value = same_did_permutation_results.get('p_value')
+            same_mean_pre_gap = float(np.mean(same_sessions['pre_gap'].to_numpy(dtype=float)))
+            same_mean_post_gap = float(np.mean(same_sessions['post_gap'].to_numpy(dtype=float)))
+            same_mean_did = float(np.mean(same_did_effects))
         else:
-            complete_sessions = complete_sessions.reindex(columns=[*summary_cols, *did_gap_cols])
-            did_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
-            did_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
-            did_p_value = None
-            mean_pre_gap = np.nan
-            mean_post_gap = np.nan
-            mean_did = np.nan
-        n_complete_sessions = int(len(complete_sessions))
-        n_complete_animals = int(complete_sessions['animal'].nunique()) if n_complete_sessions > 0 else 0
+            opposite_sessions = complete_sessions.reindex(columns=[*summary_cols, *opposite_gap_cols])
+            same_sessions = complete_sessions.reindex(columns=[*summary_cols, *same_gap_cols])
+            opposite_did_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
+            opposite_did_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
+            same_did_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
+            same_did_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
+            opposite_did_p_value = None
+            same_did_p_value = None
+            opposite_mean_pre_gap = np.nan
+            opposite_mean_post_gap = np.nan
+            opposite_mean_did = np.nan
+            same_mean_pre_gap = np.nan
+            same_mean_post_gap = np.nan
+            same_mean_did = np.nan
+        n_complete_sessions = int(len(opposite_sessions))
+        n_complete_animals = int(opposite_sessions['animal'].nunique()) if n_complete_sessions > 0 else 0
         p_opposite_did = {
             'comparison': f'P_opposite PBE-Laps gap {post_label} minus {pre_label}',
             'sampling_unit': 'session',
             'p_value_effect': 'mean_did_post_gap_minus_pre_gap',
-            'pre_gap': mean_pre_gap,
-            'post_gap': mean_post_gap,
-            'did': mean_did,
-            'p_value': did_p_value,
-            'permutation_results': did_permutation_results,
+            'pre_gap': opposite_mean_pre_gap,
+            'post_gap': opposite_mean_post_gap,
+            'did': opposite_mean_did,
+            'p_value': opposite_did_p_value,
+            'permutation_results': opposite_did_permutation_results,
             'n_sessions': n_complete_sessions,
             'n_animals': n_complete_animals,
-            'session_summary': complete_sessions.reset_index(drop=True),
+            'session_summary': opposite_sessions.reset_index(drop=True),
+        }
+        p_same_did = {
+            'comparison': f'P_same PBE-Laps gap {post_label} minus {pre_label}',
+            'sampling_unit': 'session',
+            'p_value_effect': 'mean_did_post_gap_minus_pre_gap',
+            'pre_gap': same_mean_pre_gap,
+            'post_gap': same_mean_post_gap,
+            'did': same_mean_did,
+            'p_value': same_did_p_value,
+            'permutation_results': same_did_permutation_results,
+            'n_sessions': n_complete_sessions,
+            'n_animals': n_complete_animals,
+            'session_summary': same_sessions.reset_index(drop=True),
         }
 
         return {
@@ -4328,6 +4371,7 @@ class PrePostDeltaDistributionComparison:
             pre_label: pre_result,
             post_label: post_result,
             'p_opposite_did': p_opposite_did,
+            'p_same_did': p_same_did,
         }
 
 
@@ -15435,7 +15479,7 @@ def _helper_perform_plot_pre_post_delta_scatter(data_context: IdentifyingContext
 
     """
     from pyphoplacecellanalysis.Pho2D.plotly.plotly_templates import PlotlyHelpers
-    from pyphoplacecellanalysis.Pho2D.plotly.Extensions.plotly_helpers import plotly_helper_save_figures, _helper_build_figure, plotly_pre_post_delta_scatter, add_copy_save_action_buttons
+    from pyphoplacecellanalysis.Pho2D.plotly.Extensions.plotly_helpers import plotly_helper_save_figures, _helper_build_figure, plotly_pre_post_delta_scatter, add_copy_save_action_buttons, PlotlyFigureContainer
     
     is_dark_mode, template = PlotlyHelpers.get_plotly_template(is_dark_mode=is_dark_mode)
     
@@ -15559,6 +15603,11 @@ def _helper_perform_plot_pre_post_delta_scatter(data_context: IdentifyingContext
 
     if (additional_fig_layout_kwargs is not None) and len(additional_fig_layout_kwargs) > 0:        
         new_fig = new_fig.update_layout(fig_size_kwargs)
+
+    _n_facet_rows, _n_facet_cols = PlotlyFigureContainer.get_figure_subplot_indicies(new_fig)[0]
+    if _n_facet_rows > 1:
+        _base_height = fig_size_kwargs.get('height', None) or (new_fig.layout.height or 480)
+        new_fig = new_fig.update_layout(height=max(int(_base_height), int(_n_facet_rows) * 180))
 
     if legend_groups_to_hide is not None:
         # Collect all unique legend groups you want to hide
@@ -15784,6 +15833,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 
     output_widget: widgets.Output = non_serialized_field(init=False)
     figure_widget: Optional[go.FigureWidget] = non_serialized_field(init=False, default=None)
+    _main_figure_box: Optional[widgets.Box] = non_serialized_field(init=False, default=None)
     table_widget: Optional[DataGrid] = non_serialized_field(init=False, default=None)
 
     # Add button widgets as class attributes
@@ -16244,6 +16294,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
             self.figure_widget, did_create_new_figure = PlotlyFigureContainer._helper_build_pre_post_delta_figure_if_needed(extant_figure=None, use_latex_labels=False, main_title=self.active_plot_df_name.removeprefix('filtered_'), figure_class=go.FigureWidget)
             self.figure_widget.layout.dragmode = 'select'
             # self.figure_widget.layout.dragmode = 'lasso'
+            self._main_figure_box = widgets.Box([self.figure_widget], layout=widgets.Layout(width='100%'))
             
             if self.hover_posterior_data is not None:
                 self._setup_hover_posterior_preview_widget()
@@ -16926,7 +16977,11 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
         ]
 
         if self.figure_widget is not None:
-            out_list.append(self.figure_widget)
+            if self._main_figure_box is None:
+                self._main_figure_box = widgets.Box([self.figure_widget], layout=widgets.Layout(width='100%'))
+            elif (len(self._main_figure_box.children) == 0) or (self._main_figure_box.children[0] is not self.figure_widget):
+                self._main_figure_box.children = (self.figure_widget,)
+            out_list.append(self._main_figure_box)
             out_list.append(widgets.HBox([self.button_copy, self.button_download, self.filename_label],
                         #   layout=widgets.Layout(width='100%'),
                           ))
@@ -17249,11 +17304,17 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
 
     def _attach_hover_posterior_handlers(self, fig):
         """Attach on_hover to scatter traces in the center subplot. Safe to call after each plot rebuild."""
+        from pyphoplacecellanalysis.Pho2D.plotly.Extensions.plotly_helpers import PlotlyFigureContainer
         if (self.hover_posterior_data is None) or (fig is None):
             return
         if self.hover_posterior_preview_figure_widget is not None:
             self.hover_posterior_preview_figure_widget.layout.title.text = 'Hover an epoch to preview posterior'
-        traces = list(fig.select_traces(row=1, col=2)) or list(fig.data)
+        traces = []
+        _n_hover_rows, _n_hover_cols = PlotlyFigureContainer.get_figure_subplot_indicies(fig)[0]
+        for _hover_row in range(1, int(_n_hover_rows) + 1):
+            traces.extend(list(fig.select_traces(row=_hover_row, col=2)))
+        ## END for _hover_row in range(1, int(_n_hover_rows) + 1)...
+        traces = traces or list(fig.data)
         for trace in traces:
             ttype = getattr(trace, 'type', None) or ''
             name = getattr(trace, 'name', None) or ''
@@ -17334,6 +17395,16 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
             plot_variable_name: str = df_filter.active_plot_variable_name
             n_filtered: int = len(active_plot_df)
 
+            def _subfn_sync_displayed_figure_widget(a_fig) -> None:
+                """Keep the displayed Box pointing at the current FigureWidget after a facet-row rebuild."""
+                df_filter.figure_widget = a_fig
+                if a_fig is not None:
+                    a_fig.layout.dragmode = 'select'
+                box = df_filter._main_figure_box
+                if (box is not None) and (a_fig is not None) and ((len(box.children) == 0) or (box.children[0] is not a_fig)):
+                    box.children = (a_fig,)
+            ## END def _subfn_sync_displayed_figure_widget...
+
             ## Keep center subplot title in sync with the Plot df Name selector (do not keep construction-time main_title)
             active_main_title: str = active_plot_df_name.removeprefix('filtered_')
             try:
@@ -17362,7 +17433,8 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                 n_total: int = len(df_filter.original_df_dict.get(original_name, active_plot_df))
                 fig = df_filter.figure_widget
                 # Mirror plotly_pre_post_delta_scatter reuse clear (plotly_helpers.py ~635-641):
-                fig.layout.annotations = fig.layout.annotations[:3]  # keep subplot titles
+                _n_empty_rows, _n_empty_cols = PlotlyFigureContainer.get_figure_subplot_indicies(fig)[0]
+                fig.layout.annotations = fig.layout.annotations[:(3 * int(_n_empty_rows))]  # keep subplot titles
                 fig.layout.shapes = []
                 fig.data = []
                 PlotlyFigureContainer.update_subplot_title(fig, row=1, col=2, new_title=active_main_title)
@@ -17384,7 +17456,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                     showarrow=False,
                     name="empty_filter_excludes_all_annotation",
                 )
-                df_filter.figure_widget = fig
+                _subfn_sync_displayed_figure_widget(fig)
             elif df_filter.is_figure_widget_mode:
                 assert plot_variable_name in active_plot_df.columns, f"plot_variable_name: '{plot_variable_name}' is not present in active_plot_df.columns! Cannot plot!"
 
@@ -17459,7 +17531,11 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                         fig.data[0].on_selection(df_filter.on_update_selected_scatter_points)
 
 
-                    scatter_traces = list(fig.select_traces(selector=None, row=1, col=2))
+                    scatter_traces = []
+                    _n_click_rows, _n_click_cols = PlotlyFigureContainer.get_figure_subplot_indicies(fig)[0]
+                    for _click_row in range(1, int(_n_click_rows) + 1):
+                        scatter_traces.extend(list(fig.select_traces(selector=None, row=_click_row, col=2)))
+                    ## END for _click_row in range(1, int(_n_click_rows) + 1)...
                     for trace in scatter_traces:
                         legendgroup = getattr(trace, 'legendgroup', None) or ''
                         name = getattr(trace, 'name', None) or ''
@@ -17472,7 +17548,7 @@ class DataFrameFilter(HDF_SerializationMixin, AttrsBasedClassHelperMixin):
                 ## END if should_prepare_hover_tooltips...
 
                 if fig is not None:
-                    df_filter.figure_widget = fig
+                    _subfn_sync_displayed_figure_widget(fig)
 
             ## END if df_filter.is_figure_widget_mode...
             df_filter.figure_widget.update_xaxes(col=2, range=[earliest_delta_aligned_t_start, latest_delta_aligned_t_end]) ## surprisingly this does fix it!

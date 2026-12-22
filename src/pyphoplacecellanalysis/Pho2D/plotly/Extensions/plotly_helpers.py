@@ -370,9 +370,11 @@ class PlotlyFigureContainer:
 
 
     @classmethod
-    def _helper_build_pre_post_delta_figure_if_needed(cls, extant_figure=None, main_title: str='', use_latex_labels: bool = False, figure_class=go.Figure):
+    def _helper_build_pre_post_delta_figure_if_needed(cls, extant_figure=None, main_title: str='', use_latex_labels: bool = False, figure_class=go.Figure, n_rows: int = 1, row_titles: Optional[List[str]] = None, vertical_spacing: Optional[float] = None):
         """ 
         Called by `DataFrameFilter._setup_widgets(...)` to build the main interactive plotly figure showing the scatterplot flanked by the two (long/short) histograms
+
+        `n_rows>1` builds one pre-Δ | scatter | post-Δ row per `facet_row` value. An extant figure is reused only when its subplot grid already matches `n_rows`.
 
 
         Usage:
@@ -392,6 +394,24 @@ class PlotlyFigureContainer:
             pre_delta_label: str = 'pre-Δ'
             post_delta_label: str = 'post-Δ'
 
+        n_rows = max(int(n_rows), 1)
+        if (row_titles is None) or (len(row_titles) != n_rows):
+            row_titles = [main_title] * n_rows
+        if vertical_spacing is None:
+            vertical_spacing = min(0.04, 1.0 / float(max(n_rows - 1, 1)) - 1e-4) if (n_rows > 1) else None
+
+        subplot_titles: List[str] = []
+        for a_row_title in row_titles:
+            subplot_titles.extend([pre_delta_label, str(a_row_title), post_delta_label])
+        ## END for a_row_title in row_titles...
+
+        make_subplots_kwargs = dict(rows=n_rows, cols=3, column_widths=[0.10, 0.80, 0.10], horizontal_spacing=0.02, shared_yaxes=True)
+        if n_rows == 1:
+            make_subplots_kwargs['column_titles'] = [pre_delta_label, main_title, post_delta_label]
+        else:
+            make_subplots_kwargs['subplot_titles'] = subplot_titles
+            make_subplots_kwargs['vertical_spacing'] = vertical_spacing
+
         # ==================================================================================================================== #
         # Build Figure                                                                                                         #
         # ==================================================================================================================== #
@@ -399,15 +419,19 @@ class PlotlyFigureContainer:
         has_valid_extant_figure: bool = False
         if extant_figure is not None:
             assert isinstance(extant_figure, (go.Figure, go.FigureWidget)), f"extant_figure is not a go.Figure object, instead it is of type: {type(extant_figure)}"
-            fig = extant_figure ## reuse the extant figure
-            has_valid_extant_figure = True
+            extant_n_rows, extant_n_cols = cls.get_figure_subplot_indicies(extant_figure)[0]
+            if (extant_n_rows == n_rows) and (extant_n_cols == 3):
+                fig = extant_figure ## reuse the extant figure
+                has_valid_extant_figure = True
+            elif isinstance(extant_figure, go.FigureWidget):
+                figure_class = go.FigureWidget
             
         if not has_valid_extant_figure:	
             ## create a new figure if needed:
             if figure_class == go.Figure:
-                fig = sp.make_subplots(rows=1, cols=3, column_widths=[0.10, 0.80, 0.10], horizontal_spacing=0.02, shared_yaxes=True, column_titles=[pre_delta_label, main_title, post_delta_label]) ## figure created here, using `go.FigureWidget`
+                fig = sp.make_subplots(**make_subplots_kwargs) ## figure created here, using `go.FigureWidget`
             elif figure_class == go.FigureWidget:
-                fig = go.FigureWidget().set_subplots(rows=1, cols=3, column_widths=[0.10, 0.80, 0.10], horizontal_spacing=0.02, shared_yaxes=True, column_titles=[pre_delta_label, main_title, post_delta_label])
+                fig = go.FigureWidget().set_subplots(**make_subplots_kwargs)
             else:
                 raise NotImplementedError(f'Unknown figure_class: {figure_class}')
                 
@@ -913,6 +937,36 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
             # shared_color_key: 'time_bin_size'
             
 
+    # Facet rows: PX `facet_row` cannot survive being copied into a fixed 1x3 host figure, so split here and grow the grid.
+    _facet_px_keys = ('facet_row', 'facet_col', 'facet_row_spacing', 'facet_col_spacing', 'facet_col_wrap')
+    px_scatter_kwargs = dict(px_scatter_kwargs)
+    hist_kwargs = dict(hist_kwargs)
+    common_plot_kwargs = dict(common_plot_kwargs)
+    facet_row_col: Optional[str] = px_scatter_kwargs.get('facet_row', None) or hist_kwargs.get('facet_row', None) or common_plot_kwargs.get('facet_row', None)
+    for _facet_kwargs_dict in (px_scatter_kwargs, hist_kwargs, common_plot_kwargs):
+        for _facet_key in _facet_px_keys:
+            _facet_kwargs_dict.pop(_facet_key, None)
+        ## END for _facet_key in _facet_px_keys...
+    ## END for _facet_kwargs_dict in (px_scatter_kwargs, hist_kwargs, common_plot_kwargs)...
+
+    facet_values: Optional[List] = None
+    n_facet_rows: int = 1
+    facet_row_titles: Optional[List[str]] = None
+    if facet_row_col is not None:
+        if facet_row_col not in data_results_df.columns:
+            raise KeyError(f'facet_row={facet_row_col!r} is not in data_results_df.columns')
+        _facet_series_list = [data_results_df[facet_row_col]]
+        if (background_data_results_df is not None) and (facet_row_col in background_data_results_df.columns):
+            _facet_series_list.append(background_data_results_df[facet_row_col])
+        _facet_unique = pd.unique(pd.concat(_facet_series_list, ignore_index=True).dropna())
+        facet_values = sorted(_facet_unique, key=lambda v: str(v))
+        n_facet_rows = max(len(facet_values), 1)
+        facet_row_titles = [str(v) for v in facet_values] if (n_facet_rows > 1) else None
+        if n_facet_rows == 1:
+            facet_values = None
+            facet_row_col = None
+    ## END if facet_row_col is not None...
+
     # get the pre-delta epochs
     pre_delta_df = data_results_df[data_results_df['delta_aligned_start_t'] <= 0]
     post_delta_df = data_results_df[data_results_df['delta_aligned_start_t'] > 0]
@@ -921,13 +975,18 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
     # Build Figure                                                                                                         #
     # ==================================================================================================================== #
     # creating subplots
-    fig, did_create_new_figure = PlotlyFigureContainer._helper_build_pre_post_delta_figure_if_needed(extant_figure=extant_figure, use_latex_labels=use_latex_labels, main_title=main_title)
+    fig, did_create_new_figure = PlotlyFigureContainer._helper_build_pre_post_delta_figure_if_needed(extant_figure=extant_figure, use_latex_labels=use_latex_labels, main_title=main_title, n_rows=n_facet_rows, row_titles=facet_row_titles)
 
     if not did_create_new_figure:
         ## need to update properties of the existing figure:
-        PlotlyFigureContainer.update_subplot_title(fig, row=1, col=2, new_title=main_title) ## update the `main_title`
+        if n_facet_rows == 1:
+            PlotlyFigureContainer.update_subplot_title(fig, row=1, col=2, new_title=main_title) ## update the `main_title`
+        else:
+            for a_row_i, a_row_title in enumerate(facet_row_titles, start=1):
+                PlotlyFigureContainer.update_subplot_title(fig, row=a_row_i, col=2, new_title=a_row_title)
+            ## END for a_row_i, a_row_title in enumerate(facet_row_titles, start=1)...
         # fig.layout.annotations = [] ## clear initial annotations
-        fig.layout.annotations = fig.layout.annotations[:3] # only the first 3 annotations
+        fig.layout.annotations = fig.layout.annotations[:(3 * n_facet_rows)] # keep subplot titles
         fig.layout.shapes = []
         fig.data = [] ## clear all data/traces
         
@@ -1014,7 +1073,7 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
 
 
     def _subfn_add_pre_scatter_post_layers(layer_df: pd.DataFrame, *, layer_common_plot_kwargs: Dict, layer_hist_kwargs: Dict, layer_px_scatter_kwargs: Optional[Dict],
-                                           scatter_opacity: float, is_background: bool = False, layer_out_scatter_fig=None) -> None:
+                                           scatter_opacity: float, is_background: bool = False, layer_out_scatter_fig=None, row: int = 1) -> None:
         """Add pre-Δ hist, scatter, and post-Δ hist for one data layer. Background traces are greyed, no legend/hover."""
         layer_df = layer_df.copy()
         if len(layer_df) == 0:
@@ -1054,9 +1113,9 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
             _subfn_finalize_layer_trace(a_trace, hist_opacity=background_hist_opacity if is_background else None, hist_panel='pre')
             if is_background:
                 a_trace.name = trace_name_prefix
-                fig.add_trace(a_trace, row=1, col=1)
+                fig.add_trace(a_trace, row=row, col=1)
             else:
-                PlotlyFigureContainer.add_trace_with_legend_handling(fig=fig, trace=a_trace, row=1, col=1, already_added_legend_entries=already_added_legend_entries, trace_name_prefix=trace_name_prefix)
+                PlotlyFigureContainer.add_trace_with_legend_handling(fig=fig, trace=a_trace, row=row, col=1, already_added_legend_entries=already_added_legend_entries, trace_name_prefix=trace_name_prefix)
             _subfn_update_hist_count_max(a_trace)
         ## END for a_trace in _tmp_pre_delta_fig.data...
 
@@ -1076,9 +1135,9 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
                 # Prefer fill-opacity over ultra-low marker.opacity so Kaleido keeps grey points in SVG
                 a_trace.marker.opacity = 1.0
                 a_trace.opacity = scatter_opacity
-                fig.add_trace(a_trace, row=1, col=2)
+                fig.add_trace(a_trace, row=row, col=2)
             else:
-                PlotlyFigureContainer.add_trace_with_legend_handling(fig=fig, trace=a_trace, row=1, col=2, already_added_legend_entries=already_added_legend_entries, trace_name_prefix=trace_name_prefix)
+                PlotlyFigureContainer.add_trace_with_legend_handling(fig=fig, trace=a_trace, row=row, col=2, already_added_legend_entries=already_added_legend_entries, trace_name_prefix=trace_name_prefix)
         ## END for a_trace in _tmp_scatter_fig.data...
 
         # Post-Delta Histogram
@@ -1097,12 +1156,24 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
             _subfn_finalize_layer_trace(a_trace, hist_opacity=background_hist_opacity if is_background else None, hist_panel='post')
             if is_background:
                 a_trace.name = trace_name_prefix
-                fig.add_trace(a_trace, row=1, col=3)
+                fig.add_trace(a_trace, row=row, col=3)
             else:
-                PlotlyFigureContainer.add_trace_with_legend_handling(fig=fig, trace=a_trace, row=1, col=3, already_added_legend_entries=already_added_legend_entries, trace_name_prefix=trace_name_prefix)
+                PlotlyFigureContainer.add_trace_with_legend_handling(fig=fig, trace=a_trace, row=row, col=3, already_added_legend_entries=already_added_legend_entries, trace_name_prefix=trace_name_prefix)
             _subfn_update_hist_count_max(a_trace)
         ## END for a_trace in _tmp_post_delta_fig.data...
     ## END def _subfn_add_pre_scatter_post_layers...
+
+
+    def _subfn_add_pre_scatter_post_layers_maybe_faceted(layer_df: pd.DataFrame, **layer_kwargs) -> None:
+        """Draw one hist/scatter/hist layer, optionally split onto `facet_row` subplot rows."""
+        if facet_values is None:
+            _subfn_add_pre_scatter_post_layers(layer_df, **layer_kwargs)
+            return
+        for a_row_i, a_facet_val in enumerate(facet_values, start=1):
+            a_facet_df = layer_df[layer_df[facet_row_col].map(lambda v: str(v)) == str(a_facet_val)]
+            _subfn_add_pre_scatter_post_layers(a_facet_df, row=a_row_i, **layer_kwargs)
+        ## END for a_row_i, a_facet_val in enumerate(facet_values, start=1)...
+    ## END def _subfn_add_pre_scatter_post_layers_maybe_faceted...
 
 
     # Optional grey low-opacity pre-predicate series drawn first; foreground is post-predicate
@@ -1136,12 +1207,12 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
             bg_px_scatter_kwargs['x'] = 'delta_aligned_start_t'
         if 'y' not in bg_px_scatter_kwargs:
             bg_px_scatter_kwargs['y'] = histogram_variable_name
-        _subfn_add_pre_scatter_post_layers(bg_df, layer_common_plot_kwargs=bg_common_plot_kwargs, layer_hist_kwargs=bg_hist_kwargs, layer_px_scatter_kwargs=bg_px_scatter_kwargs,
+        _subfn_add_pre_scatter_post_layers_maybe_faceted(bg_df, layer_common_plot_kwargs=bg_common_plot_kwargs, layer_hist_kwargs=bg_hist_kwargs, layer_px_scatter_kwargs=bg_px_scatter_kwargs,
                                            scatter_opacity=background_scatter_opacity, is_background=True, layer_out_scatter_fig=None)
     ## END if should_draw_background...
 
     # Foreground (filtered) layer
-    _subfn_add_pre_scatter_post_layers(data_results_df, layer_common_plot_kwargs=common_plot_kwargs, layer_hist_kwargs=hist_kwargs, layer_px_scatter_kwargs=px_scatter_kwargs,
+    _subfn_add_pre_scatter_post_layers_maybe_faceted(data_results_df, layer_common_plot_kwargs=common_plot_kwargs, layer_hist_kwargs=hist_kwargs, layer_px_scatter_kwargs=px_scatter_kwargs,
                                        scatter_opacity=0.5, is_background=False, layer_out_scatter_fig=out_scatter_fig)
 
     # Update layouts and axes
@@ -1190,9 +1261,11 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
 
             # fig.update_xaxes(range=shared_hist_x_range, autorange=False, tickmode='array', tickvals=hist_count_tickvals, tickangle=tickangle, row=1, col=1) ## normal left hist orientation
             # Left: FLIPPED ORIENTATION, max on outside, 0 next to scatter (avoids max vs -2000 collision)
-            fig.update_xaxes(range=[nice_hist_count_max, 0], autorange=False, tickmode='array', tickvals=hist_count_tickvals, tickangle=tickangle, ticks='outside', ticklen=5, tickwidth=1, row=1, col=1)
-            # Right: unchanged orientation
-            fig.update_xaxes(range=shared_hist_x_range, autorange=False, tickmode='array', tickvals=hist_count_tickvals, tickangle=tickangle, ticks='outside', ticklen=5, tickwidth=1, row=1, col=3)
+            for a_hist_row in range(1, n_facet_rows + 1):
+                fig.update_xaxes(range=[nice_hist_count_max, 0], autorange=False, tickmode='array', tickvals=hist_count_tickvals, tickangle=tickangle, ticks='outside', ticklen=5, tickwidth=1, row=a_hist_row, col=1)
+                # Right: unchanged orientation
+                fig.update_xaxes(range=shared_hist_x_range, autorange=False, tickmode='array', tickvals=hist_count_tickvals, tickangle=tickangle, ticks='outside', ticklen=5, tickwidth=1, row=a_hist_row, col=3)
+            ## END for a_hist_row in range(1, n_facet_rows + 1)...
 
 
     # Add epoch shapes if provided
@@ -1205,10 +1278,12 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
         _extras_output_dict = plotly_helper_add_epoch_shapes(
             fig, scatter_column_index=2, t_start=delta_relative_t_start,
             t_split=delta_relative_t_delta, t_end=delta_relative_t_end, is_dark_mode=is_dark_mode,
-            epoch_text_labels_kwargs=epoch_text_labels_kwargs, epoch_label_mode=epoch_label_mode,
+            epoch_text_labels_kwargs=epoch_text_labels_kwargs, epoch_label_mode=epoch_label_mode, total_rows=n_facet_rows,
         )
         # Pin scatter x to the same bounds as the epoch vrects (avoids white flanks from autorange/stale range)
-        fig.update_xaxes(range=[delta_relative_t_start, delta_relative_t_end], autorange=False, row=1, col=2)
+        for a_scatter_row in range(1, n_facet_rows + 1):
+            fig.update_xaxes(range=[delta_relative_t_start, delta_relative_t_end], autorange=False, row=a_scatter_row, col=2)
+        ## END for a_scatter_row in range(1, n_facet_rows + 1)...
     else:
         _extras_output_dict = {}
 
@@ -1244,9 +1319,11 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
         hist_count_axis_title: str = "% t_bins" if (data_grain == 'per_time_bin') else "% Events"
     else:
         hist_count_axis_title: str = "# t_bins" if (data_grain == 'per_time_bin') else "# Events"
-    fig.update_xaxes(title_text=hist_count_axis_title, row=1, col=1)
-    fig.update_xaxes(title_text="Delta-aligned Event Time (seconds)", row=1, col=2)
-    fig.update_xaxes(title_text=hist_count_axis_title, row=1, col=3)
+    for a_axis_row in range(1, n_facet_rows + 1):
+        fig.update_xaxes(title_text=hist_count_axis_title, row=a_axis_row, col=1)
+        fig.update_xaxes(title_text="Delta-aligned Event Time (seconds)", row=a_axis_row, col=2)
+        fig.update_xaxes(title_text=hist_count_axis_title, row=a_axis_row, col=3)
+    ## END for a_axis_row in range(1, n_facet_rows + 1)...
 
     ## #TODO 2024-11-18 08:52: - [ ] Needs updated based on the plotted variable name:
     fig.update_yaxes(
@@ -1256,7 +1333,13 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
     
 
     ## Override y-axis for whole row
-    fig.update_yaxes(row=1, range=[-0.05, 1.05], autorange=False, fixedrange=True)
+    for a_y_row in range(1, n_facet_rows + 1):
+        fig.update_yaxes(row=a_y_row, range=[-0.05, 1.05], autorange=False, fixedrange=True)
+    ## END for a_y_row in range(1, n_facet_rows + 1)...
+
+    if n_facet_rows > 1:
+        _facet_row_height_px: int = 180
+        fig.update_layout(height=max(int(fig.layout.height or 0), n_facet_rows * _facet_row_height_px))
     
     
     # fig.update_yaxes(
