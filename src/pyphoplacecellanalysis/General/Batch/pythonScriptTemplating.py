@@ -438,32 +438,37 @@ def _subfn_record_sbatch_jid_lines(indent: str = '') -> List[str]:
     ]
 
 
-def _subfn_bash_sbatch_chain_lines(phase_script_paths: List[Tuple[str, str]], indent: str = '') -> List[str]:
+def _subfn_bash_sbatch_chain_lines(phase_script_paths: List[Tuple[str, str]], indent: str = '', debug_print: bool = True) -> List[str]:
     """Shared by write_chained_submit_script / write_all_retry_from_phase_scripts: bash lines for an afterok phase chain."""
     if len(phase_script_paths) == 0:
         return []
     lines: List[str] = []
     first_phase, first_path = phase_script_paths[0]
-    lines.append(f"{indent}echo \"Submitting {first_phase}: {first_path}\"")
+    if debug_print:
+        lines.append(f"{indent}echo \"Submitting {first_phase}: {first_path}\"")
     lines.append(f"{indent}jid=$(sbatch --parsable '{first_path}')")
     lines.extend(_subfn_record_sbatch_jid_lines(indent=indent))
-    lines.append(f"{indent}echo \"  job $jid ({first_phase})\"")
+    if debug_print:
+        lines.append(f"{indent}echo \"  job $jid ({first_phase})\"")
     for phase_name, script_path in phase_script_paths[1:]:
-        lines.append(f"{indent}echo \"Submitting {phase_name} afterok:$jid: {script_path}\"")
+        if debug_print:
+            lines.append(f"{indent}echo \"Submitting {phase_name} afterok:$jid: {script_path}\"")
         lines.append(f"{indent}jid=$(sbatch --parsable --dependency=afterok:$jid '{script_path}')")
         lines.extend(_subfn_record_sbatch_jid_lines(indent=indent))
-        lines.append(f"{indent}echo \"  job $jid ({phase_name})\"")
+        if debug_print:
+            lines.append(f"{indent}echo \"  job $jid ({phase_name})\"")
     ## END for phase_name, script_path in phase_script_paths[1:]...
     return lines
 
 
-def _subfn_bash_direct_run_lines(phase_script_paths: List[Tuple[str, str]], indent: str = '') -> List[str]:
+def _subfn_bash_direct_run_lines(phase_script_paths: List[Tuple[str, str]], indent: str = '', debug_print: bool = True) -> List[str]:
     """Shared by write_chained_submit_script / write_all_retry_from_phase_scripts: sequential bash run lines (Lab linux_standalone)."""
     if len(phase_script_paths) == 0:
         return []
     lines: List[str] = []
     for phase_name, script_path in phase_script_paths:
-        lines.append(f'{indent}echo "Running {phase_name}: {script_path}"')
+        if debug_print:
+            lines.append(f'{indent}echo "Running {phase_name}: {script_path}"')
         lines.append(f"{indent}bash '{script_path}'")
     ## END for phase_name, script_path in phase_script_paths...
     return lines
@@ -474,29 +479,30 @@ def _subfn_ps_quote(value: Union[str, Path]) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _subfn_powershell_direct_run_lines(phase_script_paths: List[Tuple[str, str]], python_executable: Union[str, Path], indent: str = '') -> List[str]:
+def _subfn_powershell_direct_run_lines(phase_script_paths: List[Tuple[str, str]], python_executable: Union[str, Path], indent: str = '', debug_print: bool = True) -> List[str]:
     """Shared by write_chained_submit_script / write_all_retry_from_phase_scripts: sequential PowerShell python.exe lines (Windows)."""
     if len(phase_script_paths) == 0:
         return []
     py_quoted = _subfn_ps_quote(python_executable)
     lines: List[str] = []
     for phase_name, script_path in phase_script_paths:
-        lines.append(f'{indent}Write-Host "Running {phase_name}: {script_path}"')
+        if debug_print:
+            lines.append(f'{indent}Write-Host "Running {phase_name}: {script_path}"')
         lines.append(f'{indent}& {py_quoted} {_subfn_ps_quote(script_path)}')
         lines.append(f'{indent}if ($LASTEXITCODE -ne 0) {{ throw "{phase_name} failed with exit $LASTEXITCODE" }}')
     ## END for phase_name, script_path in phase_script_paths...
     return lines
 
 
-def _subfn_phase_chain_lines(phase_script_paths: List[Tuple[str, str]], phase_chain_backend: str, indent: str = '', python_executable: Optional[Union[str, Path]] = None) -> List[str]:
+def _subfn_phase_chain_lines(phase_script_paths: List[Tuple[str, str]], phase_chain_backend: str, indent: str = '', python_executable: Optional[Union[str, Path]] = None, debug_print: bool = True) -> List[str]:
     if phase_chain_backend == 'bash':
-        return _subfn_bash_direct_run_lines(phase_script_paths, indent=indent)
+        return _subfn_bash_direct_run_lines(phase_script_paths, indent=indent, debug_print=debug_print)
     if phase_chain_backend == 'slurm':
-        return _subfn_bash_sbatch_chain_lines(phase_script_paths, indent=indent)
+        return _subfn_bash_sbatch_chain_lines(phase_script_paths, indent=indent, debug_print=debug_print)
     if phase_chain_backend == 'powershell':
         if python_executable is None:
             python_executable = sys.executable
-        return _subfn_powershell_direct_run_lines(phase_script_paths, python_executable=python_executable, indent=indent)
+        return _subfn_powershell_direct_run_lines(phase_script_paths, python_executable=python_executable, indent=indent, debug_print=debug_print)
     raise ValueError(f"phase_chain_backend must be 'slurm', 'bash', or 'powershell', got {phase_chain_backend!r}")
 
 
@@ -574,7 +580,7 @@ def build_session_phase_script_map(phase_collections: Dict[str, 'BatchScriptsCol
 
 def write_chained_submit_script(session_phase_scripts: Dict[str, Dict[str, str]], out_path: Union[str, Path], phases_ordered: List[str],
                                 manifest_path: Optional[Union[str, Path]] = None, batch_date_to_use: Optional[str] = None, phase_chain_backend: Literal['slurm', 'bash', 'powershell'] = 'slurm',
-                                python_executable: Optional[Union[str, Path]] = None) -> Tuple[Path, Path]:
+                                python_executable: Optional[Union[str, Path]] = None, debug_print: bool = True) -> Tuple[Path, Path]:
     """Write a submit script that runs or submits per-session phase chains, plus a JSON manifest of script paths.
 
     phase_chain_backend: 'slurm' submits afterok chains (sessions in parallel on the cluster); 'bash' runs one session
@@ -753,10 +759,11 @@ def write_chained_submit_script(session_phase_scripts: Dict[str, Dict[str, str]]
             ## END for phase_name in phases_ordered...
             if len(ordered) == 0:
                 continue
-            ps_lines.append(f'Write-Host "=== session: {session_key} ==="')
+            if debug_print:
+                ps_lines.append(f'Write-Host "=== session: {session_key} ==="')
             ps_lines.append('try {')
             ps_lines.append('    $ErrorActionPreference = "Stop"')
-            ps_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='powershell', indent='    ', python_executable=py_exe))
+            ps_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='powershell', indent='    ', python_executable=py_exe, debug_print=debug_print))
             ps_lines.append('}')
             ps_lines.append('catch {')
             ps_lines.append(f'    Write-Host "Session failed (later phases skipped for this session): {session_key}"')
@@ -775,8 +782,9 @@ def write_chained_submit_script(session_phase_scripts: Dict[str, Dict[str, str]]
             'submit_script': str(out_path),
         }
         manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-        print(f'Wrote chained submit script: {out_path}')
-        print(f'Wrote phase-chain manifest: {manifest_path}')
+        if debug_print:
+            print(f'Wrote chained submit script: {out_path}')
+            print(f'Wrote phase-chain manifest: {manifest_path}')
         return out_path, manifest_path
 
     if phase_chain_backend == 'bash':
@@ -810,9 +818,10 @@ def write_chained_submit_script(session_phase_scripts: Dict[str, Dict[str, str]]
         bash_lines.extend(_subfn_slurm_cli_dispatch_lines())
         bash_lines.extend([
             ': > "$JOBIDS_FILE"',
-            'echo "Recording job ids to $JOBIDS_FILE"',
-            '',
         ])
+        if debug_print:
+            bash_lines.append('echo "Recording job ids to $JOBIDS_FILE"')
+        bash_lines.append('')
     if batch_date_to_use:
         bash_lines.append(f'# batch: {batch_date_to_use}')
         bash_lines.append('')
@@ -826,14 +835,15 @@ def write_chained_submit_script(session_phase_scripts: Dict[str, Dict[str, str]]
         ## END for phase_name in phases_ordered...
         if len(ordered) == 0:
             continue
-        bash_lines.append(f'echo "=== session: {session_key} ==="')
+        if debug_print:
+            bash_lines.append(f'echo "=== session: {session_key} ==="')
         if phase_chain_backend == 'bash':
             bash_lines.append('(')
             bash_lines.append('  set -e')
-            bash_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='bash', indent='  '))
+            bash_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='bash', indent='  ', debug_print=debug_print))
             bash_lines.append(f') || echo "Session failed (later phases skipped for this session): {session_key}"')
         else:
-            bash_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='slurm', indent=''))
+            bash_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='slurm', indent='', debug_print=debug_print))
         bash_lines.append('')
     ## END for session_key, phase_paths in session_phase_scripts.items()...
 
@@ -855,16 +865,17 @@ def write_chained_submit_script(session_phase_scripts: Dict[str, Dict[str, str]]
         'submit_script': str(out_path),
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-    print(f'Wrote chained submit script: {out_path}')
-    print(f'Wrote phase-chain manifest: {manifest_path}')
-    if phase_chain_backend == 'slurm':
-        print(f"Cancel remaining jobs: bash '{out_path}' --cancel")
-        print(f"Chain status: bash '{out_path}' --status")
+    if debug_print:
+        print(f'Wrote chained submit script: {out_path}')
+        print(f'Wrote phase-chain manifest: {manifest_path}')
+        if phase_chain_backend == 'slurm':
+            print(f"Cancel remaining jobs: bash '{out_path}' --cancel")
+            print(f"Chain status: bash '{out_path}' --status")
     return out_path, manifest_path
 
 
 def write_all_retry_from_phase_scripts(manifest: Union[Dict[str, Any], str, Path], start_phase: str,
-                                       out_dir: Union[str, Path], phases_ordered: Optional[List[str]] = None) -> List[Path]:
+                                       out_dir: Union[str, Path], phases_ordered: Optional[List[str]] = None, debug_print: bool = True) -> List[Path]:
     """Write one retry_from_<start_phase>_<session>.sh (or .ps1 on Windows) per session under out_dir."""
     def _subfn_write_retry_from_phase_script(manifest_dict: Dict[str, Any], session_key: str, start_phase_name: str,
                                              retry_out_path: Path, phases_ordered_list: List[str]) -> Path:
@@ -900,7 +911,8 @@ def write_all_retry_from_phase_scripts(manifest: Union[Dict[str, Any], str, Path
             ps_lines.extend(_subfn_phase_chain_lines(ordered, phase_chain_backend='powershell', indent='', python_executable=py_exe))
             ps_lines.append('Write-Host "Retry chain completed."')
             retry_out_path.write_text('\n'.join(ps_lines) + '\n', encoding='utf-8')
-            print(f'Wrote retry script: {retry_out_path}')
+            if debug_print:
+                print(f'Wrote retry script: {retry_out_path}')
             return retry_out_path
         if execution_backend == 'bash':
             bash_lines = [
@@ -929,7 +941,8 @@ def write_all_retry_from_phase_scripts(manifest: Union[Dict[str, Any], str, Path
             retry_out_path.chmod(retry_out_path.stat().st_mode | 0o111)
         except OSError:
             pass
-        print(f'Wrote retry script: {retry_out_path}')
+        if debug_print:
+            print(f'Wrote retry script: {retry_out_path}')
         return retry_out_path
 
     if isinstance(manifest, (str, Path)):
@@ -952,8 +965,10 @@ def write_all_retry_from_phase_scripts(manifest: Union[Dict[str, Any], str, Path
     return written
 
 
-def print_chain_status_hint(job_ids: Optional[List[int]] = None, execution_backend: Literal['slurm', 'bash', 'powershell'] = 'slurm') -> None:
+def print_chain_status_hint(job_ids: Optional[List[int]] = None, execution_backend: Literal['slurm', 'bash', 'powershell'] = 'slurm', debug_print: bool = True) -> None:
     """Print monitoring hints for chained phase jobs (Slurm), sequential bash runs (Lab), or PowerShell (Windows)."""
+    if not debug_print:
+        return
     if execution_backend == 'powershell':
         print('Monitor Windows phase chains:')
         print('  Watch the terminal running submit_phase_chains_*.ps1, or tail per-session log files next to each run_*.py.')
@@ -1050,8 +1065,10 @@ def resolve_spike3d_batch_venv_paths(batch_execution_target: str, *, windows_spi
     return Spike3DBatchVenvPaths(spike3d_repo_root=_spike3d_repo_root, venv_activate_path=_venv_activate_path, vscode_default_interpreter_path=_vscode_python)
 
 
-def try_copy_to_clipboard(code_str: str, label: str) -> None:
+def try_copy_to_clipboard(code_str: str, label: str, debug_print: bool = True) -> None:
     """Copy if a clipboard exists; on headless SSH/ipython print a marked block of `code_str` for manual copy."""
+    if not debug_print:
+        return
     from pyphocorehelpers.programming_helpers import copy_to_clipboard
     try:
         copy_to_clipboard(code_str, message_print=True)
@@ -1067,10 +1084,11 @@ def try_copy_to_clipboard(code_str: str, label: str) -> None:
         print(_banner)
 
 
-def try_execute_shell_command(code_str: str, label: str) -> None:
+def try_execute_shell_command(code_str: str, label: str, debug_print: bool = True) -> None:
     """Best-effort `shell=True` run of `code_str`; print WARN and continue on failure (never raises)."""
     import subprocess
-    print(f"Attempting to run ({label}): {code_str}")
+    if debug_print:
+        print(f"Attempting to run ({label}): {code_str}")
     try:
         result = subprocess.run(code_str, shell=True, check=False)
         if result.returncode != 0:
@@ -1085,7 +1103,7 @@ def generate_batch_single_session_scripts(global_data_root_parent_path, session_
          job_suffix:Optional[str]=None, should_use_file_redirected_output_logging:bool=False, should_use_largemem:bool=False, slurm_time: Optional[str]=None, slurm_mem: Optional[str]=None, fail_on_exception: bool = False, # , should_create_powershell_scripts:bool=True
          separate_execute_and_figure_gen_scripts:bool=True, should_perform_figure_generation_to_file:bool=False, force_recompute_override_computations_includelist: Optional[List[str]]=None, force_recompute_override_computation_kwargs_dict: Optional[Dict[str, Dict]]=None, 
          custom_user_completion_function_override_kwargs_dict: Optional[Dict]=None,
-         batch_session_completion_handler_kwargs: Optional[Dict]=None, batch_script_subdirectory: Optional[str]=None, venv_activate_path: Optional[str]=None, vscode_default_interpreter_path: Optional[Union[str, Path]]=None, session_global_data_root_parent_paths: Optional[Dict[IdentifyingContext, Path]]=None, **renderer_script_generation_kwargs) -> BatchScriptsCollection:
+         batch_session_completion_handler_kwargs: Optional[Dict]=None, batch_script_subdirectory: Optional[str]=None, venv_activate_path: Optional[str]=None, vscode_default_interpreter_path: Optional[Union[str, Path]]=None, session_global_data_root_parent_paths: Optional[Dict[IdentifyingContext, Path]]=None, debug_print: bool=True, **renderer_script_generation_kwargs) -> BatchScriptsCollection:
     """ Creates a series of standalone scripts (one for each included_session_contexts) in the `output_directory`
 
     Writes only the sibling needed for the active stage: `run_*.py` when `should_generate_run_scripts`, `figures_*.py` when `should_generate_figure_scripts` or `should_perform_figure_generation_to_file` (figure_run). `output_python_scripts` remains a list of `(run_path_or_None, figs_path_or_None)` pairs.
@@ -1217,7 +1235,8 @@ def generate_batch_single_session_scripts(global_data_root_parent_path, session_
         else:
             curr_session_complete_identifier: str = f"{curr_session_context}"
                     
-        print(F'curr_item_name: "{curr_session_complete_identifier}"')
+        if debug_print:
+            print(F'curr_item_name: "{curr_session_complete_identifier}"')
 
         if use_separate_run_directories:
             curr_batch_script_rundir = os.path.join(output_directory, f"run_{curr_session_context}") # "gen_scripts/run_kdiba_gor01_one_2006-6-07_11-26-53/"
@@ -1326,7 +1345,8 @@ def generate_batch_single_session_scripts(global_data_root_parent_path, session_
             ## remove temporary script when done
             try:
                 _temp_notebook_python_script_path.unlink()
-                print(f"File {_temp_notebook_python_script_path} has been deleted successfully.")
+                if debug_print:
+                    print(f"File {_temp_notebook_python_script_path} has been deleted successfully.")
             except FileNotFoundError:
                 print(f"File {_temp_notebook_python_script_path} does not exist.")
             except PermissionError:
@@ -1356,8 +1376,9 @@ def generate_batch_single_session_scripts(global_data_root_parent_path, session_
             else:
                 python_executable = Path('~/repos/Spike3D/.venv/bin/python').expanduser().resolve()
 
-            vscode_workspace_path = build_vscode_workspace(output_compute_python_scripts, python_executable=python_executable, batch_scripts_root_directory=batch_scripts_root_directory)
-            print(f'vscode_workspace_path: {vscode_workspace_path}')
+            vscode_workspace_path = build_vscode_workspace(output_compute_python_scripts, python_executable=python_executable, batch_scripts_root_directory=batch_scripts_root_directory, debug_print=debug_print)
+            if debug_print:
+                print(f'vscode_workspace_path: {vscode_workspace_path}')
 
 
     return BatchScriptsCollection(included_session_contexts=included_session_contexts, output_python_scripts=output_python_scripts, output_jupyter_notebooks=output_jupyter_notebooks, output_slurm_scripts=output_slurm_scripts, output_non_slurm_bash_scripts=output_non_slurm_bash_scripts, vscode_workspace_path=vscode_workspace_path, batch_scripts_root_directory=batch_scripts_root_directory)
@@ -1499,7 +1520,7 @@ def get_python_environment(active_venv_path: Path, debug_print:bool=True):
 
 
 @function_attributes(short_name=None, tags=['vscode_workspace', 'vscode'], input_requires=[], output_provides=[], uses=['get_running_python'], used_by=[], creation_date='2024-04-15 10:35', related_items=[])
-def build_vscode_workspace(script_paths, python_executable: Optional[Union[str, Path]]=None, batch_scripts_root_directory: Optional[Path]=None):
+def build_vscode_workspace(script_paths, python_executable: Optional[Union[str, Path]]=None, batch_scripts_root_directory: Optional[Path]=None, debug_print: bool=True):
     """ builds a VSCode workspace for the batch python scripts
     
         from pyphoplacecellanalysis.General.Batch.pythonScriptTemplating import build_vscode_workspace
@@ -1525,7 +1546,8 @@ def build_vscode_workspace(script_paths, python_executable: Optional[Union[str, 
     top_level_script_folders_path: Path = Path(batch_scripts_root_directory).resolve() if batch_scripts_root_directory is not None else _infer_batch_scripts_root_directory(script_paths)
     top_level_script_folders_path.mkdir(parents=True, exist_ok=True)
     script_folders: List[Path] = [top_level_script_folders_path] + [Path(a_path).parent.resolve() for a_path in script_paths]
-    print(f'script_folders: {script_folders}')
+    if debug_print:
+        print(f'script_folders: {script_folders}')
     # {
     #     "path": "L:/Scratch/gen_scripts",
     #     "name": "gen_scripts_root"
@@ -1989,7 +2011,7 @@ class GreatlakesTurboToScratchHelpers:
 
 
     @classmethod
-    def ensure_scratch_format_layout_symlink(cls, scratch_data_root: Path, format_folder_name: str) -> Path:
+    def ensure_scratch_format_layout_symlink(cls, scratch_data_root: Path, format_folder_name: str, debug_print: bool = True) -> Path:
         """One folder symlink matching Turbo: sibling ``{format}`` -> ``Data/{format}``. ``Data/{format}`` stays a real writable directory."""
         scratch_data_root = Path(scratch_data_root)
         scratch_format_dir: Path = scratch_data_root.joinpath(format_folder_name)
@@ -2000,27 +2022,29 @@ class GreatlakesTurboToScratchHelpers:
             if current_target.resolve() != scratch_format_dir.resolve():
                 sibling_format_dir.unlink()
                 sibling_format_dir.symlink_to(scratch_format_dir, target_is_directory=True)
-                print(f'[SCRATCH STAGE] {format_folder_name} symlink: {sibling_format_dir} -> {scratch_format_dir}')
-            else:
+                if debug_print:
+                    print(f'[SCRATCH STAGE] {format_folder_name} symlink: {sibling_format_dir} -> {scratch_format_dir}')
+            elif debug_print:
                 print(f'[SCRATCH STAGE] {format_folder_name} symlink exists: {sibling_format_dir} -> {scratch_format_dir}')
         elif sibling_format_dir.exists():
             print(f'[SCRATCH STAGE] {format_folder_name} sibling already exists (not a symlink): {sibling_format_dir}')
         else:
             sibling_format_dir.symlink_to(scratch_format_dir, target_is_directory=True)
-            print(f'[SCRATCH STAGE] {format_folder_name} symlink: {sibling_format_dir} -> {scratch_format_dir}')
+            if debug_print:
+                print(f'[SCRATCH STAGE] {format_folder_name} symlink: {sibling_format_dir} -> {scratch_format_dir}')
         return scratch_format_dir
 
 
     @classmethod
-    def ensure_scratch_kdiba_layout_symlink(cls, scratch_data_root: Path) -> Path:
+    def ensure_scratch_kdiba_layout_symlink(cls, scratch_data_root: Path, debug_print: bool = True) -> Path:
         """One folder symlink matching Turbo: sibling KDIBA -> Data/KDIBA. Data/KDIBA stays a real writable directory."""
-        return cls.ensure_scratch_format_layout_symlink(scratch_data_root, format_folder_name='KDIBA')
+        return cls.ensure_scratch_format_layout_symlink(scratch_data_root, format_folder_name='KDIBA', debug_print=debug_print)
 
 
     @classmethod
-    def ensure_scratch_bapun_layout_symlink(cls, scratch_data_root: Path) -> Path:
+    def ensure_scratch_bapun_layout_symlink(cls, scratch_data_root: Path, debug_print: bool = True) -> Path:
         """One folder symlink matching Turbo: sibling Bapun -> Data/Bapun. Data/Bapun stays a real writable directory."""
-        return cls.ensure_scratch_format_layout_symlink(scratch_data_root, format_folder_name='Bapun')
+        return cls.ensure_scratch_format_layout_symlink(scratch_data_root, format_folder_name='Bapun', debug_print=debug_print)
 
 
     @classmethod
@@ -2050,7 +2074,7 @@ class GreatlakesTurboToScratchHelpers:
 
 
     @classmethod
-    def copy_or_skip_mutable_file(cls, src_file: Path, dest_file: Path, skip_if_dest_newer_or_equal: bool) -> str:
+    def copy_or_skip_mutable_file(cls, src_file: Path, dest_file: Path, skip_if_dest_newer_or_equal: bool, debug_print: bool = True) -> str:
         dest_file.parent.mkdir(parents=True, exist_ok=True)
         if dest_file.is_symlink():
             dest_file.unlink()
@@ -2061,14 +2085,15 @@ class GreatlakesTurboToScratchHelpers:
                 if dest_stat.st_mtime > src_stat.st_mtime:
                     dest_mtime_str: str = datetime.fromtimestamp(dest_stat.st_mtime).isoformat(sep=' ', timespec='seconds')
                     src_mtime_str: str = datetime.fromtimestamp(src_stat.st_mtime).isoformat(sep=' ', timespec='seconds')
-                    print(f'  WARN: dest mtime newer than source; skipping copy (size ignored) dest={dest_file} dest_mtime={dest_mtime_str} dest_size={dest_stat.st_size} src={src_file} src_mtime={src_mtime_str} src_size={src_stat.st_size}')
+                    if debug_print:
+                        print(f'  WARN: dest mtime newer than source; skipping copy (size ignored) dest={dest_file} dest_mtime={dest_mtime_str} dest_size={dest_stat.st_size} src={src_file} src_mtime={src_mtime_str} src_size={src_stat.st_size}')
                 return 'skipped_newer'
         shutil.copy2(src_file, dest_file)
         return 'copied'
 
 
     @classmethod
-    def stage_mutable_session_outputs_to_scratch(cls, turbo_session_folders: List[ConcreteSessionFolder], source_data_root: Path, scratch_data_root: Path, load_only_relpath: str, writable_relpath: str, skip_if_dest_newer_or_equal: bool = True) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path], Dict[Path, Path]]:
+    def stage_mutable_session_outputs_to_scratch(cls, turbo_session_folders: List[ConcreteSessionFolder], source_data_root: Path, scratch_data_root: Path, load_only_relpath: str, writable_relpath: str, skip_if_dest_newer_or_equal: bool = True, debug_print: bool = True) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path], Dict[Path, Path]]:
         """Copy the local pickle, the writable global pickle, and format-specific read-only sidecars as real files. Never symlink to Turbo, never stage .h5 / .dat / .eeg.
         KDIBA: `READONLY_SESSION_SIDECAR_SUFFIXES` + clean_run `.mat` sources. Bapun: `BAPUN_READONLY_SESSION_SIDECAR_SUFFIXES` (`.xml` / `.npy`).
         """
@@ -2076,9 +2101,9 @@ class GreatlakesTurboToScratchHelpers:
         scratch_data_root = Path(scratch_data_root)
         _format_names: set = {getattr(a_folder.context, 'format_name', None) for a_folder in turbo_session_folders}
         if ('kdiba' in _format_names) or (None in _format_names):
-            cls.ensure_scratch_kdiba_layout_symlink(scratch_data_root)
+            cls.ensure_scratch_kdiba_layout_symlink(scratch_data_root, debug_print=debug_print)
         if 'bapun' in _format_names:
-            cls.ensure_scratch_bapun_layout_symlink(scratch_data_root)
+            cls.ensure_scratch_bapun_layout_symlink(scratch_data_root, debug_print=debug_print)
         scratch_session_folders: List[ConcreteSessionFolder] = []
         scratch_basedirs: Dict[IdentifyingContext, Path] = {}
         all_copied: Dict[Path, Path] = {}
@@ -2089,11 +2114,13 @@ class GreatlakesTurboToScratchHelpers:
             scratch_basedir.mkdir(parents=True, exist_ok=True)
             n_cleaned: int = cls.cleanup_leftover_scratch_symlinks(scratch_basedir)
             scratch_basedir.joinpath('output').mkdir(parents=True, exist_ok=True)
-            print(f'[SCRATCH STAGE] {a_folder.context}')
-            print(f'  turbo:   {turbo_basedir}')
-            print(f'  scratch: {scratch_basedir}')
+            if debug_print:
+                print(f'[SCRATCH STAGE] {a_folder.context}')
+                print(f'  turbo:   {turbo_basedir}')
+                print(f'  scratch: {scratch_basedir}')
             if n_cleaned > 0:
-                print(f'  cleaned: {n_cleaned} leftover symlink(s)')
+                if debug_print:
+                    print(f'  cleaned: {n_cleaned} leftover symlink(s)')
             if not turbo_basedir.exists():
                 print(f'  WARN: turbo session basedir missing: {turbo_basedir}')
 
@@ -2102,23 +2129,26 @@ class GreatlakesTurboToScratchHelpers:
             if not load_src.is_file():
                 print(f'  missing load pickle: {load_src}')
             else:
-                load_status = cls.copy_or_skip_mutable_file(load_src, load_dest, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal)
+                load_status = cls.copy_or_skip_mutable_file(load_src, load_dest, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal, debug_print=debug_print)
                 if load_status == 'copied':
                     all_copied[load_src] = load_dest
-                    print(f'  copied local:  {load_src} -> {load_dest}')
-                else:
+                    if debug_print:
+                        print(f'  copied local:  {load_src} -> {load_dest}')
+                elif debug_print:
                     print(f'  skipped local: {load_dest} (dest mtime newer or equal)')
 
             write_src = turbo_basedir.joinpath(writable_relpath)
             write_dest = scratch_basedir.joinpath(writable_relpath)
             if not write_src.is_file():
-                print(f'  missing global (ok, final_run will write): {write_dest}')
+                if debug_print:
+                    print(f'  missing global (ok, final_run will write): {write_dest}')
             else:
-                status = cls.copy_or_skip_mutable_file(write_src, write_dest, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal)
+                status = cls.copy_or_skip_mutable_file(write_src, write_dest, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal, debug_print=debug_print)
                 if status == 'copied':
                     all_copied[write_src] = write_dest
-                    print(f'  copied global: {write_src} -> {write_dest}')
-                else:
+                    if debug_print:
+                        print(f'  copied global: {write_src} -> {write_dest}')
+                elif debug_print:
                     print(f'  skipped global: {write_dest} (dest mtime newer or equal)')
 
             ## Format-specific tiny read-only sidecars (KDIBA `.mat` / clean_run sources; Bapun `.xml` / `.npy`):
@@ -2150,7 +2180,7 @@ class GreatlakesTurboToScratchHelpers:
                     elif a_sidecar_name in preferred_sidecar_names:
                         print(f'  WARN: preferred clean_run spikes source missing on turbo (load falls back to .spikeII.mat): {sidecar_src}')
                     continue
-                sidecar_status = cls.copy_or_skip_mutable_file(sidecar_src, sidecar_dest, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal)
+                sidecar_status = cls.copy_or_skip_mutable_file(sidecar_src, sidecar_dest, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal, debug_print=debug_print)
                 if sidecar_status == 'copied':
                     all_copied[sidecar_src] = sidecar_dest
                     n_sidecars_copied += 1
@@ -2158,7 +2188,8 @@ class GreatlakesTurboToScratchHelpers:
                     n_sidecars_skipped += 1
             ## END for a_sidecar_name in sidecar_names...
 
-            print(f'  sidecars: copied {n_sidecars_copied}, skipped {n_sidecars_skipped} (dest mtime newer or equal), missing {len(missing_sidecar_names)}' + (f': {missing_sidecar_names}' if len(missing_sidecar_names) > 0 else ''))
+            if debug_print:
+                print(f'  sidecars: copied {n_sidecars_copied}, skipped {n_sidecars_skipped} (dest mtime newer or equal), missing {len(missing_sidecar_names)}' + (f': {missing_sidecar_names}' if len(missing_sidecar_names) > 0 else ''))
 
             scratch_session_folders.append(ConcreteSessionFolder(a_folder.context, scratch_basedir))
             scratch_basedirs[a_folder.context] = scratch_basedir
@@ -2199,20 +2230,21 @@ class GreatlakesTurboToScratchHelpers:
 
 
     @classmethod
-    def assert_output_paths_not_on_turbo(cls, scripts_output_path: Path, collected_outputs_path: Path) -> None:
+    def assert_output_paths_not_on_turbo(cls, scripts_output_path: Path, collected_outputs_path: Path, debug_print: bool = True) -> None:
         """Guard against accidentally generating scripts/outputs onto the read-only Turbo mount."""
         _scripts_path_str: str = str(scripts_output_path).replace('\\', '/')
         _collected_path_str: str = str(collected_outputs_path).replace('\\', '/')
         assert not any((a_marker in _scripts_path_str) for a_marker in cls.TURBO_PATH_MARKERS), f"FORCE_SCRATCH_WRITES is True but scripts_output_path is still on Turbo: {scripts_output_path}"
         assert not any((a_marker in _collected_path_str) for a_marker in cls.TURBO_PATH_MARKERS), f"FORCE_SCRATCH_WRITES is True but collected_outputs_path is still on Turbo: {collected_outputs_path}"
-        print(f'[SCRATCH WRITES] gen_scripts -> {scripts_output_path}')
-        print(f'[SCRATCH WRITES] collected_outputs -> {collected_outputs_path}')
+        if debug_print:
+            print(f'[SCRATCH WRITES] gen_scripts -> {scripts_output_path}')
+            print(f'[SCRATCH WRITES] collected_outputs -> {collected_outputs_path}')
 
 
     @classmethod
     def stage_sessions_for_scratch_run(cls, turbo_session_folders: List[ConcreteSessionFolder], source_data_root: Path,
                                        pickle_suffix: str, tbin_suffix: str = '', versioned_results_name: str = '',
-                                       scratch_data_root: Optional[Path] = None, skip_if_dest_newer_or_equal: bool = True) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path], Path]:
+                                       scratch_data_root: Optional[Path] = None, skip_if_dest_newer_or_equal: bool = True, debug_print: bool = True) -> Tuple[List[ConcreteSessionFolder], Dict[IdentifyingContext, Path], Path]:
         """Stage the sessions discovered on Turbo onto scratch and return the retargeted `(scratch_session_folders, session_global_data_root_parent_paths, scratch_write_root)` to feed `generate_batch_single_session_scripts`.
         `scratch_data_root=None` uses the unresolved `cls.SCRATCH_DATA_ROOT` as the write root (and as the parent for sibling KDIBA/Bapun layout symlinks).
         `versioned_results_name` stages the named snapshot pickles instead of the canonical stems.
@@ -2220,15 +2252,18 @@ class GreatlakesTurboToScratchHelpers:
         source_data_root = Path(source_data_root)
         scratch_write_root: Path = Path(scratch_data_root) if (scratch_data_root is not None) else cls.SCRATCH_DATA_ROOT
         load_only_relpath, writable_relpath = cls.build_scratch_stage_relpaths(pickle_suffix=pickle_suffix, tbin_suffix=tbin_suffix, versioned_results_name=versioned_results_name)
-        print(f'scratch load-only pickle: {load_only_relpath}')
-        print(f'scratch writable global pickle: {writable_relpath}')
+        if debug_print:
+            print(f'scratch load-only pickle: {load_only_relpath}')
+            print(f'scratch writable global pickle: {writable_relpath}')
 
         if source_data_root.resolve() == scratch_write_root.resolve():
-            print(f'[SCRATCH STAGE] session discovery root is already scratch ({source_data_root}); skipping turbo copy.')
+            if debug_print:
+                print(f'[SCRATCH STAGE] session discovery root is already scratch ({source_data_root}); skipping turbo copy.')
             scratch_session_folders: List[ConcreteSessionFolder] = list(turbo_session_folders)
         else:
-            scratch_session_folders, _scratch_session_basedirs, staged_copied_files = cls.stage_mutable_session_outputs_to_scratch(turbo_session_folders=turbo_session_folders, source_data_root=source_data_root, scratch_data_root=scratch_write_root, load_only_relpath=load_only_relpath, writable_relpath=writable_relpath, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal)
-            print(f'[SCRATCH STAGE] copied {len(staged_copied_files)} file(s); retargeted global_data_root_parent_path -> {scratch_write_root}')
+            scratch_session_folders, _scratch_session_basedirs, staged_copied_files = cls.stage_mutable_session_outputs_to_scratch(turbo_session_folders=turbo_session_folders, source_data_root=source_data_root, scratch_data_root=scratch_write_root, load_only_relpath=load_only_relpath, writable_relpath=writable_relpath, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal, debug_print=debug_print)
+            if debug_print:
+                print(f'[SCRATCH STAGE] copied {len(staged_copied_files)} file(s); retargeted global_data_root_parent_path -> {scratch_write_root}')
         session_global_data_root_parent_paths: Dict[IdentifyingContext, Path] = {a_folder.context: scratch_write_root for a_folder in scratch_session_folders}
 
         for a_turbo_folder, a_scratch_folder in zip(turbo_session_folders, scratch_session_folders):
@@ -2240,7 +2275,8 @@ class GreatlakesTurboToScratchHelpers:
                 print(f'  scratch pickle: {scratch_pickle}')
         ## END for a_turbo_folder, a_scratch_folder in zip(turbo_session_folders, scratch_session_folders)...
 
-        print(f'global_data_root_parent_path (job write root): {scratch_write_root}')
+        if debug_print:
+            print(f'global_data_root_parent_path (job write root): {scratch_write_root}')
         return scratch_session_folders, session_global_data_root_parent_paths, scratch_write_root
 
 
