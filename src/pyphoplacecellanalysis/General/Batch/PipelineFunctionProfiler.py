@@ -23,10 +23,13 @@ class PipelineFunctionProfiler:
     """Process-local wall-clock profiler for pipeline function grain (load/filter/computation/completion).
 
     Profiling I/O never raises into the pipeline. If no profiler is active, hooks are no-ops.
+    Timings are written to JSON/CSV files only; nothing is printed per function because batch stdout/stderr are captured.
     """
 
     PROFILE_DIRNAME: str = 'pipeline_profiling'
     DATA_IDENTIFIER_STR: str = '(pipeline_profiling)'
+    FLUSH_EVERY_N_RECORDS: int = 8
+    _warned_messages = set()
 
 
     def __init__(self, run_params: Optional[Dict[str, Any]] = None, output_dirs: Optional[List[Path]] = None):
@@ -60,7 +63,11 @@ class PipelineFunctionProfiler:
 
     @classmethod
     def warn(cls, message: str) -> None:
+        """Emit each distinct profiler warning at most once. Batch stdout/stderr are captured, so this must stay quiet."""
         try:
+            if message in cls._warned_messages:
+                return
+            cls._warned_messages.add(message)
             print(f'WARN: PipelineFunctionProfiler: {message}')
         except Exception:
             pass
@@ -307,9 +314,10 @@ class PipelineFunctionProfiler:
         finally:
             try:
                 profiler.record(kind=kind, function_name=function_name, start_datetime=start_dt, elapsed_s=(time.perf_counter() - t0), status=status, filter_name=filter_name if filter_name is not None else cls.get_current_filter_name())
-                profiler.flush()
+                if (len(profiler.records) % cls.FLUSH_EVERY_N_RECORDS) == 0:
+                    profiler.flush()
             except Exception as e:
-                cls.warn(f'timed record/flush failed for {kind}/{function_name}: {e}')
+                cls.warn(f'timed record failed: {e}')
 
 
     @classmethod

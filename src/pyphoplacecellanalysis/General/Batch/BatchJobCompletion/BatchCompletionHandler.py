@@ -816,7 +816,7 @@ class BatchSessionCompletionHandler:
             PipelineFunctionProfiler.update_run_params(extra_params=dict(BATCH_DATE_TO_USE=self.BATCH_DATE_TO_USE, day_date=self.BATCH_DATE_TO_USE), collected_outputs_path=self.collected_outputs_path)
             PipelineFunctionProfiler.update_run_params(extra_params=PipelineFunctionProfiler.extract_time_bin_params(extra_dicts=[self.force_recompute_override_computation_kwargs_dict, self.override_user_completion_function_kwargs_dict]))
         except Exception as e:
-            print(f'WARN: PipelineFunctionProfiler.update_run_params failed: {e}')
+            PipelineFunctionProfiler.warn(f'update_run_params failed: {e}')
         self.session_run_output_paths = []
         self.last_run_outputs_manifest_path = None
         self.last_globus_task_ids = []
@@ -979,7 +979,7 @@ class BatchSessionCompletionHandler:
         try:
             PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=self)
         except Exception as e:
-            print(f'WARN: PipelineFunctionProfiler.register_written_paths failed: {e}')
+            PipelineFunctionProfiler.warn(f'register_written_paths failed: {e}')
 
         ## Persist this-run output manifest (collected_outputs + optional session pickles/h5):
         try:

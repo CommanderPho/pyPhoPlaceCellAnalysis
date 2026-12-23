@@ -1043,19 +1043,28 @@ def run_specific_batch(global_data_root_parent_path: Path, curr_session_context:
     preflight_bapun_batch_helpers_run_all = bool(kwargs.pop('preflight_bapun_batch_helpers_run_all', False))
     _out_error = None
 
+    enable_pipeline_profiling = bool(kwargs.pop('enable_pipeline_profiling', False))
     _profiling_handler = getattr(post_run_callback_fn, '__self__', None)
-    _profiling_collected_outputs_path = kwargs.pop('profiling_collected_outputs_path', None) or getattr(_profiling_handler, 'collected_outputs_path', None)
-    _profiling_extra_params = dict(
-        BATCH_DATE_TO_USE=(kwargs.pop('profiling_BATCH_DATE_TO_USE', None) or getattr(_profiling_handler, 'BATCH_DATE_TO_USE', None)),
-        job_suffix=kwargs.pop('profiling_job_suffix', None),
-        script_type=kwargs.pop('profiling_script_type', None),
-        curr_session_complete_identifier=kwargs.pop('profiling_curr_session_complete_identifier', None),
-        decoding_time_bin_filename_suffix=kwargs.pop('profiling_decoding_time_bin_filename_suffix', None),
-        override_custom_pickle_suffix=kwargs.pop('profiling_override_custom_pickle_suffix', None),
-        time_bin_size=kwargs.get('time_bin_size', None),
-    )
-    _profiling_extra_params.update(PipelineFunctionProfiler.extract_time_bin_params(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, extra_dicts=[getattr(_profiling_handler, 'force_recompute_override_computation_kwargs_dict', None), getattr(_profiling_handler, 'override_user_completion_function_kwargs_dict', None)]))
-    PipelineFunctionProfiler.start_for_batch_run(curr_session_context=curr_session_context, curr_session_basedir=curr_session_basedir, active_pickle_filename=active_pickle_filename, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, existing_task_logger=curr_task_logger, collected_outputs_path=_profiling_collected_outputs_path, extra_params=_profiling_extra_params)
+    _profiling_collected_outputs_path = kwargs.pop('profiling_collected_outputs_path', None)
+    _profiling_batch_date_to_use = kwargs.pop('profiling_BATCH_DATE_TO_USE', None)
+    _profiling_job_suffix = kwargs.pop('profiling_job_suffix', None)
+    _profiling_script_type = kwargs.pop('profiling_script_type', None)
+    _profiling_curr_session_complete_identifier = kwargs.pop('profiling_curr_session_complete_identifier', None)
+    _profiling_decoding_time_bin_filename_suffix = kwargs.pop('profiling_decoding_time_bin_filename_suffix', None)
+    _profiling_override_custom_pickle_suffix = kwargs.pop('profiling_override_custom_pickle_suffix', None)
+    if enable_pipeline_profiling:
+        _profiling_collected_outputs_path = _profiling_collected_outputs_path or getattr(_profiling_handler, 'collected_outputs_path', None)
+        _profiling_extra_params = dict(
+            BATCH_DATE_TO_USE=(_profiling_batch_date_to_use or getattr(_profiling_handler, 'BATCH_DATE_TO_USE', None)),
+            job_suffix=_profiling_job_suffix,
+            script_type=_profiling_script_type,
+            curr_session_complete_identifier=_profiling_curr_session_complete_identifier,
+            decoding_time_bin_filename_suffix=_profiling_decoding_time_bin_filename_suffix,
+            override_custom_pickle_suffix=_profiling_override_custom_pickle_suffix,
+            time_bin_size=kwargs.get('time_bin_size', None),
+        )
+        _profiling_extra_params.update(PipelineFunctionProfiler.extract_time_bin_params(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, extra_dicts=[getattr(_profiling_handler, 'force_recompute_override_computation_kwargs_dict', None), getattr(_profiling_handler, 'override_user_completion_function_kwargs_dict', None)]))
+        PipelineFunctionProfiler.start_for_batch_run(curr_session_context=curr_session_context, curr_session_basedir=curr_session_basedir, active_pickle_filename=active_pickle_filename, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, existing_task_logger=curr_task_logger, collected_outputs_path=_profiling_collected_outputs_path, extra_params=_profiling_extra_params)
 
     try:
         _batch_load_t0 = time.perf_counter()
@@ -1130,17 +1139,19 @@ def run_specific_batch(global_data_root_parent_path: Path, curr_session_context:
         #             print = _backup_print # restore default print, I think it's okay because it's only used in this context.
 
         # print = _backup_print # restore default print, I think it's okay because it's only used in this context.
-        try:
-            PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=_profiling_handler)
-        except Exception:
-            pass
+        if enable_pipeline_profiling:
+            try:
+                PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=_profiling_handler)
+            except Exception:
+                pass
         new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
         return (SessionBatchProgress.COMPLETED, _out_error, post_run_callback_fn_output) # return the success status and None to indicate that no error occured.
     finally:
-        try:
-            PipelineFunctionProfiler.stop_active()
-        except Exception:
-            pass
+        if enable_pipeline_profiling:
+            try:
+                PipelineFunctionProfiler.stop_active()
+            except Exception:
+                pass
 
 
 
