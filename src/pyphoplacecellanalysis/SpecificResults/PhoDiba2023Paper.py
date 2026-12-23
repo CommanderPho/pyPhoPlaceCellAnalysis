@@ -5102,6 +5102,245 @@ class PrePostDeltaDistributionComparison:
 
 
 
+    @function_attributes(short_name=None, tags=['stats', 'fig4', 'P_Short', 'laps', 'pbe', 'long-like', 'short-like', 'confident', 'session', 'pre-post-delta'], input_requires=[], output_provides=['contrasts', 'session_summary', 'bar_summary'], uses=[], used_by=['plot_confident_long_like_share'], creation_date='2026-12-23', related_items=['compute_extreme_context_occupancy', 'compute_laps_vs_pbe_session_mean_p_short', 'plot_confident_long_like_share'])
+    @classmethod
+    def compute_confident_long_like_share(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name', pre_label='pre-delta', post_label='post-delta',
+                                          low_threshold: float = 0.1, high_threshold: float = 0.9, n_permutations: int = 30000, n_bootstraps: int = 20000, random_state=0) -> Dict[str, Any]:
+        """Session-level Long-like share of the confident time bins, for Laps and PBEs, pre-delta and post-delta.
+
+        Definition (time bins), within each (animal, session, period):
+            Long-like:  `value_col` < `low_threshold` (default 0.1)
+            Short-like: `value_col` > `high_threshold` (default 0.9)
+            long_like_share = n_long_like / (n_long_like + n_short_like)
+        Bins between the thresholds are in neither the numerator nor the denominator. This differs from
+        `compute_extreme_context_occupancy`, whose denominator is every bin in the period.
+
+        The ONLY filter applied here is the confidence threshold. Filter both frames beforehand:
+            - one time-bin size (raises if `time_bin_size` holds more than one)
+            - `is_track_body` for Laps and PBEs, and `is_long_duration` (PBEs >= 200 ms) for PBEs, to match Figure 4
+
+        A session is used only when Laps and PBEs both have a confident bin in both periods.
+
+        `contrasts`, each a mean over sessions of a within-session difference of shares:
+            'post_pbe_minus_laps':        PBEs post - Laps post. Do PBEs keep more Long-like content than running?
+            'pbe_pre_minus_post':         PBEs pre - PBEs post.  Did the PBEs change at delta at all?
+            'laps_drop_minus_pbe_drop':   (Laps pre - post) - (PBEs pre - post). Did PBEs change less than Laps?
+            'laps_pre_minus_post':        Laps pre - Laps post. Reference only, not in the Holm family.
+        The first two carry the "PBEs retain Long-like content" claim together. 'laps_drop_minus_pbe_drop' cannot carry it
+        alone, because PBEs that never changed at delta would also give a large positive value.
+
+        Inference is a two-sided session-level sign-flip test (sessions treated as exchangeable; within-animal dependence
+        ignored), exact when `n_sessions <= 20` and `2**n_sessions <= n_permutations`, otherwise Monte Carlo.
+        `p_value_holm` corrects over the first three contrasts. Intervals are 95% percentile bootstraps over sessions.
+
+        Usage:
+            from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
+
+            long_like_share = PrePostDeltaDistributionComparison.compute_confident_long_like_share(
+                filtered_all_sessions_laps_time_bin_df,
+                filtered_all_sessions_ripple_time_bin_df,
+            )
+            long_like_share['contrasts']['post_pbe_minus_laps']['p_value_holm']
+            long_like_share['session_summary']
+        """
+        if not (0.0 <= low_threshold < high_threshold <= 1.0):
+            raise ValueError('Require 0 <= low_threshold < high_threshold <= 1.')
+        if (n_permutations < 1) or (n_bootstraps < 1):
+            raise ValueError('n_permutations and n_bootstraps must be >= 1.')
+        required_cols = [value_col, condition_col, animal_col, session_col]
+        for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df)):
+            missing_cols = set(required_cols).difference(frame.columns)
+            if missing_cols:
+                raise ValueError(f'{frame_name} missing required columns: {sorted(missing_cols)}')
+        ## END for frame_name, frame in (('laps_df', laps_df), ('pbe_df', pbe_df))...
+
+        time_bin_sizes = set()
+        for frame in (laps_df, pbe_df):
+            if 'time_bin_size' in frame.columns:
+                time_bin_sizes.update(np.round(pd.to_numeric(frame['time_bin_size'], errors='coerce').dropna().unique().astype(float), 6).tolist())
+        ## END for frame in (laps_df, pbe_df)...
+        if len(time_bin_sizes) > 1:
+            raise ValueError(f'Pass one time-bin size; found {sorted(time_bin_sizes)}.')
+
+        rng = np.random.default_rng(random_state)
+
+        def _subfn_sign_flip_p(effects: np.ndarray) -> Tuple[float, str]:
+            n_units = int(effects.size)
+            abs_observed = abs(float(effects.mean())) - 1e-12 # tolerance, so that ties with the observed value count
+            if (n_units <= 20) and ((1 << n_units) <= n_permutations):
+                sign_bits = ((np.arange(1 << n_units, dtype=np.uint32)[:, None] >> np.arange(n_units)) & 1)
+                null_means = (1.0 - 2.0 * sign_bits.astype(float)) @ effects / n_units
+                return float(np.mean(np.abs(null_means) >= abs_observed)), 'exact'
+            null_means = rng.choice(np.array([1.0, -1.0]), size=(n_permutations, n_units)) @ effects / n_units
+            return float((1 + np.count_nonzero(np.abs(null_means) >= abs_observed)) / (n_permutations + 1)), 'monte_carlo'
+
+        def _subfn_bootstrap_ci(values: np.ndarray) -> Tuple[float, float]:
+            boot_means = values[rng.integers(0, values.size, size=(n_bootstraps, values.size))].mean(axis=1)
+            ci_low, ci_high = np.percentile(boot_means, [2.5, 97.5])
+            return float(ci_low), float(ci_high)
+
+        def _subfn_session_shares(df: pd.DataFrame, period_label: str, suffix: str) -> pd.DataFrame:
+            period = df.loc[df[condition_col] == period_label, [value_col, animal_col, session_col]].copy()
+            period[value_col] = pd.to_numeric(period[value_col], errors='raise')
+            period = period.dropna()
+            if not period[value_col].between(0.0, 1.0).all():
+                raise ValueError(f'{value_col} must contain finite probabilities in [0, 1].')
+            period['n_bins'] = 1
+            period['n_long_like'] = (period[value_col] < low_threshold).astype(int)
+            period['n_confident'] = period['n_long_like'] + (period[value_col] > high_threshold).astype(int)
+            counts = period.groupby([animal_col, session_col], sort=False)[['n_bins', 'n_confident', 'n_long_like']].sum().reset_index()
+            counts['long_like_share'] = counts['n_long_like'] / counts['n_confident'].where(counts['n_confident'] > 0)
+            counts = counts.rename(columns={animal_col: 'animal', session_col: 'session'})
+            return counts.rename(columns={c: f'{c}_{suffix}' for c in ('n_bins', 'n_confident', 'n_long_like', 'long_like_share')})
+
+        bar_names = ['laps_pre', 'laps_post', 'pbe_pre', 'pbe_post']
+        all_sessions = None
+        for a_name, (a_df, a_label) in zip(bar_names, ((laps_df, pre_label), (laps_df, post_label), (pbe_df, pre_label), (pbe_df, post_label))):
+            a_counts = _subfn_session_shares(a_df, a_label, a_name)
+            all_sessions = a_counts if (all_sessions is None) else all_sessions.merge(a_counts, on=['animal', 'session'], how='outer')
+        ## END for a_name, (a_df, a_label) in zip(bar_names, ...)...
+
+        share_cols = [f'long_like_share_{a_name}' for a_name in bar_names]
+        is_complete = all_sessions[share_cols].notna().all(axis=1)
+        excluded_sessions = all_sessions.loc[~is_complete, 'session'].tolist()
+        session_summary = all_sessions.loc[is_complete].sort_values(['animal', 'session']).reset_index(drop=True)
+        n_sessions = int(len(session_summary))
+        if n_sessions < 1:
+            raise ValueError('No session has confident Laps and PBE bins in both periods.')
+
+        shares = {a_name: session_summary[f'long_like_share_{a_name}'].to_numpy(dtype=float) for a_name in bar_names}
+        bar_rows = []
+        for a_name in bar_names:
+            ci_low, ci_high = _subfn_bootstrap_ci(shares[a_name])
+            bar_rows.append({'bar': a_name, 'mean': float(shares[a_name].mean()), 'ci_low': ci_low, 'ci_high': ci_high, 'n_confident_bins': int(session_summary[f'n_confident_{a_name}'].sum()), 'n_bins': int(session_summary[f'n_bins_{a_name}'].sum())})
+        ## END for a_name in bar_names...
+
+        effects_dict = {
+            'post_pbe_minus_laps': shares['pbe_post'] - shares['laps_post'],
+            'pbe_pre_minus_post': shares['pbe_pre'] - shares['pbe_post'],
+            'laps_drop_minus_pbe_drop': (shares['laps_pre'] - shares['laps_post']) - (shares['pbe_pre'] - shares['pbe_post']),
+            'laps_pre_minus_post': shares['laps_pre'] - shares['laps_post'],
+        }
+        contrasts = {}
+        for a_name, effects in effects_dict.items():
+            session_summary[a_name] = effects
+            p_value, method = _subfn_sign_flip_p(effects)
+            ci_low, ci_high = _subfn_bootstrap_ci(effects)
+            contrasts[a_name] = {'mean_difference': float(effects.mean()), 'ci_low': ci_low, 'ci_high': ci_high, 'n_sessions_positive': int(np.sum(effects > 0)), 'n_sessions': n_sessions, 'p_value': p_value, 'p_value_holm': None, 'method': method}
+        ## END for a_name, effects in effects_dict.items()...
+
+        holm_names = sorted(['post_pbe_minus_laps', 'pbe_pre_minus_post', 'laps_drop_minus_pbe_drop'], key=lambda a_name: contrasts[a_name]['p_value'])
+        running_max: float = 0.0
+        for i, a_name in enumerate(holm_names):
+            running_max = max(running_max, min(1.0, contrasts[a_name]['p_value'] * (len(holm_names) - i)))
+            contrasts[a_name]['p_value_holm'] = running_max
+        ## END for i, a_name in enumerate(holm_names)...
+
+        return {
+            'comparison': 'Long-like share of confident time bins: Laps vs PBEs, pre-delta vs post-delta',
+            'sampling_unit': 'session',
+            'low_threshold': low_threshold,
+            'high_threshold': high_threshold,
+            'n_sessions': n_sessions,
+            'n_animals': int(session_summary['animal'].nunique()),
+            'excluded_sessions': excluded_sessions,
+            'contrasts': contrasts,
+            'bar_summary': pd.DataFrame(bar_rows).set_index('bar'),
+            'session_summary': session_summary,
+            'status': 'Session-level tests treat sessions as exchangeable and ignore within-animal dependence.',
+        }
+
+
+    @function_attributes(short_name=None, tags=['stats', 'plot', 'fig4', 'P_Short', 'laps', 'pbe', 'long-like', 'short-like', 'confident', 'summary', 'bar', 'pre-post-delta'], input_requires=[], output_provides=[], uses=['compute_confident_long_like_share', 'add_significance_bars'], used_by=[], creation_date='2026-12-23', related_items=['compute_confident_long_like_share', 'plot_fig2_style_summary_four_bar'])
+    @classmethod
+    def plot_confident_long_like_share(cls, long_like_share_result: Dict[str, Any], ax=None, figsize: Tuple[float, float] = (3.5, 3.55), long_color: str = '#A9C6E6', short_color: str = '#F3BFB3', session_color: str = '#333333',
+                                       animal_marker_mapping: Optional[Dict[str, str]] = None, animal_legend_labels: Optional[Dict[str, str]] = None, show_exact_p: bool = True, use_holm_p: bool = False, window_title: str = 'Laps vs PBEs: Long-like share of confident time bins'):
+        """Four split bars (Laps pre/post, PBEs pre/post): Long-like share below, Short-like share above, adding to 100%.
+
+        Black line and error bar: mean over sessions and its 95% bootstrap interval. Markers: sessions, joined within Laps
+        and within PBEs. Brackets: Laps pre vs post, PBEs pre vs post, and Laps post vs PBEs post, as p values or, with
+        `show_exact_p=False`, as the asterisks of `add_significance_bars`.
+        `use_holm_p=True` shows the Holm-corrected p values; the Laps pre vs post bracket has none and stays uncorrected.
+
+        Usage:
+            long_like_share = PrePostDeltaDistributionComparison.compute_confident_long_like_share(_laps_tbin_df, _pbe_tbin_df)
+            _fig, _ax = PrePostDeltaDistributionComparison.plot_confident_long_like_share(long_like_share)
+        """
+        from matplotlib.lines import Line2D
+        from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import add_significance_bars
+
+        if animal_marker_mapping is None:
+            animal_marker_mapping = {'gor01': 'o', 'vvp01': '^', 'pin01': 's'}
+        if animal_legend_labels is None:
+            animal_legend_labels = {'gor01': 'gor', 'vvp01': 'vvp', 'pin01': 'pin'}
+
+        session_summary = long_like_share_result['session_summary']
+        bar_summary = long_like_share_result['bar_summary']
+        contrasts = long_like_share_result['contrasts']
+        bar_x = {'laps_pre': 0.0, 'laps_post': 1.0, 'pbe_pre': 2.5, 'pbe_post': 3.5}
+
+        if ax is None:
+            fig, ax = plt.subplots(num=window_title, figsize=figsize, clear=True)
+            is_new_figure = True
+        else:
+            fig = ax.figure
+            is_new_figure = False
+
+        for a_name, x in bar_x.items():
+            mean, ci_low, ci_high = (100.0 * bar_summary.loc[a_name, ['mean', 'ci_low', 'ci_high']].to_numpy(dtype=float)).tolist()
+            ax.bar(x, mean, width=0.8, color=long_color, zorder=1)
+            ax.bar(x, 100.0 - mean, bottom=mean, width=0.8, color=short_color, zorder=1)
+            ax.plot([x - 0.4, x + 0.4], [mean, mean], color='black', lw=1.4, zorder=4)
+            ci_x = (x - 0.17) if a_name.endswith('_pre') else (x + 0.17) # error bar on the outer side, sessions on the inner side
+            ax.errorbar(ci_x, mean, yerr=[[max(mean - ci_low, 0.0)], [max(ci_high - mean, 0.0)]], color='black', lw=1.4, capsize=2.5, zorder=5)
+        ## END for a_name, x in bar_x.items()...
+
+        animals = list(session_summary['animal'].astype(str).unique())
+        for _, row in session_summary.iterrows():
+            marker = animal_marker_mapping.get(str(row['animal']), 'D')
+            for event_type in ('laps', 'pbe'):
+                xs = [bar_x[f'{event_type}_pre'] + 0.2, bar_x[f'{event_type}_post'] - 0.2]
+                ys = [100.0 * row[f'long_like_share_{event_type}_pre'], 100.0 * row[f'long_like_share_{event_type}_post']]
+                ax.plot(xs, ys, color=session_color, lw=0.5, alpha=0.45, zorder=2)
+                ax.plot(xs, ys, ls='', marker=marker, ms=3.2, mfc='white', mec=session_color, mew=0.6, zorder=3)
+            ## END for event_type in ('laps', 'pbe')...
+        ## END for _, row in session_summary.iterrows()...
+
+        for a_contrast, x1, x2, y in (('laps_pre_minus_post', bar_x['laps_pre'], bar_x['laps_post'], 103.5), ('pbe_pre_minus_post', bar_x['pbe_pre'], bar_x['pbe_post'], 103.5), ('post_pbe_minus_laps', bar_x['laps_post'], bar_x['pbe_post'], 116.5)):
+            p_value = contrasts[a_contrast]['p_value']
+            if use_holm_p and (contrasts[a_contrast]['p_value_holm'] is not None):
+                p_value = contrasts[a_contrast]['p_value_holm']
+            _out_ann = add_significance_bars(ax, p_value, x1=x1, x2=x2, y=y, y_offset=1.5, text_additional_y_offset=1.0, ns_fontsize=8, sig_fontsize=(8 if show_exact_p else 11))
+            _out_ann['bar'][0].set_linewidth(0.8)
+            if show_exact_p:
+                _out_ann['label'].set_text('p < 0.0001' if (p_value < 0.0001) else f'p = {p_value:.4f}')
+                _out_ann['label'].set_verticalalignment('bottom')
+        ## END for a_contrast, x1, x2, y in (...)...
+
+        ax.set_ylim(0.0, 127.0)
+        ax.set_yticks([0, 25, 50, 75, 100])
+        ax.set_xlim(-0.55, 4.05)
+        ax.set_xticks(list(bar_x.values()))
+        ax.set_xticklabels(['pre-Δ', 'post-Δ', 'pre-Δ', 'post-Δ'])
+        ax.tick_params(axis='x', length=0)
+        ax.tick_params(axis='both', labelsize=8)
+        for a_spine in ('top', 'right'):
+            ax.spines[a_spine].set_visible(False)
+        ## END for a_spine in ('top', 'right')...
+        ax.spines['left'].set_bounds(0, 100)
+        for x, a_label in ((0.5, 'Laps'), (3.0, 'PBEs')):
+            ax.text(x, -0.10, a_label, transform=ax.get_xaxis_transform(), ha='center', va='top', fontsize=9)
+        ## END for x, a_label in ((0.5, 'Laps'), (3.0, 'PBEs'))...
+        ax.set_ylabel('Share of confident time bins (%)', fontsize=9, y=0.40)
+
+        handles = [mpatches.Patch(color=long_color, label='Long-like'), mpatches.Patch(color=short_color, label='Short-like'), Line2D([], [], color='black', lw=1.4, label='mean, 95% CI')]
+        handles.extend([Line2D([], [], ls='', marker=animal_marker_mapping.get(a, 'D'), ms=3.6, mfc='white', mec=session_color, mew=0.6, label=animal_legend_labels.get(a, a)) for a in animals])
+        ax.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.45, -0.20), ncol=3, fontsize=8, frameon=False, columnspacing=1.2, handletextpad=0.5)
+        if is_new_figure:
+            fig.tight_layout()
+        return fig, ax
+
+
     @function_attributes(short_name=None, tags=['stats', 'P_Short', 'track-identity', 'PBE', 'lap', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['session_summary', 'planned_tests', 'interaction'], uses=[], used_by=[], creation_date='2026-12-16', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_extreme_context_occupancy', 'plot_fig2_style_summary_four_bar'])
     @classmethod
     def compute_track_identity_transition_analysis(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, *,
