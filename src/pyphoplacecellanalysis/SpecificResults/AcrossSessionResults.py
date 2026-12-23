@@ -38,6 +38,7 @@ from tables import (
     Group,    StringCol,  EnumCol
 )
 import seaborn as sns
+import matplotlib as mpl
 # from pyphocorehelpers.indexing_helpers import partition, safe_pandas_get_group
 from datetime import datetime
 
@@ -70,7 +71,7 @@ from pyphocorehelpers.DataStructure.RenderPlots.MatplotLibRenderPlots import Mat
 
 from neuropy.core.user_annotations import UserAnnotationsManager, SessionCellExclusivityRecord
 from neuropy.utils.result_context import IdentifyingContext
-from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import pho_stats_perform_diagonal_line_binomial_test, pho_stats_bar_graph_t_tests
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import pho_stats_perform_diagonal_line_binomial_test, pho_stats_bar_graph_t_tests, PhoPublicationFigureHelper
 
 from pyphoplacecellanalysis.General.Mixins.ExportHelpers import FigureOutputLocation, ContextToPathMode, FileOutputManager # used in post_compute_all_sessions_processing
 from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PaperFigureTwo # used in post_compute_all_sessions_processing
@@ -4591,32 +4592,35 @@ class AcrossSessionsVisualizations:
 
 
         _plot_long_short_firing_rate_indicies_kwargs = override_dict(dict(debug_print=True, is_centered=False, enable_hover_labels=False, enable_tiny_point_labels=False, facecolor='w', include_axes_lines=include_axes_lines), kwargs) | kwargs
-        
-        
-        fig, ax, scatter_plot = _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, final_context, **_plot_long_short_firing_rate_indicies_kwargs, **scatter_plot_kwargs) #, **kwargs  markeredgewidth=1.5,
+        prepare_for_publication: bool = bool(_plot_long_short_firing_rate_indicies_kwargs.get('prepare_for_publication', False))
+        _pub_rc = PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=True) if prepare_for_publication else {}
 
-        diag_fig = None
-        diag_ax = None
-        if export_diagonal_histogram_svg and save_figure:
-            if diagonal_histogram_figsize is None:
-                _main_figsize = kwargs.get('figsize', fig.get_size_inches())
-                diagonal_histogram_figsize = (float(_main_figsize[0]) / 8.0, float(_main_figsize[1]) / 8.0)
-            diag_fig, diag_ax = _plot_diagonal_firing_rate_index_histogram(x_frs_index, y_frs_index, final_context, figsize=diagonal_histogram_figsize)
-        
-        def _perform_write_to_file_callback():
-            active_out_figure_path, *args_L = cls.output_figure(final_context, fig, **save_figure_kwargs)
-            saved_paths = list(active_out_figure_path or [])
-            if export_diagonal_histogram_svg and (diag_fig is not None):
-                diag_context = final_context.overwriting_context(display_fn_name='across_sessions_firing_rate_index_diagonal_histogram')
-                diag_save_kwargs = dict(write_svg=True, write_png=False, write_vector_format=False, bbox_inches=save_figure_kwargs.get('bbox_inches', 'tight'), pad_inches=save_figure_kwargs.get('pad_inches', 0))
-                diag_paths, *_ = cls.output_figure(diag_context, diag_fig, **diag_save_kwargs)
-                saved_paths.extend(list(diag_paths or []))
-            return (saved_paths,)
+        with mpl.rc_context(_pub_rc):
+            fig, ax, scatter_plot = _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, final_context, **_plot_long_short_firing_rate_indicies_kwargs, **scatter_plot_kwargs) #, **kwargs  markeredgewidth=1.5,
 
-        if save_figure:
-            active_out_figure_paths = _perform_write_to_file_callback()
-        else:
-            active_out_figure_paths = []
+            diag_fig = None
+            diag_ax = None
+            if export_diagonal_histogram_svg and save_figure:
+                if diagonal_histogram_figsize is None:
+                    _main_figsize = kwargs.get('figsize', fig.get_size_inches())
+                    diagonal_histogram_figsize = (float(_main_figsize[0]) / 8.0, float(_main_figsize[1]) / 8.0)
+                diag_fig, diag_ax = _plot_diagonal_firing_rate_index_histogram(x_frs_index, y_frs_index, final_context, figsize=diagonal_histogram_figsize)
+            
+            def _perform_write_to_file_callback():
+                active_out_figure_path, *args_L = cls.output_figure(final_context, fig, **save_figure_kwargs)
+                saved_paths = list(active_out_figure_path or [])
+                if export_diagonal_histogram_svg and (diag_fig is not None):
+                    diag_context = final_context.overwriting_context(display_fn_name='across_sessions_firing_rate_index_diagonal_histogram')
+                    diag_save_kwargs = dict(write_svg=True, write_png=False, write_vector_format=False, bbox_inches=save_figure_kwargs.get('bbox_inches', 'tight'), pad_inches=save_figure_kwargs.get('pad_inches', 0))
+                    diag_paths, *_ = cls.output_figure(diag_context, diag_fig, **diag_save_kwargs)
+                    saved_paths.extend(list(diag_paths or []))
+                return (saved_paths,)
+
+            if save_figure:
+                active_out_figure_paths = _perform_write_to_file_callback()
+            else:
+                active_out_figure_paths = []
+        ## END with mpl.rc_context(_pub_rc)...
 
         out_figures = (fig,) + ((diag_fig,) if diag_fig is not None else ())
         out_axes = tuple(fig.axes) + ((diag_ax,) if diag_ax is not None else ())
@@ -4661,45 +4665,48 @@ class AcrossSessionsVisualizations:
 
         common_scatter_kwargs = dict(point_colors='#33333333', defer_render=True) | kwargs
         
-        ## Long Track Replay|Laps FR Figure
-        neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=long_col_names, inplace=False).copy()
-        # same defaults/colors as across_sessions_firing_rate_index_figure (LdC/SdC = LxC/SxC edge emphasis)
-        neuron_replay_stats_df['point_colors'] = '#33333333'
-        neuron_replay_stats_df['edgecolors'] = '#33333300'
-        if 'active_set_membership_from_user_annotations' in neuron_replay_stats_df:
-            neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'LxC', 'edgecolors'] = '#0000B3'
-            neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'SxC', 'edgecolors'] = '#9C0000'
-        track_scatter_kwargs = common_scatter_kwargs | dict(point_colors=neuron_replay_stats_df['point_colors'].to_numpy(), edgecolors=neuron_replay_stats_df['edgecolors'].to_numpy(), zorder=5)
-        x_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[0]].items()} 
-        y_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[1]].items()}
-        fig_L, ax_L, active_display_context_L = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='long'), prepare_for_publication=prepare_for_publication, **track_scatter_kwargs)
+        _pub_rc = PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=True) if prepare_for_publication else {}
+        with mpl.rc_context(_pub_rc):
+            ## Long Track Replay|Laps FR Figure
+            neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=long_col_names, inplace=False).copy()
+            # same defaults/colors as across_sessions_firing_rate_index_figure (LdC/SdC = LxC/SxC edge emphasis)
+            neuron_replay_stats_df['point_colors'] = '#33333333'
+            neuron_replay_stats_df['edgecolors'] = '#33333300'
+            if 'active_set_membership_from_user_annotations' in neuron_replay_stats_df:
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'LxC', 'edgecolors'] = '#0000B3'
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'SxC', 'edgecolors'] = '#9C0000'
+            track_scatter_kwargs = common_scatter_kwargs | dict(point_colors=neuron_replay_stats_df['point_colors'].to_numpy(), edgecolors=neuron_replay_stats_df['edgecolors'].to_numpy(), zorder=5)
+            x_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[0]].items()} 
+            y_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[1]].items()}
+            fig_L, ax_L, active_display_context_L = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='long'), prepare_for_publication=prepare_for_publication, **track_scatter_kwargs)
 
-        ## Short Track Replay|Laps FR Figure
-        neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=short_col_names, inplace=False).copy()
-        # same defaults/colors as across_sessions_firing_rate_index_figure (LdC/SdC = LxC/SxC edge emphasis)
-        neuron_replay_stats_df['point_colors'] = '#33333333'
-        neuron_replay_stats_df['edgecolors'] = '#33333300'
-        if 'active_set_membership_from_user_annotations' in neuron_replay_stats_df:
-            neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'LxC', 'edgecolors'] = '#0000B3'
-            neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'SxC', 'edgecolors'] = '#9C0000'
-        track_scatter_kwargs = common_scatter_kwargs | dict(point_colors=neuron_replay_stats_df['point_colors'].to_numpy(), edgecolors=neuron_replay_stats_df['edgecolors'].to_numpy(), zorder=5)
-        x_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[0]].items()} 
-        y_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[1]].items()}
-        fig_S, ax_S, active_display_context_S = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='short'), prepare_for_publication=prepare_for_publication, **track_scatter_kwargs)
+            ## Short Track Replay|Laps FR Figure
+            neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=short_col_names, inplace=False).copy()
+            # same defaults/colors as across_sessions_firing_rate_index_figure (LdC/SdC = LxC/SxC edge emphasis)
+            neuron_replay_stats_df['point_colors'] = '#33333333'
+            neuron_replay_stats_df['edgecolors'] = '#33333300'
+            if 'active_set_membership_from_user_annotations' in neuron_replay_stats_df:
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'LxC', 'edgecolors'] = '#0000B3'
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'SxC', 'edgecolors'] = '#9C0000'
+            track_scatter_kwargs = common_scatter_kwargs | dict(point_colors=neuron_replay_stats_df['point_colors'].to_numpy(), edgecolors=neuron_replay_stats_df['edgecolors'].to_numpy(), zorder=5)
+            x_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[0]].items()} 
+            y_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[1]].items()}
+            fig_S, ax_S, active_display_context_S = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='short'), prepare_for_publication=prepare_for_publication, **track_scatter_kwargs)
 
-        ## Fit both the axes:
-        fit_both_axes(ax_L, ax_S)
+            ## Fit both the axes:
+            fit_both_axes(ax_L, ax_S)
 
-        def _perform_write_to_file_callback():
-            ## Captures: save_figure_kwargs
-            active_out_figure_paths_L, *args_L = cls.output_figure(active_display_context_L, fig_L, **save_figure_kwargs)
-            active_out_figure_paths_S, *args_S = cls.output_figure(active_display_context_S, fig_S, **save_figure_kwargs)
-            return (active_out_figure_paths_L + active_out_figure_paths_S)
+            def _perform_write_to_file_callback():
+                ## Captures: save_figure_kwargs
+                active_out_figure_paths_L, *args_L = cls.output_figure(active_display_context_L, fig_L, **save_figure_kwargs)
+                active_out_figure_paths_S, *args_S = cls.output_figure(active_display_context_S, fig_S, **save_figure_kwargs)
+                return (active_out_figure_paths_L + active_out_figure_paths_S)
 
-        if save_figure:
-            active_out_figure_paths = _perform_write_to_file_callback()
-        else:
-            active_out_figure_paths = []
+            if save_figure:
+                active_out_figure_paths = _perform_write_to_file_callback()
+            else:
+                active_out_figure_paths = []
+        ## END with mpl.rc_context(_pub_rc)...
 
         graphics_output_dict = MatplotlibRenderPlots(name='across_sessions_long_and_short_firing_rate_replays_v_laps', figures=(fig_L, fig_S), axes=(ax_L, ax_S), context=(active_display_context_L, active_display_context_S), plot_data={'context': (active_display_context_L, active_display_context_S)}, saved_figures=active_out_figure_paths)
 

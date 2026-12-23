@@ -8686,7 +8686,7 @@ class SpatialSubsequencePosthocExplorer:
     """
     DEFAULT_DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
     DECODER_COLOR_DICT = {'long_LR': '#0077BB', 'long_RL': '#33BBEE', 'short_LR': '#EE7733', 'short_RL': '#CC3311'}  # matches Figure 5 decoder legend colors
-    DECODER_DISPLAY_NAME_DICT = {'long_LR': r'Long$\blacktriangleleft$', 'long_RL': r'Long$\blacktriangleright$', 'short_LR': r'Short$\blacktriangleleft$', 'short_RL': r'Short$\blacktriangleright$'}  # Long◀ / Long▶ / Short◀ / Short▶ via mathtext (many fonts lack U+25C0/U+25B6; matches Figure 5 legend)
+    DECODER_DISPLAY_NAME_DICT = {'long_LR': 'Long\u25C4', 'long_RL': 'Long\u25BA', 'short_LR': 'Short\u25C4', 'short_RL': 'Short\u25BA'}  # Long◄ / Long► / Short◄ / Short► (Arial-capable; Arial lacks ◀/▶)
     ## One-line meanings for `SpatialSubsequenceExtraction.DEFAULT_SUBSEQUENCE_PARAMS` (shown next to the controls and in the debug parameter strip):
     SUBSEQUENCE_PARAM_DESCRIPTIONS = {
         'w_sharpness': 'PLI weight on sharpness (1 - entropy/log(n_pos))',

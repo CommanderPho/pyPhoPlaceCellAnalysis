@@ -2178,7 +2178,7 @@ def _subfn_build_diagonal_histogram(x_frs_index, y_frs_index, ax_histdiagonal, b
 
     # ax_histdiagonal.spines[['bottom']].set_visible(True)
     ax_histdiagonal.set_xticks([-np.sqrt(2), 0, np.sqrt(2)])
-    ax_histdiagonal.set_xticklabels(["$-\\sqrt{2}$", 0, "$\\sqrt{2}$"])
+    ax_histdiagonal.set_xticklabels(["\u2212\u221a2", 0, "\u221a2"])  # −√2 / √2 as Arial Unicode, not mathtext
 
     return ((diagonal_hist_artist_tuple, midline_artist), (xlims, ylims))
 
@@ -2370,9 +2370,9 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
 
                 positions = [-np.sqrt(2), 0.0, np.sqrt(2)]
                 labels = {
-                    positions[0]: r"$-\sqrt{2}$",
+                    positions[0]: "\u2212\u221a2",  # −√2 as Arial Unicode, not mathtext
                     positions[1]: "0",
-                    positions[2]: r"$\sqrt{2}$",
+                    positions[2]: "\u221a2",
                 }
 
                 frame.get_grid_helper().update_grid_finder(grid_locator1=FixedLocator(positions), tick_formatter1=DictFormatter(labels))

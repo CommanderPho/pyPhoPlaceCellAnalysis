@@ -1,6 +1,7 @@
 from copy import deepcopy
 from datetime import date, datetime
 from pathlib import Path
+import warnings
 from typing import ClassVar, Dict, Callable, List, Optional, Tuple, Union, Any, Sequence, Literal, Set
 from attrs import make_class, asdict, astuple, define, field, Factory
 import nptyping as ND
@@ -700,9 +701,9 @@ class HierarchicalSessionInventory:
     _DECODER_N_CELLS_ORDER: Tuple[str, ...] = ('long_LR', 'long_RL', 'short_LR', 'short_RL')
     _DECODER_N_CELLS_PEAK_COL_SUFFIX: str = 'pf1D_peak'
     _DECODER_N_CELLS_COL_LABELS: Tuple[str, ...] = ('Long\u25C0 cells', 'Long\u25B6 cells', 'Short\u25C0 cells', 'Short\u25B6 cells')  # Long◀ / Long▶ / Short◀ / Short▶ (DataFrame/HTML)
-    # Real SVG <text> labels (no mathtext paths). Arial lacks U+25C0/U+25B6 → draw these with DejaVu Sans (see export_hierarchical_table).
-    _DECODER_N_CELLS_MPL_HEADER_LABELS: Tuple[str, ...] = ('Long\u25C0', 'Long\u25B6', 'Short\u25C0', 'Short\u25B6')  # Long◀ / Long▶ / Short◀ / Short▶
-    _DECODER_DIRECTION_SVG_FONT: str = 'DejaVu Sans'  # glyph-capable font so ◀/▶ stay as text under svg.fonttype='none'
+    # Real SVG <text> labels (no mathtext paths). Arial lacks U+25C0/U+25B6; publication SVG headers use Arial ◄/► (U+25C4/U+25BA).
+    _DECODER_N_CELLS_MPL_HEADER_LABELS: Tuple[str, ...] = ('Long\u25C4', 'Long\u25BA', 'Short\u25C4', 'Short\u25BA')  # Long◄ / Long► / Short◄ / Short►
+    _DECODER_DIRECTION_SVG_FONT: str = 'Arial'  # Arial can draw ◄/► under svg.fonttype='none'
     _EDGE_COLOR: str = '#c5c5c5'
     _NODE_COLORS: Tuple[str, ...] = ('#1f77b4', '#ff7f0e', '#2ca02c', '#d62728')
     _DEPTH_X_STEP: float = 1.45
@@ -1042,7 +1043,7 @@ class HierarchicalSessionInventory:
         When ``prepare_for_publication=True`` (default), uses Artboard-3 sizes (header ≈9.087 pt, body ≈8.077 pt) and Arial via ``PhoPublicationFigureHelper``.
         Pass ``fontsize`` / ``header_fontsize`` to override body / header sizes.
         SVG export uses ``svg.fonttype='none'`` so labels are real ``<text>`` objects (not path outlines). Place-cell direction
-        triangles (◀/▶) use DejaVu Sans (Arial lacks those glyphs); avoid mathtext so triangles are not converted to paths.
+        triangles use Arial ◄/► because Arial lacks ◀/▶; avoid mathtext so triangles are not converted to paths.
 
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import HierarchicalSessionInventory
@@ -1089,7 +1090,9 @@ class HierarchicalSessionInventory:
         df = df.rename(columns={legacy: preferred for legacy, preferred in zip(_legacy_decoder_col_labels, cls._DECODER_N_CELLS_COL_LABELS) if legacy in df.columns}, inplace=False)
         decoder_cols: List[str] = [c for c in cls._DECODER_N_CELLS_COL_LABELS if c in df.columns] if include_place_cell_columns else []
         _decoder_label_to_mpl: Dict[str, str] = dict(zip(cls._DECODER_N_CELLS_COL_LABELS, cls._DECODER_N_CELLS_MPL_HEADER_LABELS))
-        decoder_header_labels: List[str] = [_decoder_label_to_mpl.get(c, c.replace(' cells', '')) for c in decoder_cols]  # Long◀ / … as real text
+        decoder_header_labels: List[str] = [_decoder_label_to_mpl.get(c, c.replace(' cells', '')) for c in decoder_cols]  # Long◄ / … as real Arial text
+        if prepare_for_publication and include_place_cell_columns:
+            PhoPublicationFigureHelper.warn_arial_missing_glyphs(''.join(cls._DECODER_N_CELLS_COL_LABELS), context='decoder place-cell table headers; SVG uses Arial ◄/►')
         if include_place_cell_columns and (len(decoder_cols) == 0) and (not include_metric_columns):
             raise ValueError("Place-cell columns are required when include_metric_columns=False.")
 
@@ -1200,8 +1203,9 @@ class HierarchicalSessionInventory:
             def text(x, y, label, *, ha="center", bold=False, size: Optional[float] = None, fontfamily: Optional[str] = None, rotation: float = 0.0):
                 _fs = float(size) if (size is not None) else (header_fs if bold else body_fontsize)
                 _label_str = str(label)
-                # ◀/▶ need a glyph-capable face under svg.fonttype='none' (Arial → tofu); keep as real <text>
-                _needs_direction_font: bool = (('\u25C0' in _label_str) or ('\u25B6' in _label_str))
+                # ◀/▶ are missing from Arial; remaining labels use Arial ◄/►. Keep as real <text>.
+                PhoPublicationFigureHelper.warn_arial_missing_glyphs(_label_str, context='decoder table text')
+                _needs_direction_font: bool = (('\u25C4' in _label_str) or ('\u25BA' in _label_str) or ('\u25C0' in _label_str) or ('\u25B6' in _label_str))
                 _ff = fontfamily if (fontfamily is not None) else (cls._DECODER_DIRECTION_SVG_FONT if _needs_direction_font else None)
                 _text_kw: Dict[str, Any] = dict(
                     ha=ha,
@@ -6642,10 +6646,10 @@ class PrePostDeltaDistributionComparison:
         x_labels = []
         if include_laps:
             y_values.extend([laps_session_summary[pre_col].to_numpy(dtype=float), laps_session_summary[post_col].to_numpy(dtype=float)])
-            x_labels.extend([f'{group_labels[0]} pre-$\\Delta$', f'{group_labels[0]} post-$\\Delta$'])
+            x_labels.extend([f'{group_labels[0]} pre-Δ', f'{group_labels[0]} post-Δ'])
         if include_pbes:
             y_values.extend([pbe_session_summary[pre_col].to_numpy(dtype=float), pbe_session_summary[post_col].to_numpy(dtype=float)])
-            x_labels.extend([f'{group_labels[1]} pre-$\\Delta$', f'{group_labels[1]} post-$\\Delta$'])
+            x_labels.extend([f'{group_labels[1]} pre-Δ', f'{group_labels[1]} post-Δ'])
 
         has_animal: bool = True
         if include_laps:
@@ -6928,7 +6932,7 @@ class PrePostDeltaDistributionComparison:
             panel_kwargs.setdefault('bottom_margin', 0.28 if panel_has_extras else 0.20)
             y_pre = summary_df[pre_col].to_numpy(dtype=float)
             y_post = summary_df[post_col].to_numpy(dtype=float)
-            panel_x_labels = [f'{group_label} pre-$\\Delta$', f'{group_label} post-$\\Delta$']
+            panel_x_labels = [f'{group_label} pre-Δ', f'{group_label} post-Δ']
             panel_sig_brackets: List[Tuple[float, float, Optional[float], str]] = []
             if panel_has_extras:
                 n_split = 1 + n_panel_extra
@@ -7496,10 +7500,10 @@ class PrePostDeltaDistributionComparison:
             within_offsets = np.linspace(-group_span / 2.0 + bar_w / 2.0, group_span / 2.0 - bar_w / 2.0, n_tbin)
 
         x_labels = [
-            f'{group_labels[0]} pre-$\\Delta$',
-            f'{group_labels[0]} post-$\\Delta$',
-            f'{group_labels[1]} pre-$\\Delta$',
-            f'{group_labels[1]} post-$\\Delta$',
+            f'{group_labels[0]} pre-Δ',
+            f'{group_labels[0]} post-Δ',
+            f'{group_labels[1]} pre-Δ',
+            f'{group_labels[1]} post-Δ',
         ]
         y_values: List[np.ndarray] = []
         scatter_props: List = []
@@ -7785,10 +7789,10 @@ class PrePostDeltaDistributionComparison:
         pbe_pre, pbe_post = _subfn_extract_pre_post_values(pbe_data, name='pbe_data')
         arrays = [laps_pre, laps_post, pbe_pre, pbe_post]
         col_titles = [
-            f'{group_labels[0]} pre-$\\Delta$',
-            f'{group_labels[0]} post-$\\Delta$',
-            f'{group_labels[1]} pre-$\\Delta$',
-            f'{group_labels[1]} post-$\\Delta$',
+            f'{group_labels[0]} pre-Δ',
+            f'{group_labels[0]} post-Δ',
+            f'{group_labels[1]} pre-Δ',
+            f'{group_labels[1]} post-Δ',
         ]
         bar_colors = PaperFigureTwo.get_bar_colors()
         heuristic_color = FigureS8.HEURISTIC_PASSING_COLOR
@@ -9838,7 +9842,7 @@ class FigureS8:
                                 show_animal_legend=(fig_name != 'Figure 4'), **cls.SUMMARY_BAR_STYLE,
                                 ylabel=r'Session extreme-bin fraction',
                                 # Pure-math title: create_plot centers it on the axes and exports the glyphs as paths. panel_title=None so `title` is used.
-                                title=r'${f\hspace{0.2}}^{\text{Long-like}}_{\mathrm{post\Delta}}-{f\hspace{0.2}}^{\text{Short-like}}_{\mathrm{pre\Delta}}$',
+                                title=r'${f\hspace{0.2}}^{\text{Long-like}}_{\mathrm{postΔ}}-{f\hspace{0.2}}^{\text{Short-like}}_{\mathrm{preΔ}}$',
                                 laps_panel_title=None, laps_panel_metric_name='', laps_panel_title_subtitle='',
                                 pbe_panel_title=None, pbe_panel_metric_name='', pbe_panel_title_subtitle='',
                                 pbe_extra_filter_series=pbe_extreme_extra_filter_series,
@@ -11430,15 +11434,15 @@ class Figure5:
             return measured_epoch_occupancy_seconds_dict_dict, measured_epoch_occupancy_fractional_dict_dict
 
         def _format_publication_decoder_legend_label(decoder_name: str) -> str:
-            """Map internal decoder names to matplotlib-safe publication legend text (mathtext black triangles; SVG-embeddable).
+            """Map internal decoder names to matplotlib-safe publication legend text (Arial ◄/►; SVG-embeddable).
 
             Animal-separate series keys ``'{decoder}|{animal}'`` become ``Long (rat1)`` / ``Short (rat2)``.
             """
             pub_map = {
-                'long_LR': r'Long$\blacktriangleleft$',
-                'long_RL': r'Long$\blacktriangleright$',
-                'short_LR': r'Short$\blacktriangleleft$',
-                'short_RL': r'Short$\blacktriangleright$',
+                'long_LR': 'Long\u25C4',
+                'long_RL': 'Long\u25BA',
+                'short_LR': 'Short\u25C4',
+                'short_RL': 'Short\u25BA',
                 'long': 'Long',
                 'short': 'Short',
             }
@@ -11449,7 +11453,7 @@ class Figure5:
                 animal_suffix = f" ({PhoPublicationFigureHelper.publication_animal_display_name(animal_name)})"
             if key_str in pub_map:
                 return f'{pub_map[key_str]}{animal_suffix}'
-            out_str: str = key_str.replace('_LR', r'$\blacktriangleleft$').replace('_RL', r'$\blacktriangleright$')
+            out_str: str = key_str.replace('_LR', '\u25C4').replace('_RL', '\u25BA')
             if out_str.startswith('long'):
                 out_str = 'Long' + out_str[4:]
             elif out_str.startswith('short'):
@@ -11630,7 +11634,7 @@ class Figure5:
                     patch.set_gid(gid)
 
             ## Same display strings as Figure 2 publication xticklabels (`PaperFigureTwo._apply_publication_grouped_xticklabels`)
-            _pre_post_display_label = {'pre-delta': r'pre-$\Delta$', 'post-delta': r'post-$\Delta$', 'all': 'all'}
+            _pre_post_display_label = {'pre-delta': 'pre-Δ', 'post-delta': 'post-Δ', 'all': 'all'}
 
             legend_handles = None
             legend_labels = None
@@ -14757,14 +14761,14 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
 
     @classmethod
     def _apply_publication_grouped_xticklabels(cls, ax, group_labels: Tuple[str, ...] = ('LdCs', 'SdCs'), subgroup_labelsize: Optional[float] = None, group_labelsize: Optional[float] = None):
-        """ Two-tier publication x-axis: pre-/post-$\\Delta$ under each bar, group labels under each pair.
+        """ Two-tier publication x-axis: pre-/post-Δ under each bar, group labels under each pair.
 
         One group label → a single pre/post pair at x=0,1. Two group labels → the original 4-bar Figure 2 layout.
-        `subgroup_labelsize` sizes the 4 pre-/post-$\\Delta$ labels; `group_labelsize` sizes LdCs/SdCs (secondary axis).
+        `subgroup_labelsize` sizes the 4 pre-/post-Δ labels; `group_labelsize` sizes LdCs/SdCs (secondary axis).
         """
         labels = tuple(group_labels)
         n_groups: int = len(labels)
-        pre_post = [r'pre-$\Delta$', r'post-$\Delta$']
+        pre_post = ['pre-Δ', 'post-Δ']
         if n_groups <= 1:
             ax.set_xticks(np.arange(2))
             ax.set_xticklabels(pre_post)
@@ -18933,8 +18937,8 @@ class PhoPublicationFigureHelper:
     # delta_plus_str: str = '\\Delta +'
     # delta_minus_str: str = '⬖'        
     # delta_plus_str: str = '⬗'
-    delta_minus_str: str = 't < \\Delta'        
-    delta_plus_str: str = 't > \\Delta'
+    delta_minus_str: str = 't < Δ'        
+    delta_plus_str: str = 't > Δ'
     # Internal animal IDs stay gor01/pin01/vvp01 for data lookup; publication figures show these names.
     PUBLICATION_ANIMAL_DISPLAY_NAMES: ClassVar[Dict[str, str]] = {'gor01': 'rat1', 'pin01': 'rat2', 'vvp01': 'rat3'}
 
@@ -18988,6 +18992,49 @@ class PhoPublicationFigureHelper:
         """Default animal-legend labels keyed by internal animal ID."""
         return dict(cls.PUBLICATION_ANIMAL_DISPLAY_NAMES)
 
+
+    @classmethod
+    def publication_arial_mathtext_rc(cls) -> Dict:
+        """Publication mathtext / minus / fallback so SVG text stays Arial instead of DejaVu Sans."""
+        return {
+            'mathtext.fontset': 'custom',
+            'mathtext.default': 'it',
+            'mathtext.rm': 'Arial',
+            'mathtext.it': 'Arial:italic',
+            'mathtext.bf': 'Arial:bold',
+            'mathtext.bfit': 'Arial:italic:bold',
+            'mathtext.sf': 'Arial',
+            'mathtext.tt': 'Arial',
+            'mathtext.cal': 'Arial:italic',
+            'mathtext.fallback': None,
+            'axes.unicode_minus': False,
+        }
+
+
+    @classmethod
+    def warn_arial_missing_glyphs(cls, text: str, *, context: str = '') -> Tuple[str, ...]:
+        """Warn when publication text uses glyphs Windows Arial cannot draw."""
+        missing_glyph_names = {
+            '\u25C0': 'BLACK LEFT-POINTING TRIANGLE ◀ U+25C0',
+            '\u25B6': 'BLACK RIGHT-POINTING TRIANGLE ▶ U+25B6',
+            '\u25C2': 'BLACK LEFT-POINTING SMALL TRIANGLE ◂ U+25C2',
+            '\u25B8': 'BLACK RIGHT-POINTING SMALL TRIANGLE ▸ U+25B8',
+            '\u20D7': 'COMBINING RIGHT ARROW ABOVE U+20D7',
+        }
+        text_str: str = str(text)
+        found: List[str] = [name for glyph, name in missing_glyph_names.items() if glyph in text_str]
+        if (r'\vec' in text_str) or (r'\blacktriangleleft' in text_str) or (r'\blacktriangleright' in text_str):
+            if r'\vec' in text_str:
+                found.append('math vector accent \\vec (combining U+20D7)')
+            if r'\blacktriangleleft' in text_str:
+                found.append('mathtext \\blacktriangleleft')
+            if r'\blacktriangleright' in text_str:
+                found.append('mathtext \\blacktriangleright')
+        if found:
+            where = f' ({context})' if context else ''
+            warnings.warn(f'Arial cannot draw {", ".join(found)}{where}. Use Arial ◄/► or a drawn marker instead of DejaVu Sans.', stacklevel=2)
+        return tuple(found)
+
     
     @classmethod
     def rc_context_kwargs(cls, prepare_for_publication: bool=True, **kwargs) -> Dict:
@@ -19002,7 +19049,8 @@ class PhoPublicationFigureHelper:
         _out_rcparams =( _out_rcparams | kwargs)
         if prepare_for_publication:
             ## OVERRIDE in the case of publications:
-            _out_rcparams.update({'font.family': 'Arial', 'xtick.labelsize': 5, 'ytick.labelsize': 5, "axes.spines.right": False, "axes.spines.top": False, 'axes.linewidth': 0.8})
+            _out_rcparams.update({'font.family': 'Arial', 'font.sans-serif': ['Arial'], 'xtick.labelsize': 5, 'ytick.labelsize': 5, "axes.spines.right": False, "axes.spines.top": False, 'axes.linewidth': 0.8})
+            _out_rcparams.update(cls.publication_arial_mathtext_rc())
         return _out_rcparams # 'figure.dpi': '220', 
 
 
@@ -19042,6 +19090,8 @@ class PhoPublicationFigureHelper:
             'patch.linewidth': axes_lw,
             'svg.fonttype': 'none',
         })
+        mpl_rc.update(cls.publication_arial_mathtext_rc())
+        mpl_rc.update({'font.family': 'Arial', 'font.sans-serif': ['Arial']})
         if mpl_rc_overrides:
             mpl_rc.update(mpl_rc_overrides)
 
@@ -19565,10 +19615,14 @@ def plot_map_based_context_decoder_walkthru(pseudo2D_posterior: Union[Any, NDArr
             t_fig = [(x_center + (vx - 7.965 / 2.0) * sub_scale / fig_w_in, y_top - (sub_y0 * s + vy * sub_scale) / fig_h_in) for vx, vy in t_verts]
             fig.add_artist(Polygon(t_fig, closed=True, transform=fig.transFigure, facecolor=color, edgecolor='none', zorder=zorder, clip_on=False))
         else:
-            # 'x' subscript rendered as mathtext $\vec{x}$ — same glyph as the 'position \vec{x}' xlabel
+            # Arial cannot compose $\vec{x}$ (combining accent U+20D7); draw italic Arial x plus a vector arrow.
+            PhoPublicationFigureHelper.warn_arial_missing_glyphs(r'$\vec{x}$', context='sketch sigma subscript')
             sub_fs: float = sub_h_svg * sub_scale * 72.0  # match the (1.5x-enlarged) subscript height in points
             sub_y_bottom: float = y_top - (sub_y0 * s + sub_h_svg * sub_scale) / fig_h_in
-            fig.text(x_center, sub_y_bottom, r'$\vec{x}$', ha='center', va='bottom', color=color, fontsize=sub_fs, zorder=zorder)
+            fig.text(x_center, sub_y_bottom, 'x', ha='center', va='bottom', color=color, fontsize=sub_fs, fontstyle='italic', fontfamily='Arial', zorder=zorder)
+            arrow_y: float = sub_y_bottom + (0.72 * sub_fs / 72.0) / fig_h_in
+            arrow_dx: float = (0.28 * sub_fs / 72.0) / fig_w_in
+            fig.add_artist(mpl.patches.FancyArrow(x_center - arrow_dx, arrow_y, 2.0 * arrow_dx, 0.0, width=0.0008, head_width=0.006, head_length=0.004, length_includes_head=True, transform=fig.transFigure, color=color, zorder=zorder, clip_on=False))
         ## END if subscript == 't'...
         return y_top - (sub_y0 * s + sub_h_svg * sub_scale) / fig_h_in
 
@@ -19895,7 +19949,8 @@ def plot_map_based_context_decoder_walkthru(pseudo2D_posterior: Union[Any, NDArr
 
     # x-centered 'position \vec{x}' label under the bottom posterior matrix
     bb_bottom_mat = raw_axes[-1].get_position()
-    fig.text((bb_bottom_mat.x0 + bb_bottom_mat.x1) / 2.0, bb_bottom_mat.y0 - 0.003, r'position $\vec{x}$', ha='center', va='top', color=fg, fontsize=_label_fs)
+    PhoPublicationFigureHelper.warn_arial_missing_glyphs(r'$\vec{x}$', context='position xlabel')
+    fig.text((bb_bottom_mat.x0 + bb_bottom_mat.x1) / 2.0, bb_bottom_mat.y0 - 0.003, r'position $x$', ha='center', va='top', color=fg, fontsize=_label_fs, fontfamily='Arial')
 
     # Header row (above first t-row): track_identity marginal (Long/Short only — contexts collapsed here)
     ax_marg = fig.add_subplot(outer[0, 7])
