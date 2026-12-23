@@ -26,6 +26,7 @@ from pyphocorehelpers.Filesystem.pickling_helpers import ModuleExcludesPickler, 
 from pyphocorehelpers.DataStructure.dynamic_parameters import DynamicParameters
 from pyphoplacecellanalysis.General.Pipeline.Stages.BaseNeuropyPipelineStage import BaseNeuropyPipelineStage, PipelineStage
 from pyphoplacecellanalysis.General.Pipeline.Stages.LoadFunctions.LoadFunctionRegistryHolder import LoadFunctionRegistryHolder
+from pyphoplacecellanalysis.General.Batch.PipelineFunctionProfiler import PipelineFunctionProfiler
 
 
 # ==================================================================================================================== #
@@ -1272,7 +1273,9 @@ class LoadableInput:
         self._check()
         self.loaded_data = dict()
         # call the internal load_function with the self.basedir.
-        self.loaded_data["sess"] = self.load_function(self.basedir)
+        _load_fn_name = getattr(self.load_function, '__name__', 'load_function')
+        with PipelineFunctionProfiler.timed(kind='load', function_name=_load_fn_name):
+            self.loaded_data["sess"] = self.load_function(self.basedir)
         
         pass
 
@@ -1527,8 +1530,12 @@ class LoadedPipelineStage(LoadableSessionInput, InputPipelineStage):
             if progress_logger is not None:
                 progress_logger.debug(f'Performing on_post_load(...) with {len(self.post_load_functions)} post_load_functions...')
             # self.sess = compose_functions(self.post_load_functions, self.sess)
-            composed_post_load_function = compose_functions(*self.post_load_functions) # functions are composed left-to-right
-            self.sess = composed_post_load_function(self.sess)
+            for a_post_load_fn in self.post_load_functions: # functions are applied left-to-right
+                _post_load_fn_name = getattr(a_post_load_fn, '__name__', str(a_post_load_fn))
+                with PipelineFunctionProfiler.timed(kind='post_load', function_name=_post_load_fn_name):
+                    self.sess = a_post_load_fn(self.sess)
+            ## END for a_post_load_fn in self.post_load_functions...
+
             
         else:
             if debug_print:

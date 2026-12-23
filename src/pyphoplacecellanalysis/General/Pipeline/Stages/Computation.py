@@ -41,6 +41,7 @@ import pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions
 # from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions import ComputationFunctionRegistryHolder # should include ComputationFunctionRegistryHolder and all specifics
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.ComputationFunctionRegistryHolder import ComputationFunctionRegistryHolder
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.MultiContextComputationFunctions import _wrap_multi_context_computation_function
+from pyphoplacecellanalysis.General.Batch.PipelineFunctionProfiler import PipelineFunctionProfiler
 
 from pyphocorehelpers.exception_helpers import CapturedException, ExceptionPrintingContext # used in _execute_computation_functions for error handling
 from pyphocorehelpers.programming_helpers import metadata_attributes
@@ -901,6 +902,7 @@ class ComputedPipelineStage(FilterablePipelineStage, LoadedPipelineStage):
             enabled_filter_names = list(self.filtered_sessions.keys()) # all filters if specific enabled names aren't specified
         for a_select_config_name, a_filtered_session in self.filtered_sessions.items():                
             if a_select_config_name in enabled_filter_names:
+                PipelineFunctionProfiler.set_current_filter_name(a_select_config_name)
                 print(f'Performing rerun_failed_computations_single_context on filtered_session with filter named "{a_select_config_name}"...')
                 previous_computation_result = self.computation_results[a_select_config_name]
                 self.computation_results[a_select_config_name] = self.rerun_failed_computations_single_context(previous_computation_result, fail_on_exception=fail_on_exception, debug_print=debug_print)    
@@ -940,6 +942,7 @@ class ComputedPipelineStage(FilterablePipelineStage, LoadedPipelineStage):
         ## Here's where we loop through all possible configs:
         for a_select_config_name, a_filtered_session in self.filtered_sessions.items():                
             if a_select_config_name in enabled_filter_names:
+                PipelineFunctionProfiler.set_current_filter_name(None if are_global else a_select_config_name)
                 if debug_print:
                     print(f'Performing perform_action_for_all_contexts with action {action} on filtered_session with filter named "{a_select_config_name}"...')
                 if progress_logger_callback is not None:
@@ -1336,6 +1339,7 @@ class ComputedPipelineStage(FilterablePipelineStage, LoadedPipelineStage):
                 ## enable_parallel == False
                 for a_select_config_name, a_filtered_session in self.filtered_sessions.items():
                     if a_select_config_name in enabled_filter_names:
+                        PipelineFunctionProfiler.set_current_filter_name(a_select_config_name)
                         print(f'===>|> for filtered_session with filter named "{a_select_config_name}": Performing run_specific_computations_single_context(..., computation_functions_name_includelist={computation_functions_name_includelist})...')
                         if active_computation_params is None:
                             curr_active_computation_params = self.active_configs[a_select_config_name].computation_config
@@ -1519,9 +1523,12 @@ class ComputedPipelineStage(FilterablePipelineStage, LoadedPipelineStage):
                 for i, f in enumerate(active_computation_functions):
                     if progress_logger_callback is not None:
                         progress_logger_callback(f'Executing [{i}/{total_num_funcs}]: {f}')
-                    previous_computation_result = f(previous_computation_result, **computation_kwargs_list[i]) # call the function `f` directly here ## #TODO 2025-02-19 13:51: - [ ] was getting`TypeError: pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations.PlacefieldComputations._perform_baseline_placefield_computation() argument after ** must be a mapping, not NoneType` which I fixed by replacing any None in the list with {}
+                    _profile_kind = 'computation_global' if are_global else 'computation_local'
+                    with PipelineFunctionProfiler.timed(kind=_profile_kind, function_name=computation_times_key_fn(f), filter_name=(None if are_global else PipelineFunctionProfiler.get_current_filter_name())):
+                        previous_computation_result = f(previous_computation_result, **computation_kwargs_list[i]) # call the function `f` directly here ## #TODO 2025-02-19 13:51: - [ ] was getting`TypeError: pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations.PlacefieldComputations._perform_baseline_placefield_computation() argument after ** must be a mapping, not NoneType` which I fixed by replacing any None in the list with {}
                     # Log the computation copmlete time:
                     computation_times[computation_times_key_fn(f)] = datetime.now()
+                ## END for i, f in enumerate(active_computation_functions)...
                 
                 # Since there's no error handling, gettin ghere means that there were no accumulated errors
                 accumulated_errors = None
@@ -1539,7 +1546,9 @@ class ComputedPipelineStage(FilterablePipelineStage, LoadedPipelineStage):
                         progress_logger_callback(f'Executing [{i}/{total_num_funcs}]: {f}')
                     try:
                         # evaluate the function 'f' using the result provided from the previous output or the initial input
-                        temp_result = f(previous_computation_result, **computation_kwargs_list[i]) # call the function `f` directly here
+                        _profile_kind = 'computation_global' if are_global else 'computation_local'
+                        with PipelineFunctionProfiler.timed(kind=_profile_kind, function_name=computation_times_key_fn(f), filter_name=(None if are_global else PipelineFunctionProfiler.get_current_filter_name())):
+                            temp_result = f(previous_computation_result, **computation_kwargs_list[i]) # call the function `f` directly here
                     except (TypeError, ValueError, NameError, AttributeError, KeyError, NotImplementedError) as e:
                         exception_info = sys.exc_info()
                         accumulated_errors[f] = CapturedException(e, exception_info, previous_computation_result)
@@ -1558,6 +1567,7 @@ class ComputedPipelineStage(FilterablePipelineStage, LoadedPipelineStage):
                             progress_logger_callback('\t done.')
                         # Log the computation complete time:
                         computation_times[computation_times_key_fn(f)] = datetime.now()
+                ## END for i, f in enumerate(active_computation_functions)...
 
             
             if debug_print:

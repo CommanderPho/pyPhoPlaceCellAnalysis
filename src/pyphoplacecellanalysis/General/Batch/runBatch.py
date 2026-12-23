@@ -34,6 +34,7 @@ from neuropy.utils.mixins.HDF5_representable import HDF_SerializationMixin, HDF_
 from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.BatchCompletionHandler import PipelineCompletionResult, KDibaPipelineCompletionResult, PipelineCompletionResultTable, KDibaPipelineCompletionResultTable, fill_pipeline_completion_result_table_common_row_fields, fill_kdiba_pipeline_completion_result_table_row_from_result, BatchSessionCompletionHandler, SavingOptions, BatchComputationProcessOptions
 
 from pyphoplacecellanalysis.General.Batch.NonInteractiveProcessing import batch_load_session
+from pyphoplacecellanalysis.General.Batch.PipelineFunctionProfiler import PipelineFunctionProfiler
 from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import PipelineSavingScheme
 from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import saveData, loadData
 
@@ -1042,76 +1043,104 @@ def run_specific_batch(global_data_root_parent_path: Path, curr_session_context:
     preflight_bapun_batch_helpers_run_all = bool(kwargs.pop('preflight_bapun_batch_helpers_run_all', False))
     _out_error = None
 
-    _batch_load_t0 = time.perf_counter()
-    _batch_load_status = 'ok'
+    _profiling_handler = getattr(post_run_callback_fn, '__self__', None)
+    _profiling_collected_outputs_path = kwargs.pop('profiling_collected_outputs_path', None) or getattr(_profiling_handler, 'collected_outputs_path', None)
+    _profiling_extra_params = dict(
+        BATCH_DATE_TO_USE=(kwargs.pop('profiling_BATCH_DATE_TO_USE', None) or getattr(_profiling_handler, 'BATCH_DATE_TO_USE', None)),
+        job_suffix=kwargs.pop('profiling_job_suffix', None),
+        script_type=kwargs.pop('profiling_script_type', None),
+        curr_session_complete_identifier=kwargs.pop('profiling_curr_session_complete_identifier', None),
+        decoding_time_bin_filename_suffix=kwargs.pop('profiling_decoding_time_bin_filename_suffix', None),
+        override_custom_pickle_suffix=kwargs.pop('profiling_override_custom_pickle_suffix', None),
+        time_bin_size=kwargs.get('time_bin_size', None),
+    )
+    _profiling_extra_params.update(PipelineFunctionProfiler.extract_time_bin_params(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, extra_dicts=[getattr(_profiling_handler, 'force_recompute_override_computation_kwargs_dict', None), getattr(_profiling_handler, 'override_user_completion_function_kwargs_dict', None)]))
+    PipelineFunctionProfiler.start_for_batch_run(curr_session_context=curr_session_context, curr_session_basedir=curr_session_basedir, active_pickle_filename=active_pickle_filename, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, existing_task_logger=curr_task_logger, collected_outputs_path=_profiling_collected_outputs_path, extra_params=_profiling_extra_params)
+
     try:
+        _batch_load_t0 = time.perf_counter()
+        _batch_load_status = 'ok'
         try:
-            _batch_load_wall = datetime.now().isoformat(timespec='seconds')
-        except Exception:
-            _batch_load_wall = '?'
-        new_print(f'[TIMING START] batch_load_session @ {_batch_load_wall}')
-        curr_active_pipeline = batch_load_session(global_data_root_parent_path, active_data_mode_name, basedir, active_pickle_filename=active_pickle_filename, epoch_name_includelist=epoch_name_includelist,
-                                        computation_functions_name_includelist=active_computation_functions_name_includelist,
-                                        saving_mode=saving_mode, force_reload=force_reload, skip_extended_batch_computations=skip_extended_batch_computations, debug_print=debug_print, fail_on_exception=fail_on_exception,
-                                        override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, **kwargs)
-        
-    except Exception as e:
-        _batch_load_status = 'error'
-        ## can fail here before callback function is even called.
-        exception_info = sys.exc_info()
-        an_error = CapturedException(e, exception_info, None)
-        new_print(f'exception occured: {an_error!r}\n{an_error.get_full_traceback()}')
-        if fail_on_exception:
-            raise # Re-raises the original exception with its traceback
-        new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
-        _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
-        
-        return (SessionBatchProgress.FAILED, _out_error, None) # return the Failed status and the exception that occured.
-    finally:
-        try:
-            _elapsed_s = time.perf_counter() - _batch_load_t0
-            if _elapsed_s >= 60.0:
-                _elapsed_str = f'{_elapsed_s:.1f}s ({_elapsed_s / 60.0:.1f}m)'
+            try:
+                _batch_load_wall = datetime.now().isoformat(timespec='seconds')
+            except Exception:
+                _batch_load_wall = '?'
+            new_print(f'[TIMING START] batch_load_session @ {_batch_load_wall}')
+            with PipelineFunctionProfiler.timed(kind='stage', function_name='batch_load_session'):
+                curr_active_pipeline = batch_load_session(global_data_root_parent_path, active_data_mode_name, basedir, active_pickle_filename=active_pickle_filename, epoch_name_includelist=epoch_name_includelist,
+                                                computation_functions_name_includelist=active_computation_functions_name_includelist,
+                                                saving_mode=saving_mode, force_reload=force_reload, skip_extended_batch_computations=skip_extended_batch_computations, debug_print=debug_print, fail_on_exception=fail_on_exception,
+                                                override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, **kwargs)
+            
+        except Exception as e:
+            _batch_load_status = 'error'
+            ## can fail here before callback function is even called.
+            exception_info = sys.exc_info()
+            an_error = CapturedException(e, exception_info, None)
+            new_print(f'exception occured: {an_error!r}\n{an_error.get_full_traceback()}')
+            if fail_on_exception:
+                raise # Re-raises the original exception with its traceback
+            new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
+            _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
+            
+            return (SessionBatchProgress.FAILED, _out_error, None) # return the Failed status and the exception that occured.
+        finally:
+            try:
+                _elapsed_s = time.perf_counter() - _batch_load_t0
+                if _elapsed_s >= 60.0:
+                    _elapsed_str = f'{_elapsed_s:.1f}s ({_elapsed_s / 60.0:.1f}m)'
+                else:
+                    _elapsed_str = f'{_elapsed_s:.1f}s'
+                new_print(f'[TIMING END] batch_load_session elapsed={_elapsed_str} status={_batch_load_status}')
+            except Exception:
+                pass
+        # finally:
+        #     print = _backup_print # restore default print, I think it's okay because it's only used in this context.
+
+        if preflight_bapun_batch_helpers_run_all:
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunBatchHelpers
+            new_print(f'{_line_sweep} runBatch Bapun preflight: BapunBatchHelpers.run_all {_line_sweep}')
+            with PipelineFunctionProfiler.timed(kind='stage', function_name='BapunBatchHelpers.run_all'):
+                curr_active_pipeline, _preflight_out_dict = BapunBatchHelpers.run_all(curr_active_pipeline=curr_active_pipeline)
+            new_print(f'Bapun preflight complete;')
+            if _preflight_out_dict is not None:
+                new_print(f'\t_preflight_out_dict keys: {list(_preflight_out_dict.keys()) if isinstance(_preflight_out_dict, dict) else type(_preflight_out_dict)!r}')
+
+        if post_run_callback_fn is not None:
+            if fail_on_exception:
+                # run the callback without exception handling. exception in callback => exception here.
+                with PipelineFunctionProfiler.timed(kind='stage', function_name='on_complete_success_execution_session'):
+                    post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
             else:
-                _elapsed_str = f'{_elapsed_s:.1f}s'
-            new_print(f'[TIMING END] batch_load_session elapsed={_elapsed_str} status={_batch_load_status}')
+                try:
+                    # handle exceptions in callback:
+                    with PipelineFunctionProfiler.timed(kind='stage', function_name='on_complete_success_execution_session'):
+                        post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
+                except Exception as e:
+                    exception_info = sys.exc_info()
+                    an_error = CapturedException(e, exception_info, curr_active_pipeline)
+                    new_print(f'error occured in post_run_callback_fn: {an_error!r}\n{an_error.get_full_traceback()}. Suppressing.')
+                    # if fail_on_exception:
+                        # raise e.exc
+                    post_run_callback_fn_output = None
+                    if return_post_run_callback_fn_errors:
+                        _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
+
+        #         finally:
+        #             print = _backup_print # restore default print, I think it's okay because it's only used in this context.
+
+        # print = _backup_print # restore default print, I think it's okay because it's only used in this context.
+        try:
+            PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=_profiling_handler)
         except Exception:
             pass
-    # finally:
-    #     print = _backup_print # restore default print, I think it's okay because it's only used in this context.
-
-    if preflight_bapun_batch_helpers_run_all:
-        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunBatchHelpers
-        new_print(f'{_line_sweep} runBatch Bapun preflight: BapunBatchHelpers.run_all {_line_sweep}')
-        curr_active_pipeline, _preflight_out_dict = BapunBatchHelpers.run_all(curr_active_pipeline=curr_active_pipeline)
-        new_print(f'Bapun preflight complete;')
-        if _preflight_out_dict is not None:
-            new_print(f'\t_preflight_out_dict keys: {list(_preflight_out_dict.keys()) if isinstance(_preflight_out_dict, dict) else type(_preflight_out_dict)!r}')
-
-    if post_run_callback_fn is not None:
-        if fail_on_exception:
-            # run the callback without exception handling. exception in callback => exception here.
-            post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
-        else:
-            try:
-                # handle exceptions in callback:
-                post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
-            except Exception as e:
-                exception_info = sys.exc_info()
-                an_error = CapturedException(e, exception_info, curr_active_pipeline)
-                new_print(f'error occured in post_run_callback_fn: {an_error!r}\n{an_error.get_full_traceback()}. Suppressing.')
-                # if fail_on_exception:
-                    # raise e.exc
-                post_run_callback_fn_output = None
-                if return_post_run_callback_fn_errors:
-                    _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
-
-    #         finally:
-    #             print = _backup_print # restore default print, I think it's okay because it's only used in this context.
-
-    # print = _backup_print # restore default print, I think it's okay because it's only used in this context.
-    new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
-    return (SessionBatchProgress.COMPLETED, _out_error, post_run_callback_fn_output) # return the success status and None to indicate that no error occured.
+        new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
+        return (SessionBatchProgress.COMPLETED, _out_error, post_run_callback_fn_output) # return the success status and None to indicate that no error occured.
+    finally:
+        try:
+            PipelineFunctionProfiler.stop_active()
+        except Exception:
+            pass
 
 
 

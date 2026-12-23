@@ -4,6 +4,7 @@ import numpy as np
 from pyphocorehelpers.DataStructure.dynamic_parameters import DynamicParameters # to replace simple PlacefieldComputationParameters
 
 from pyphoplacecellanalysis.PhoPositionalData.analysis.interactive_placeCell_config import build_configs # TODO: should be replaced by a better and internal config
+from pyphoplacecellanalysis.General.Batch.PipelineFunctionProfiler import PipelineFunctionProfiler
 
 # ==================================================================================================================== #
 # PIPELINE STAGE (MIXIN HERE?)                                                                                         
@@ -37,7 +38,9 @@ class FilterablePipelineStage:
             print(f'Applying session filter named "{a_filter_config_name}"...')
             if progress_logger is not None:
                 progress_logger.info(f'\tApplying session filter named "{a_filter_config_name}"...')
-            self.filtered_sessions[a_filter_config_name], self.filtered_epochs[a_filter_config_name], self.filtered_contexts[a_filter_config_name] = a_select_config_filter_function(self.sess) # `a_select_config_filter_function` call the filter select function
+            _filter_fn_name = getattr(a_select_config_filter_function, '__name__', str(a_filter_config_name))
+            with PipelineFunctionProfiler.timed(kind='filter', function_name=_filter_fn_name, filter_name=a_filter_config_name):
+                self.filtered_sessions[a_filter_config_name], self.filtered_epochs[a_filter_config_name], self.filtered_contexts[a_filter_config_name] = a_select_config_filter_function(self.sess) # `a_select_config_filter_function` call the filter select function
             ## Add the filter to the active context (IdentifyingContext)
             # self.filtered_contexts[a_filter_config_name] = active_identifying_session_ctx.adding_context('filter', filter_name=a_filter_config_name) # 'bapun_RatN_Day4_2019-10-15_11-30-06_maze'
 
@@ -46,6 +49,8 @@ class FilterablePipelineStage:
             self.computation_results[a_filter_config_name] = None # Note that computation config is currently None because computation hasn't been performed yet at this stage.
             self.active_configs[a_filter_config_name].filter_config = {'filter_function': a_select_config_filter_function} # add the makeshift filter config (which is currently just a dictionary)
             
+        ## END for a_filter_config_name, a_select_config_filter_function in active_session_filter_configurations.items()...
+
 
 
 

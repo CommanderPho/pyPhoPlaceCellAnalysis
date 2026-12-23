@@ -27,6 +27,7 @@ from neuropy.utils.mixins.HDF5_representable import HDF_SerializationMixin
 from neuropy.utils.result_context import IdentifyingContext
 
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalLapsHelpers
+from pyphoplacecellanalysis.General.Batch.PipelineFunctionProfiler import PipelineFunctionProfiler
 
 _KDIBA_PIPELINE_COMPLETION_RESULT_FIELD_NAMES = frozenset({'long_epoch_name', 'long_laps', 'long_replays', 'short_epoch_name', 'short_laps', 'short_replays'})
 _KDIBA_PIPELINE_COMPLETION_RESULT_TABLE_COLUMN_NAMES = frozenset({'long_epoch_name', 'long_n_laps', 'long_n_replays', 'short_epoch_name', 'short_n_laps', 'short_n_replays'})
@@ -811,6 +812,11 @@ class BatchSessionCompletionHandler:
         """
         print(f'>>> on_complete_success_execution_session(curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}, ...): BEGIN ======')
         # print(f'curr_session_context: {curr_session_context}, curr_session_basedir: {str(curr_session_basedir)}')
+        try:
+            PipelineFunctionProfiler.update_run_params(extra_params=dict(BATCH_DATE_TO_USE=self.BATCH_DATE_TO_USE, day_date=self.BATCH_DATE_TO_USE), collected_outputs_path=self.collected_outputs_path)
+            PipelineFunctionProfiler.update_run_params(extra_params=PipelineFunctionProfiler.extract_time_bin_params(extra_dicts=[self.force_recompute_override_computation_kwargs_dict, self.override_user_completion_function_kwargs_dict]))
+        except Exception as e:
+            print(f'WARN: PipelineFunctionProfiler.update_run_params failed: {e}')
         self.session_run_output_paths = []
         self.last_run_outputs_manifest_path = None
         self.last_globus_task_ids = []
@@ -853,7 +859,8 @@ class BatchSessionCompletionHandler:
 
             try:
                 # self.session_computations_options.override_file
-                curr_active_pipeline.save_pipeline(saving_mode=self.saving_mode, active_pickle_filename=self.session_computations_options.override_output_file) # AttributeError: 'PfND_TimeDependent' object has no attribute '_included_thresh_neurons_indx'
+                with PipelineFunctionProfiler.timed(kind='stage', function_name='save_pipeline'):
+                    curr_active_pipeline.save_pipeline(saving_mode=self.saving_mode, active_pickle_filename=self.session_computations_options.override_output_file) # AttributeError: 'PfND_TimeDependent' object has no attribute '_included_thresh_neurons_indx'
             except Exception as e:
                 ## TODO: catch/log saving error and indicate that it isn't saved.
                 exception_info = sys.exc_info()
@@ -876,12 +883,14 @@ class BatchSessionCompletionHandler:
         newly_computed_values = self.try_compute_global_computations_if_needed(curr_active_pipeline, curr_session_context=curr_session_context)
         ## Try to ensure the 2023-09-29 LxC and SxCs are "refined" by the rate remapping firing rate:
         # newly_computed_values = newly_computed_values + self.try_require_pipeline_has_refined_pfs(curr_active_pipeline)
-        self._try_save_global_computations_if_needed(curr_active_pipeline, curr_session_context, newly_computed_values) # Save if needed
+        with PipelineFunctionProfiler.timed(kind='stage', function_name='save_global_computation_results'):
+            self._try_save_global_computations_if_needed(curr_active_pipeline, curr_session_context, newly_computed_values) # Save if needed
 
 
         # ### Programmatic Figure Outputs:
         if self.should_perform_figure_generation_to_file:
-            self.try_complete_figure_generation_to_file(curr_active_pipeline, enable_default_wandb_plots=self.should_generate_all_plots)
+            with PipelineFunctionProfiler.timed(kind='stage', function_name='try_complete_figure_generation_to_file'):
+                self.try_complete_figure_generation_to_file(curr_active_pipeline, enable_default_wandb_plots=self.should_generate_all_plots)
         else:
             print(f'\tskipping figure generation because should_perform_figure_generation_to_file == False')
 
@@ -963,7 +972,14 @@ class BatchSessionCompletionHandler:
                 else:
                     a_found_override_kwargs = {} # no override
 
-                across_session_results_extended_dict = a_fn(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict, **a_found_override_kwargs)
+                with PipelineFunctionProfiler.timed(kind='completion', function_name=a_fn.__name__):
+                    across_session_results_extended_dict = a_fn(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict, **a_found_override_kwargs)
+        ## END for a_fn in self.completion_functions...
+
+        try:
+            PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=self)
+        except Exception as e:
+            print(f'WARN: PipelineFunctionProfiler.register_written_paths failed: {e}')
 
         ## Persist this-run output manifest (collected_outputs + optional session pickles/h5):
         try:
