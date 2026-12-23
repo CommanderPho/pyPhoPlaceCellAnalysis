@@ -14665,6 +14665,7 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
     """
 
     instantaneous_time_bin_size_seconds: float = 0.01 # 10ms
+    PUBLICATION_PANEL_FIGSIZE: ClassVar[Tuple[float, float]] = (2.97, 2.85)  ## inches; each panel fills half of the 6.5 in Artboard 2 beside a)/b)
     
     computation_result: InstantaneousSpikeRateGroupsComputation = field(init=False)
     active_identifying_session_ctx: IdentifyingContext = field(init=False)
@@ -14744,7 +14745,10 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
         title_span: str = f"<size:{title_font_size}>{epochs_bit}{metric_suffix}</>"
         if (subtitle is None) or (not str(subtitle).strip()):
             return title_span
-        subtitle_span: str = f"<size:{subtitle_font_size}>{subtitle}</>"
+        if '\n' in str(subtitle):
+            subtitle_span = '\n'.join(f"<size:{subtitle_font_size}>{line}</>" for line in str(subtitle).split('\n'))
+        else:
+            subtitle_span = f"<size:{subtitle_font_size}>{subtitle}</>"
         if single_line_title:
             return f"{title_span}{_nbsp}{subtitle_span}"
         # Close line-1 <size:…> before \n so flexitext does not glue the subtitle/granularity phrase to "Session Means".
@@ -15220,6 +15224,14 @@ class PaperFigureTwo(SerializedAttributesAllowBlockSpecifyingClass):
         resolution_multiplier: float = float(kwargs.get('resolution_multiplier', 1.0))
         fig2_bar_style = PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, resolution_multiplier=resolution_multiplier, **{'figure.frameon': False})
         style_create_plot_kwargs = fig2_bar_style.create_plot_kwargs()
+        if prepare_for_publication:
+            kwargs.setdefault('figsize', self.PUBLICATION_PANEL_FIGSIZE)
+            kwargs.setdefault('single_line_title', False)
+            _nbsp = '\u00a0'
+            kwargs.setdefault('title_subtitle', f'for the{_nbsp}<color:royalblue, weight:bold>Long</>/<color:crimson, weight:bold>Short</>\ndominant Cells on each track')
+            left_margin = max(float(left_margin), 0.14)
+            bottom_margin = max(float(bottom_margin), 0.22)
+            top_margin = min(float(top_margin), 0.70)
 
         with fig2_bar_style.rc_context():
             _fig_2_theta_out = self.fig_2_Theta_FR_matplotlib(self.computation_result.Fig2_Laps_FR, defer_show=defer_show,
