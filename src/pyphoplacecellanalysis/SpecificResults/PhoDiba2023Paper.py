@@ -4126,10 +4126,10 @@ class PrePostDeltaDistributionComparison:
         session-mean PBE minus session-mean Laps. Inference is a two-sided session-level
         sign-flip test (sessions treated as exchangeable; within-animal dependence ignored).
 
-        Also returns `p_opposite_did` and `p_same_did` for sessions with Laps and PBEs in both periods.
+        Also returns `p_opposite_DoD` and `p_same_DoD` for sessions with Laps and PBEs in both periods.
         Pre-delta `P_opposite` is `P_Short`; post-delta `P_opposite` is `P_Long = 1 - P_Short`.
         Pre-delta `P_same` is `P_Long = 1 - P_Short`; post-delta `P_same` is `P_Short`.
-        The plotted gaps are `P_*_PBE - P_*_Laps`. The DiD effect is
+        The plotted gaps are `P_*_PBE - P_*_Laps`. The DoD effect is
         `(post gap) - (pre gap)`, tested with the same two-sided session sign-flip.
 
         Usage:
@@ -4141,8 +4141,8 @@ class PrePostDeltaDistributionComparison:
             )
             out['pre-delta']['p_value']
             out['post-delta']['mean_difference_pbe_minus_laps']
-            out['p_opposite_did']['p_value']
-            out['p_same_did']['p_value']
+            out['p_opposite_DoD']['p_value']
+            out['p_same_DoD']['p_value']
         """
         if n_permutations < 1:
             raise ValueError('n_permutations must be >= 1.')
@@ -4287,8 +4287,8 @@ class PrePostDeltaDistributionComparison:
 
         complete_mean_cols = ['mean_laps_pre', 'mean_pbe_pre', 'mean_laps_post', 'mean_pbe_post']
         complete_sessions = session_summary.dropna(subset=complete_mean_cols).copy()
-        opposite_gap_cols = ['p_opposite_laps_pre', 'p_opposite_pbe_pre', 'p_opposite_laps_post', 'p_opposite_pbe_post', 'pre_gap', 'post_gap', 'did']
-        same_gap_cols = ['p_same_laps_pre', 'p_same_pbe_pre', 'p_same_laps_post', 'p_same_pbe_post', 'pre_gap', 'post_gap', 'did']
+        opposite_gap_cols = ['p_opposite_laps_pre', 'p_opposite_pbe_pre', 'p_opposite_laps_post', 'p_opposite_pbe_post', 'pre_gap', 'post_gap', 'DoD']
+        same_gap_cols = ['p_same_laps_pre', 'p_same_pbe_pre', 'p_same_laps_post', 'p_same_pbe_post', 'pre_gap', 'post_gap', 'DoD']
         if len(complete_sessions) > 0:
             mean_laps_pre = complete_sessions['mean_laps_pre'].to_numpy(dtype=float)
             mean_pbe_pre = complete_sessions['mean_pbe_pre'].to_numpy(dtype=float)
@@ -4301,13 +4301,13 @@ class PrePostDeltaDistributionComparison:
             opposite_sessions['p_opposite_pbe_post'] = 1.0 - mean_pbe_post # P_Long
             opposite_sessions['pre_gap'] = opposite_sessions['p_opposite_pbe_pre'].to_numpy(dtype=float) - opposite_sessions['p_opposite_laps_pre'].to_numpy(dtype=float)
             opposite_sessions['post_gap'] = opposite_sessions['p_opposite_pbe_post'].to_numpy(dtype=float) - opposite_sessions['p_opposite_laps_post'].to_numpy(dtype=float)
-            opposite_sessions['did'] = opposite_sessions['post_gap'].to_numpy(dtype=float) - opposite_sessions['pre_gap'].to_numpy(dtype=float)
-            opposite_did_effects = opposite_sessions['did'].to_numpy(dtype=float)
-            opposite_did_permutation_results = _subfn_paired_sign_flip(opposite_did_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
-            opposite_did_p_value = opposite_did_permutation_results.get('p_value')
+            opposite_sessions['DoD'] = opposite_sessions['post_gap'].to_numpy(dtype=float) - opposite_sessions['pre_gap'].to_numpy(dtype=float)
+            opposite_DoD_effects = opposite_sessions['DoD'].to_numpy(dtype=float)
+            opposite_DoD_permutation_results = _subfn_paired_sign_flip(opposite_DoD_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_DoD_post_gap_minus_pre_gap')
+            opposite_DoD_p_value = opposite_DoD_permutation_results.get('p_value')
             opposite_mean_pre_gap = float(np.mean(opposite_sessions['pre_gap'].to_numpy(dtype=float)))
             opposite_mean_post_gap = float(np.mean(opposite_sessions['post_gap'].to_numpy(dtype=float)))
-            opposite_mean_did = float(np.mean(opposite_did_effects))
+            opposite_mean_DoD = float(np.mean(opposite_DoD_effects))
 
             same_sessions = complete_sessions.copy()
             same_sessions['p_same_laps_pre'] = 1.0 - mean_laps_pre # P_Long
@@ -4316,52 +4316,52 @@ class PrePostDeltaDistributionComparison:
             same_sessions['p_same_pbe_post'] = mean_pbe_post # P_Short
             same_sessions['pre_gap'] = same_sessions['p_same_pbe_pre'].to_numpy(dtype=float) - same_sessions['p_same_laps_pre'].to_numpy(dtype=float)
             same_sessions['post_gap'] = same_sessions['p_same_pbe_post'].to_numpy(dtype=float) - same_sessions['p_same_laps_post'].to_numpy(dtype=float)
-            same_sessions['did'] = same_sessions['post_gap'].to_numpy(dtype=float) - same_sessions['pre_gap'].to_numpy(dtype=float)
-            same_did_effects = same_sessions['did'].to_numpy(dtype=float)
-            same_did_permutation_results = _subfn_paired_sign_flip(same_did_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
-            same_did_p_value = same_did_permutation_results.get('p_value')
+            same_sessions['DoD'] = same_sessions['post_gap'].to_numpy(dtype=float) - same_sessions['pre_gap'].to_numpy(dtype=float)
+            same_DoD_effects = same_sessions['DoD'].to_numpy(dtype=float)
+            same_DoD_permutation_results = _subfn_paired_sign_flip(same_DoD_effects, n_permutations=int(n_permutations), rng=rng, effect='mean_DoD_post_gap_minus_pre_gap')
+            same_DoD_p_value = same_DoD_permutation_results.get('p_value')
             same_mean_pre_gap = float(np.mean(same_sessions['pre_gap'].to_numpy(dtype=float)))
             same_mean_post_gap = float(np.mean(same_sessions['post_gap'].to_numpy(dtype=float)))
-            same_mean_did = float(np.mean(same_did_effects))
+            same_mean_DoD = float(np.mean(same_DoD_effects))
         else:
             opposite_sessions = complete_sessions.reindex(columns=[*summary_cols, *opposite_gap_cols])
             same_sessions = complete_sessions.reindex(columns=[*summary_cols, *same_gap_cols])
-            opposite_did_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
-            opposite_did_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
-            same_did_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_did_post_gap_minus_pre_gap')
-            same_did_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
-            opposite_did_p_value = None
-            same_did_p_value = None
+            opposite_DoD_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_DoD_post_gap_minus_pre_gap')
+            opposite_DoD_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
+            same_DoD_permutation_results = _subfn_paired_sign_flip(np.array([], dtype=float), n_permutations=int(n_permutations), rng=rng, effect='mean_DoD_post_gap_minus_pre_gap')
+            same_DoD_permutation_results['status'] = 'Not testable: no sessions with Laps and PBEs in both pre-delta and post-delta.'
+            opposite_DoD_p_value = None
+            same_DoD_p_value = None
             opposite_mean_pre_gap = np.nan
             opposite_mean_post_gap = np.nan
-            opposite_mean_did = np.nan
+            opposite_mean_DoD = np.nan
             same_mean_pre_gap = np.nan
             same_mean_post_gap = np.nan
-            same_mean_did = np.nan
+            same_mean_DoD = np.nan
         n_complete_sessions = int(len(opposite_sessions))
         n_complete_animals = int(opposite_sessions['animal'].nunique()) if n_complete_sessions > 0 else 0
-        p_opposite_did = {
+        p_opposite_DoD = {
             'comparison': f'P_opposite PBE-Laps gap {post_label} minus {pre_label}',
             'sampling_unit': 'session',
-            'p_value_effect': 'mean_did_post_gap_minus_pre_gap',
+            'p_value_effect': 'mean_DoD_post_gap_minus_pre_gap',
             'pre_gap': opposite_mean_pre_gap,
             'post_gap': opposite_mean_post_gap,
-            'did': opposite_mean_did,
-            'p_value': opposite_did_p_value,
-            'permutation_results': opposite_did_permutation_results,
+            'DoD': opposite_mean_DoD,
+            'p_value': opposite_DoD_p_value,
+            'permutation_results': opposite_DoD_permutation_results,
             'n_sessions': n_complete_sessions,
             'n_animals': n_complete_animals,
             'session_summary': opposite_sessions.reset_index(drop=True),
         }
-        p_same_did = {
+        p_same_DoD = {
             'comparison': f'P_same PBE-Laps gap {post_label} minus {pre_label}',
             'sampling_unit': 'session',
-            'p_value_effect': 'mean_did_post_gap_minus_pre_gap',
+            'p_value_effect': 'mean_DoD_post_gap_minus_pre_gap',
             'pre_gap': same_mean_pre_gap,
             'post_gap': same_mean_post_gap,
-            'did': same_mean_did,
-            'p_value': same_did_p_value,
-            'permutation_results': same_did_permutation_results,
+            'DoD': same_mean_DoD,
+            'p_value': same_DoD_p_value,
+            'permutation_results': same_DoD_permutation_results,
             'n_sessions': n_complete_sessions,
             'n_animals': n_complete_animals,
             'session_summary': same_sessions.reset_index(drop=True),
@@ -4374,29 +4374,29 @@ class PrePostDeltaDistributionComparison:
             'session_summary': session_summary,
             pre_label: pre_result,
             post_label: post_result,
-            'p_opposite_did': p_opposite_did,
-            'p_same_did': p_same_did,
+            'p_opposite_DoD': p_opposite_DoD,
+            'p_same_DoD': p_same_DoD,
         }
 
 
-    @function_attributes(short_name=None, tags=['stats', 'plot', 'fig4', 'P_opposite', 'laps', 'pbe', 'did', 'summary', 'bar', 'pre-post-delta'], input_requires=[], output_provides=[], uses=['compute_laps_vs_pbe_session_mean_p_short', 'add_significance_bars'], used_by=['FigureS8.main_all_figs'], creation_date='2026-12-24', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'plot_confident_long_like_share'])
+    @function_attributes(short_name=None, tags=['stats', 'plot', 'fig4', 'P_opposite', 'laps', 'pbe', 'DoD', 'summary', 'bar', 'pre-post-delta'], input_requires=[], output_provides=[], uses=['compute_laps_vs_pbe_session_mean_p_short', 'add_significance_bars'], used_by=['FigureS8.main_all_figs'], creation_date='2026-12-24', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'plot_confident_long_like_share'])
     @classmethod
-    def plot_p_opposite_pbe_laps_gap_did(cls, did_result: Dict[str, Any], ax=None, figsize: Optional[Tuple[float, float]] = None,
+    def plot_p_opposite_pbe_laps_gap_DoD(cls, DoD_result: Dict[str, Any], ax=None, figsize: Optional[Tuple[float, float]] = None,
                                          animal_marker_mapping: Optional[Dict[str, str]] = None, animal_legend_labels: Optional[Dict[str, str]] = None,
                                          window_title: str = 'Laps vs PBEs: P_opposite PBE-Laps gaps, then difference of those differences',
                                          title: Optional[str] = None, ylabel: Optional[str] = None, bar_color: str = '#4C9BE8',
                                          separate_laps_pbes_figures: bool = False, prepare_for_publication: bool = True, export_legend_separately: bool = False, show_animal_legend: bool = True,
                                          save_figure: bool = False, export_folder: Optional[Path] = None, fig_file_name: str = 'figure4_diff_of_diff', fignum=None,
                                          write_vector_format: bool = False, write_png: bool = False, write_svg: bool = True, active_context: Optional[IdentifyingContext] = None, defer_show: bool = False) -> Dict[str, Any]:
-        """Two-bar P_opposite PBE-Laps gap figure: pre-delta vs post-delta, with a DiD sign-flip bracket.
+        """Two-bar P_opposite PBE-Laps gap figure: pre-delta vs post-delta, with a DoD sign-flip bracket.
 
-        `did_result` is either `compute_laps_vs_pbe_session_mean_p_short(...)` or its `p_opposite_did` payload.
+        `DoD_result` is either `compute_laps_vs_pbe_session_mean_p_short(...)` or its `p_opposite_DoD` payload.
         Bars are session-mean gaps; markers are sessions joined pre-to-post. The bracket tests `(post gap) - (pre gap)`.
         Combined panel only: `separate_laps_pbes_figures=True` raises, because the contrast is Laps vs PBEs.
 
         Usage:
             laps_vs_pbe = PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short(_laps_tbin_df, _pbe_tbin_df)
-            plot_out = PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_did(laps_vs_pbe)
+            plot_out = PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_DoD(laps_vs_pbe)
             plot_out['fig']
         """
         from matplotlib.figure import Figure
@@ -4406,9 +4406,9 @@ class PrePostDeltaDistributionComparison:
 
         if separate_laps_pbes_figures:
             raise ValueError("diff_of_diff summary bars require separate_laps_pbes_figures=False; the P_opposite PBE-Laps gap is one combined Laps-vs-PBEs panel.")
-        if 'p_opposite_did' in did_result:
-            did_result = did_result['p_opposite_did']
-        session_summary = did_result['session_summary']
+        if 'p_opposite_DoD' in DoD_result:
+            DoD_result = DoD_result['p_opposite_DoD']
+        session_summary = DoD_result['session_summary']
         if animal_marker_mapping is None:
             animal_marker_mapping = {'gor01': 'o', 'vvp01': '^', 'pin01': 's'}
         else:
@@ -4516,9 +4516,9 @@ class PrePostDeltaDistributionComparison:
                 ## END for y0, y1 in zip(rows['pre_gap'].to_numpy(dtype=float), rows['post_gap'].to_numpy(dtype=float))...
             ## END for animal, rows in session_summary.groupby('animal', sort=False)...
 
-            if (did_result.get('p_value') is not None) and (len(session_summary) > 0):
+            if (DoD_result.get('p_value') is not None) and (len(session_summary) > 0):
                 bracket_y = float(np.nanmax(np.concatenate([y_pre, y_post])))
-                add_significance_bars(ax, did_result['p_value'], 0, 1, bracket_y, ns_fontsize=inset_fs, sig_fontsize=tick_fs)
+                add_significance_bars(ax, DoD_result['p_value'], 0, 1, bracket_y, ns_fontsize=inset_fs, sig_fontsize=tick_fs)
             all_y = np.concatenate([y_pre, y_post]) if (len(session_summary) > 0) else np.array([0.0])
             ymin = min(0.0, float(np.nanmin(all_y)))
             ymax = max(float(ax.get_ylim()[1]), float(np.nanmax(all_y)), 0.0)
@@ -4549,7 +4549,7 @@ class PrePostDeltaDistributionComparison:
             legend_paths.append(_subfn_export_standalone_legend(animal_handles, _subfn_resolve_legend_export_path('animal_legend', saved_paths)))
         if is_new_figure and (not defer_show):
             plt.show()
-        return dict(fig=fig, ax=ax, figs=[fig], saved_path=saved_path, saved_paths=saved_paths, legend_paths=legend_paths, did_result=did_result)
+        return dict(fig=fig, ax=ax, figs=[fig], saved_path=saved_path, saved_paths=saved_paths, legend_paths=legend_paths, DoD_result=DoD_result)
 
 
     @function_attributes(short_name=None, tags=['stats', 'anova', 'P_Short', 'P_same', 'laps', 'pbe', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['anova_table', 'interaction', 'session_summary'], uses=[], used_by=[], creation_date='2026-12-21', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_track_identity_transition_analysis', 'plot_pre_post_p_same'])
@@ -5433,7 +5433,7 @@ class PrePostDeltaDistributionComparison:
     def plot_confident_long_like_share(cls, long_like_share_result: Dict[str, Any], ax=None, figsize: Optional[Tuple[float, float]] = None,
                                        long_color: str = '#A9C6E6', short_color: str = '#F3BFB3', session_color: str = '#333333',
                                        animal_marker_mapping: Optional[Dict[str, str]] = None, animal_legend_labels: Optional[Dict[str, str]] = None, show_exact_p: bool = True, use_holm_p: bool = False,
-                                       window_title: str = 'Laps vs PBEs: Long-like share of confident time bins', title: Optional[str] = None, ylabel: str = 'Share of confident time bins (%)',
+                                       window_title: str = 'Laps vs PBEs: Long-like share of confident time bins', title: Optional[str] = 'Long-like share of confident time bins', ylabel: str = 'Share of confident time bins (%)',
                                        separate_laps_pbes_figures: bool = False, prepare_for_publication: bool = True, export_legend_separately: bool = False, show_animal_legend: bool = True,
                                        save_figure: bool = False, export_folder: Optional[Path] = None, fig_file_name: str = 'figure4_confident_long_like_share', laps_fig_file_name: Optional[str] = None, pbe_fig_file_name: Optional[str] = None, fignum=None,
                                        write_vector_format: bool = False, write_png: bool = False, write_svg: bool = True, active_context: Optional[IdentifyingContext] = None, defer_show: bool = False) -> Dict[str, Any]:
@@ -9511,7 +9511,7 @@ class FigureS8:
 
 
 
-    @function_attributes(short_name=None, tags=['main', 'figure', 'output', 'batch'], input_requires=[], output_provides=[], uses=['cls.main', 'PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar', 'PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis', 'PrePostDeltaDistributionComparison.compute_confident_long_like_share', 'PrePostDeltaDistributionComparison.plot_confident_long_like_share', 'PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short', 'PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_did'], used_by=[], creation_date='2026-10-28 16:33', related_items=['FigureS8.main'])
+    @function_attributes(short_name=None, tags=['main', 'figure', 'output', 'batch'], input_requires=[], output_provides=[], uses=['cls.main', 'PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar', 'PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis', 'PrePostDeltaDistributionComparison.compute_confident_long_like_share', 'PrePostDeltaDistributionComparison.plot_confident_long_like_share', 'PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short', 'PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_DoD'], used_by=[], creation_date='2026-10-28 16:33', related_items=['FigureS8.main'])
     @classmethod
     def main_all_figs(cls, df_filter, plotly_helpers: PlotlyHelpers, additional_filter_predicates: Dict,
                       earliest_delta_aligned_t_start: Optional[float] = None, latest_delta_aligned_t_end: Optional[float] = None,
@@ -9548,7 +9548,7 @@ class FigureS8:
         ``fig_summary_confident_long_like_share`` both hold that figure; primary stems stay the usual ``*_SummaryStats_*`` names.
         Extreme and raw mean stay on their secondary stems. Overlay filter series are skipped for this metric.
         ``summary_bar_primary='diff_of_diff'`` plots the P_opposite PBE-Laps gaps in pre-delta and post-delta with
-        ``plot_p_opposite_pbe_laps_gap_did``. ``fig_summary`` and ``fig_summary_diff_of_diff`` both hold that figure;
+        ``plot_p_opposite_pbe_laps_gap_DoD``. ``fig_summary`` and ``fig_summary_diff_of_diff`` both hold that figure;
         primary stems stay the usual ``*_SummaryStats_*`` names. Requires ``separate_laps_pbes_figures=False``.
         Extreme and raw mean stay on their secondary stems. Overlay filter series are skipped for this metric.
         When extreme is primary, ``fig_summary_extreme`` aliases ``fig_summary``. Overlay filter series (S8a–c) use the same metric as their parent export.
@@ -9641,7 +9641,7 @@ class FigureS8:
                 fig_overlay_filter_panels = fig_config_dict.get('overlay_filter_panels', None)
                 fig_enabled_epoch_kinds = fig_config_dict.get('enabled_epoch_kinds', None)
                 fig_enable_main_figures: bool = bool(fig_config_dict.pop('enable_main_figures', enable_main_figures))
-                ## Summary-bar primacy: extreme occupancy (default), session-mean P_Short, session-mean P_opposite, track-identity fraction, confident long-like share, or P_opposite DiD.
+                ## Summary-bar primacy: extreme occupancy (default), session-mean P_Short, session-mean P_opposite, track-identity fraction, confident long-like share, or P_opposite DoD.
                 # Pops summary-only keys before **fig_config_dict is forwarded into FigureS8.main().
                 _summary_cfg: Dict[str, Any] = cls.consume_summary_bar_figure_config(fig_config_dict)
                 fig_summary_bar_primary: str = _summary_cfg['summary_bar_primary']
@@ -10325,12 +10325,12 @@ class FigureS8:
                         if fig_diff_of_diff_plot_kwargs:
                             plot_kwargs.update(fig_diff_of_diff_plot_kwargs)
                         if (group_name is not None) and ('title' not in fig_diff_of_diff_plot_kwargs):
-                            plot_kwargs['title'] = f'P_opposite PBE-Laps gap DiD | {PhoPublicationFigureHelper.publication_animal_display_text(group_name)}'
-                        return PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_did(laps_vs_pbe_session_means, **plot_kwargs)
+                            plot_kwargs['title'] = f'P_opposite PBE-Laps gap DoD | {PhoPublicationFigureHelper.publication_animal_display_text(group_name)}'
+                        return PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_DoD(laps_vs_pbe_session_means, **plot_kwargs)
 
 
                     def _subfn_export_diff_of_diff_summaries() -> None:
-                        """P_opposite PBE-Laps gap DiD for Laps and PBEs. Overlay bar series are skipped."""
+                        """P_opposite PBE-Laps gap DoD for Laps and PBEs. Overlay bar series are skipped."""
                         if (not _captured_base_frames) or ('base_df_dict_dict' not in _captured_base_frames):
                             print(f'WARN: diff_of_diff summary skipped for "{fig_name}" (no captured time-bin frames).')
                             return
@@ -10359,8 +10359,8 @@ class FigureS8:
                                 plot_out = _subfn_plot_diff_of_diff_one(laps_vs_pbe_session_means, group_name=str(tbin_key))
                                 out_dict[str(tbin_key)] = plot_out
                                 _subfn_append_saved_paths(out_dict, plot_out)
-                                did_payload = laps_vs_pbe_session_means['p_opposite_did']
-                                print(f'\tdiff_of_diff {fig_name} tbin={tbin_key}: n_sessions={did_payload.get("n_sessions")}, did={did_payload.get("did")}, p={did_payload.get("p_value")}')
+                                DoD_payload = laps_vs_pbe_session_means['p_opposite_DoD']
+                                print(f'\tdiff_of_diff {fig_name} tbin={tbin_key}: n_sessions={DoD_payload.get("n_sessions")}, DoD={DoD_payload.get("DoD")}, p={DoD_payload.get("p_value")}')
                             ## END for tbin_key in tbin_values...
                         else:
                             try:
@@ -10372,8 +10372,8 @@ class FigureS8:
                             plot_out = _subfn_plot_diff_of_diff_one(laps_vs_pbe_session_means, group_name=None)
                             out_dict['all'] = plot_out
                             _subfn_append_saved_paths(out_dict, plot_out)
-                            did_payload = laps_vs_pbe_session_means['p_opposite_did']
-                            print(f'\tdiff_of_diff {fig_name}: n_sessions={did_payload.get("n_sessions")}, did={did_payload.get("did")}, p={did_payload.get("p_value")}')
+                            DoD_payload = laps_vs_pbe_session_means['p_opposite_DoD']
+                            print(f'\tdiff_of_diff {fig_name}: n_sessions={DoD_payload.get("n_sessions")}, DoD={DoD_payload.get("DoD")}, p={DoD_payload.get("p_value")}')
                         if len(results_by_group) < 1:
                             print(f'WARN: diff_of_diff summary has no plottable groups for "{fig_name}"')
                             return
