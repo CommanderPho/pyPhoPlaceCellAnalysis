@@ -1362,6 +1362,9 @@ def plotly_pre_post_delta_scatter(data_results_df: pd.DataFrame, data_context: O
 
     ## Override y-axis for whole row
     fig.update_yaxes(range=[-0.05, 1.05], autorange=False, fixedrange=True)
+    ## Pre/post histograms: y tick labels were already drawn; add the matching outside tick marks (same style as the hist count x-axes).
+    fig.update_yaxes(ticks='outside', ticklen=5, tickwidth=1, col=1)
+    fig.update_yaxes(ticks='outside', ticklen=5, tickwidth=1, col=3)
 
     if n_facet_rows > 1:
         _facet_row_height_px: int = 180
