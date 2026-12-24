@@ -620,6 +620,60 @@ class BatchSessionCompletionHandler:
                         raise e.exc
 
 
+    @classmethod
+    def _writeback_batch_tbin_override_to_computation_config(cls, curr_active_pipeline, force_recompute_override_computation_kwargs_dict: Optional[Dict]) -> None:
+        """ Write the batch `--tbin` laps/ripple sizes onto stored `computation_config` only after `DirectionalMergedDecoders` already matches those override bins.
+
+        Temporary override recomputes (tbin sweeps, one-off `perform_specific_computation` kwargs) do not use this path and must not overwrite stored bins.
+        Skip writeback when `DirectionalMergedDecoders` is missing or still at another bin, including a loaded global pickle whose results were computed elsewhere.
+        """
+        if not force_recompute_override_computation_kwargs_dict:
+            return
+
+        merged_kwargs = force_recompute_override_computation_kwargs_dict.get('merged_directional_placefields', None)
+        if not merged_kwargs:
+            return
+
+        laps_decoding_time_bin_size = merged_kwargs.get('laps_decoding_time_bin_size', None)
+        ripple_decoding_time_bin_size = merged_kwargs.get('ripple_decoding_time_bin_size', None)
+        if (laps_decoding_time_bin_size is None) and (ripple_decoding_time_bin_size is None):
+            return
+
+        global_computation_results = getattr(curr_active_pipeline, 'global_computation_results', None)
+        if global_computation_results is None:
+            return
+
+        computed_data = getattr(global_computation_results, 'computed_data', None)
+        if computed_data is None:
+            return
+
+        directional_merged_decoders_result = computed_data.get('DirectionalMergedDecoders', None) if hasattr(computed_data, 'get') else getattr(computed_data, 'DirectionalMergedDecoders', None)
+        if directional_merged_decoders_result is None:
+            return
+
+        try:
+            computed_laps_decoding_time_bin_size = directional_merged_decoders_result.laps_decoding_time_bin_size
+            computed_ripple_decoding_time_bin_size = directional_merged_decoders_result.ripple_decoding_time_bin_size
+        except Exception:
+            return
+
+        if (laps_decoding_time_bin_size is not None) and ((computed_laps_decoding_time_bin_size is None) or (float(computed_laps_decoding_time_bin_size) != float(laps_decoding_time_bin_size))):
+            return
+        if (ripple_decoding_time_bin_size is not None) and ((computed_ripple_decoding_time_bin_size is None) or (float(computed_ripple_decoding_time_bin_size) != float(ripple_decoding_time_bin_size))):
+            return
+
+        computation_config = getattr(global_computation_results, 'computation_config', None)
+        merged_params = getattr(computation_config, 'merged_directional_placefields', None) if computation_config is not None else None
+        if merged_params is None:
+            return
+
+        if laps_decoding_time_bin_size is not None:
+            merged_params.laps_decoding_time_bin_size = float(laps_decoding_time_bin_size)
+        if ripple_decoding_time_bin_size is not None:
+            merged_params.ripple_decoding_time_bin_size = float(ripple_decoding_time_bin_size)
+        print(f'wrote batch tbin override onto computation_config.merged_directional_placefields after matching DirectionalMergedDecoders: laps_decoding_time_bin_size={merged_params.laps_decoding_time_bin_size}, ripple_decoding_time_bin_size={merged_params.ripple_decoding_time_bin_size}')
+
+
     def try_compute_global_computations_if_needed(self, curr_active_pipeline, curr_session_context):
         """ tries to load/compute the global computations if needed depending on the self.global_computations_options specifications.
 
@@ -673,7 +727,7 @@ class BatchSessionCompletionHandler:
             print('global_computation_results.computation_config is None! Making new one!')
             curr_active_pipeline.global_computation_results.computation_config = ComputationKWargParameters.init_from_pipeline(curr_active_pipeline=curr_active_pipeline)
             print(f'\tdone. Pipeline needs resave!')
-        
+
         if self.global_computations_options.should_save == SavingOptions.ALWAYS:
             assert self.global_computations_options.should_compute, f"currently  SavingOptions.ALWAYS requires that self.global_computations_options.should_compute == True also but this is not the case!"
 
@@ -710,11 +764,15 @@ class BatchSessionCompletionHandler:
                                                                         force_recompute=self.force_global_recompute, force_recompute_override_computations_includelist=force_recompute_override_computations_includelist,
                                                                         computation_kwargs_dict=force_recompute_override_computation_kwargs_dict, debug_print=False)
                     #TODO 2023-07-11 19:20: - [ ] We want to save the global results if they are computed, but we don't want them to be needlessly written to disk even when they aren't changed.
-                    return newly_computed_values # return the list of newly computed values
+                ## Batch `--tbin` is the canonical compute for this run: persist those bins onto stored config only after DirectionalMergedDecoders matches the override.
+                self._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
+                return newly_computed_values # return the list of newly computed values
 
             except Exception as e:
                 ## TODO: catch/log saving error and indicate that it isn't saved.
                 exception_info = sys.exc_info()
+                ## Later failures (e.g. spatial_subsequence_extraction) still write back if merged_directional_placefields already succeeded at the override bins.
+                self._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
                 e = CapturedException(e, exception_info)
                 print(f'ERROR perform `batch_extended_computations` or saving GLOBAL COMPUTATION RESULTS for pipeline of curr_session_context: "{curr_session_context}". error: {e}')
                 if self.fail_on_exception:
