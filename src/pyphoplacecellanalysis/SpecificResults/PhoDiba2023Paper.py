@@ -5303,13 +5303,14 @@ class PrePostDeltaDistributionComparison:
             'post_pbe_minus_laps':        PBEs post - Laps post. Do PBEs keep more Long-like content than running?
             'pbe_pre_minus_post':         PBEs pre - PBEs post.  Did the PBEs change at delta at all?
             'laps_drop_minus_pbe_drop':   (Laps pre - post) - (PBEs pre - post). Did PBEs change less than Laps?
-            'laps_pre_minus_post':        Laps pre - Laps post. Reference only, not in the Holm family.
+            'laps_pre_minus_post':        Laps pre - Laps post. Reference only, not in the `p_value_holm` family.
         The first two carry the "PBEs retain Long-like content" claim together. 'laps_drop_minus_pbe_drop' cannot carry it
         alone, because PBEs that never changed at delta would also give a large positive value.
 
         Inference is a two-sided session-level sign-flip test (sessions treated as exchangeable; within-animal dependence
         ignored), exact when `n_sessions <= 20` and `2**n_sessions <= n_permutations`, otherwise Monte Carlo.
-        `p_value_holm` corrects over the first three contrasts. Intervals are 95% percentile bootstraps over sessions.
+        `p_value_holm` corrects over the first three contrasts, and `p_value_holm_plotted` over the three that
+        `plot_confident_long_like_share` draws as brackets (all but 'laps_drop_minus_pbe_drop'). Intervals are 95% percentile bootstraps over sessions.
 
         Usage:
             from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PrePostDeltaDistributionComparison
@@ -5404,15 +5405,21 @@ class PrePostDeltaDistributionComparison:
             session_summary[a_name] = effects
             p_value, method = _subfn_sign_flip_p(effects)
             ci_low, ci_high = _subfn_bootstrap_ci(effects)
-            contrasts[a_name] = {'mean_difference': float(effects.mean()), 'ci_low': ci_low, 'ci_high': ci_high, 'n_sessions_positive': int(np.sum(effects > 0)), 'n_sessions': n_sessions, 'p_value': p_value, 'p_value_holm': None, 'method': method}
+            contrasts[a_name] = {'mean_difference': float(effects.mean()), 'ci_low': ci_low, 'ci_high': ci_high, 'n_sessions_positive': int(np.sum(effects > 0)), 'n_sessions': n_sessions, 'p_value': p_value, 'p_value_holm': None, 'p_value_holm_plotted': None, 'method': method}
         ## END for a_name, effects in effects_dict.items()...
 
-        holm_names = sorted(['post_pbe_minus_laps', 'pbe_pre_minus_post', 'laps_drop_minus_pbe_drop'], key=lambda a_name: contrasts[a_name]['p_value'])
-        running_max: float = 0.0
-        for i, a_name in enumerate(holm_names):
-            running_max = max(running_max, min(1.0, contrasts[a_name]['p_value'] * (len(holm_names) - i)))
-            contrasts[a_name]['p_value_holm'] = running_max
-        ## END for i, a_name in enumerate(holm_names)...
+        holm_families = {
+            'p_value_holm': ['post_pbe_minus_laps', 'pbe_pre_minus_post', 'laps_drop_minus_pbe_drop'], # planned contrasts
+            'p_value_holm_plotted': ['laps_pre_minus_post', 'pbe_pre_minus_post', 'post_pbe_minus_laps'], # the brackets of `plot_confident_long_like_share`
+        }
+        for a_holm_key, a_family in holm_families.items():
+            holm_names = sorted(a_family, key=lambda a_name: contrasts[a_name]['p_value'])
+            running_max: float = 0.0
+            for i, a_name in enumerate(holm_names):
+                running_max = max(running_max, min(1.0, contrasts[a_name]['p_value'] * (len(holm_names) - i)))
+                contrasts[a_name][a_holm_key] = running_max
+            ## END for i, a_name in enumerate(holm_names)...
+        ## END for a_holm_key, a_family in holm_families.items()...
 
         return {
             'comparison': 'Long-like share of confident time bins: Laps vs PBEs, pre-delta vs post-delta',
@@ -5433,7 +5440,7 @@ class PrePostDeltaDistributionComparison:
     @classmethod
     def plot_confident_long_like_share(cls, long_like_share_result: Dict[str, Any], ax=None, figsize: Optional[Tuple[float, float]] = None,
                                        long_color: str = '#A9C6E6', short_color: str = '#F3BFB3', session_color: str = '#333333',
-                                       animal_marker_mapping: Optional[Dict[str, str]] = None, animal_legend_labels: Optional[Dict[str, str]] = None, show_exact_p: bool = True, use_holm_p: bool = False,
+                                       animal_marker_mapping: Optional[Dict[str, str]] = None, animal_legend_labels: Optional[Dict[str, str]] = None, show_exact_p: bool = True, use_holm_p: bool = True,
                                        window_title: str = 'Laps vs PBEs: Long-like share of confident time bins', title: Optional[str] = 'Long-like share of confident time bins', ylabel: str = 'Share of confident time bins (%)',
                                        separate_laps_pbes_figures: bool = False, prepare_for_publication: bool = True, export_legend_separately: bool = False, show_animal_legend: bool = True,
                                        save_figure: bool = False, export_folder: Optional[Path] = None, fig_file_name: str = 'figure4_confident_long_like_share', laps_fig_file_name: Optional[str] = None, pbe_fig_file_name: Optional[str] = None, fignum=None,
@@ -5443,7 +5450,7 @@ class PrePostDeltaDistributionComparison:
         Black line and error bar: mean over sessions and its 95% bootstrap interval. Markers: sessions, joined within Laps
         and within PBEs. Brackets: Laps pre vs post, PBEs pre vs post, and Laps post vs PBEs post, as p values or, with
         `show_exact_p=False`, as the asterisks of `add_significance_bars`.
-        `use_holm_p=True` shows the Holm-corrected p values; the Laps pre vs post bracket has none and stays uncorrected.
+        P values are Holm-corrected over these three comparisons (`p_value_holm_plotted`); pass `use_holm_p=False` for the uncorrected ones.
 
         Pass `separate_laps_pbes_figures=True` for two figures (Laps pre/post, PBE pre/post) instead of one 4-bar panel.
         Split panels keep the stacked Long-like/Short-like bars and drop the cross-panel Laps-post vs PBEs-post bracket.
@@ -5588,9 +5595,7 @@ class PrePostDeltaDistributionComparison:
             ## END for _, row in session_summary.iterrows()...
 
             for a_contrast, x1, x2, y in contrast_specs:
-                p_value = contrasts[a_contrast]['p_value']
-                if use_holm_p and (contrasts[a_contrast]['p_value_holm'] is not None):
-                    p_value = contrasts[a_contrast]['p_value_holm']
+                p_value = contrasts[a_contrast]['p_value_holm_plotted' if use_holm_p else 'p_value']
                 _out_ann = add_significance_bars(ax, p_value, x1=x1, x2=x2, y=y, y_offset=1.5, text_additional_y_offset=1.0, ns_fontsize=font_sizes['inset'], sig_fontsize=(font_sizes['inset'] if show_exact_p else font_sizes['tick']))
                 _out_ann['bar'][0].set_linewidth(0.8)
                 if show_exact_p:
