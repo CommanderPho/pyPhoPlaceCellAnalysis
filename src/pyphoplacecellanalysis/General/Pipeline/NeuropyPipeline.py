@@ -1290,7 +1290,7 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
         epochs_source: str = active_replay_epoch_parameters.get('epochs_source', 'normal_computed')
 
         extra_suffix_parts = getattr(self, '_export_filename_extra_suffix_parts', None) or [] # e.g. ['variant_trackBodyPeakOnly'] -- set transiently (e.g. by batch completion handlers) to disambiguate variant outputs
-        laps_decoding_time_bin_size, ripple_decoding_time_bin_size = try_get_decoding_time_bin_sizes_from_parameters(all_params_dict=all_params_dict)
+        laps_decoding_time_bin_size, ripple_decoding_time_bin_size = try_get_decoding_time_bin_sizes_from_parameters(all_params_dict=all_params_dict, computation_config=getattr(getattr(self, 'global_computation_results', None), 'computation_config', None))
         custom_save_filepaths_dict, custom_suffix = save_custom_parameters_pipeline(self, epochs_source=epochs_source, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, 
                                                                 saving_mode=saving_mode, enable_save_pipeline_pkl=enable_save_pipeline_pkl, enable_save_global_computations_pkl=enable_save_global_computations_pkl, enable_save_h5=enable_save_h5, extra_suffix_parts=extra_suffix_parts, laps_decoding_time_bin_size=laps_decoding_time_bin_size, ripple_decoding_time_bin_size=ripple_decoding_time_bin_size)
         return custom_save_filepaths_dict, custom_suffix

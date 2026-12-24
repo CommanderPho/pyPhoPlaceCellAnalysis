@@ -621,57 +621,64 @@ class BatchSessionCompletionHandler:
 
 
     @classmethod
-    def _writeback_batch_tbin_override_to_computation_config(cls, curr_active_pipeline, force_recompute_override_computation_kwargs_dict: Optional[Dict]) -> None:
+    def _writeback_batch_tbin_override_to_computation_config(cls, curr_active_pipeline, force_recompute_override_computation_kwargs_dict: Optional[Dict]) -> bool:
         """ Write the batch `--tbin` laps/ripple sizes onto stored `computation_config` only after `DirectionalMergedDecoders` already matches those override bins.
 
         Temporary override recomputes (tbin sweeps, one-off `perform_specific_computation` kwargs) do not use this path and must not overwrite stored bins.
         Skip writeback when `DirectionalMergedDecoders` is missing or still at another bin, including a loaded global pickle whose results were computed elsewhere.
         """
         if not force_recompute_override_computation_kwargs_dict:
-            return
+            return False
 
         merged_kwargs = force_recompute_override_computation_kwargs_dict.get('merged_directional_placefields', None)
         if not merged_kwargs:
-            return
+            return False
 
         laps_decoding_time_bin_size = merged_kwargs.get('laps_decoding_time_bin_size', None)
         ripple_decoding_time_bin_size = merged_kwargs.get('ripple_decoding_time_bin_size', None)
         if (laps_decoding_time_bin_size is None) and (ripple_decoding_time_bin_size is None):
-            return
+            return False
 
         global_computation_results = getattr(curr_active_pipeline, 'global_computation_results', None)
         if global_computation_results is None:
-            return
+            return False
 
         computed_data = getattr(global_computation_results, 'computed_data', None)
         if computed_data is None:
-            return
+            return False
 
         directional_merged_decoders_result = computed_data.get('DirectionalMergedDecoders', None) if hasattr(computed_data, 'get') else getattr(computed_data, 'DirectionalMergedDecoders', None)
         if directional_merged_decoders_result is None:
-            return
+            return False
 
         try:
             computed_laps_decoding_time_bin_size = directional_merged_decoders_result.laps_decoding_time_bin_size
             computed_ripple_decoding_time_bin_size = directional_merged_decoders_result.ripple_decoding_time_bin_size
         except Exception:
-            return
+            return False
 
         if (laps_decoding_time_bin_size is not None) and ((computed_laps_decoding_time_bin_size is None) or (float(computed_laps_decoding_time_bin_size) != float(laps_decoding_time_bin_size))):
-            return
+            return False
         if (ripple_decoding_time_bin_size is not None) and ((computed_ripple_decoding_time_bin_size is None) or (float(computed_ripple_decoding_time_bin_size) != float(ripple_decoding_time_bin_size))):
-            return
+            return False
 
         computation_config = getattr(global_computation_results, 'computation_config', None)
         merged_params = getattr(computation_config, 'merged_directional_placefields', None) if computation_config is not None else None
         if merged_params is None:
-            return
+            return False
 
-        if laps_decoding_time_bin_size is not None:
+        did_change: bool = False
+        stored_laps_decoding_time_bin_size = getattr(merged_params, 'laps_decoding_time_bin_size', None)
+        stored_ripple_decoding_time_bin_size = getattr(merged_params, 'ripple_decoding_time_bin_size', None)
+        if (laps_decoding_time_bin_size is not None) and ((stored_laps_decoding_time_bin_size is None) or (float(stored_laps_decoding_time_bin_size) != float(laps_decoding_time_bin_size))):
             merged_params.laps_decoding_time_bin_size = float(laps_decoding_time_bin_size)
-        if ripple_decoding_time_bin_size is not None:
+            did_change = True
+        if (ripple_decoding_time_bin_size is not None) and ((stored_ripple_decoding_time_bin_size is None) or (float(stored_ripple_decoding_time_bin_size) != float(ripple_decoding_time_bin_size))):
             merged_params.ripple_decoding_time_bin_size = float(ripple_decoding_time_bin_size)
-        print(f'wrote batch tbin override onto computation_config.merged_directional_placefields after matching DirectionalMergedDecoders: laps_decoding_time_bin_size={merged_params.laps_decoding_time_bin_size}, ripple_decoding_time_bin_size={merged_params.ripple_decoding_time_bin_size}')
+            did_change = True
+        if did_change:
+            print(f'wrote batch tbin override onto computation_config.merged_directional_placefields after matching DirectionalMergedDecoders: laps_decoding_time_bin_size={merged_params.laps_decoding_time_bin_size}, ripple_decoding_time_bin_size={merged_params.ripple_decoding_time_bin_size}')
+        return did_change
 
 
     @classmethod
@@ -747,8 +754,7 @@ class BatchSessionCompletionHandler:
         Temporary override recomputes (tbin sweeps, one-off `perform_specific_computation` kwargs) do not use this path.
         A later failure still writes any group whose own result already matches. Run-control flags are not written.
         """
-        did_change: bool = False
-        cls._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, force_recompute_override_computation_kwargs_dict)
+        did_change: bool = bool(cls._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, force_recompute_override_computation_kwargs_dict))
         if not force_recompute_override_computation_kwargs_dict:
             return did_change
 
@@ -948,6 +954,10 @@ class BatchSessionCompletionHandler:
             curr_active_pipeline.global_computation_results.computation_config = ComputationKWargParameters.init_from_pipeline(curr_active_pipeline=curr_active_pipeline)
             print(f'\tdone. Pipeline needs resave!')
 
+        ## Loaded results that already match the override can repair stale stored bins before later filename generation. A mismatched loaded result is left unchanged so compute/skip checks still see the old stored bins.
+        if self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict):
+            newly_computed_values.append(('computation_config_writeback', 'global'))
+
         if self.global_computations_options.should_save == SavingOptions.ALWAYS:
             assert self.global_computations_options.should_compute, f"currently  SavingOptions.ALWAYS requires that self.global_computations_options.should_compute == True also but this is not the case!"
 
@@ -985,14 +995,16 @@ class BatchSessionCompletionHandler:
                                                                         computation_kwargs_dict=force_recompute_override_computation_kwargs_dict, debug_print=False)
                     #TODO 2023-07-11 19:20: - [ ] We want to save the global results if they are computed, but we don't want them to be needlessly written to disk even when they aren't changed.
                 ## Canonical batch overrides are persisted onto stored config only after each group's live result already matches.
-                self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
+                if self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict):
+                    newly_computed_values.append(('computation_config_writeback', 'global'))
                 return newly_computed_values # return the list of newly computed values
 
             except Exception as e:
                 ## TODO: catch/log saving error and indicate that it isn't saved.
                 exception_info = sys.exc_info()
                 ## Later failures (e.g. spatial_subsequence_extraction) still write back any group whose own result already matches the override.
-                self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
+                if self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict):
+                    newly_computed_values.append(('computation_config_writeback', 'global'))
                 e = CapturedException(e, exception_info)
                 print(f'ERROR perform `batch_extended_computations` or saving GLOBAL COMPUTATION RESULTS for pipeline of curr_session_context: "{curr_session_context}". error: {e}')
                 if self.fail_on_exception:
@@ -1258,8 +1270,11 @@ class BatchSessionCompletionHandler:
         did_completion_writeback: bool = False
         ran_completion_fn_names = [a_fn.__name__ for a_fn in self.completion_functions]
         if 'compute_and_export_pbe_flickering_completion_function' in ran_completion_fn_names:
-            flickering_kwargs = dict(decoding_time_bin_size=0.025, conf_thresh=0.65, strict_conf_thresh=0.75, min_num_unique_active_neurons_per_time_bin=2, min_num_spikes_per_bin=1, min_valid_bins=4, num_within_shuffles=500, num_pool_shuffles=500, num_neuron_id_shuffles=0, include_laps_control=True)
-            flickering_kwargs.update(dict((self.override_user_completion_function_kwargs_dict or {}).get('compute_and_export_pbe_flickering_completion_function', {}) or {}))
+            flickering_kwargs = dict((self.override_user_completion_function_kwargs_dict or {}).get('compute_and_export_pbe_flickering_completion_function', {}) or {})
+            if flickering_kwargs.get('decoding_time_bin_size', None) is None:
+                directional_merged_decoders_result = self._get_pipeline_computed_data_item(curr_active_pipeline, 'DirectionalMergedDecoders')
+                if directional_merged_decoders_result is not None:
+                    flickering_kwargs['decoding_time_bin_size'] = getattr(directional_merged_decoders_result, 'ripple_decoding_time_bin_size', None)
             if self._writeback_pbe_flickering_overrides_to_computation_config(curr_active_pipeline, flickering_kwargs):
                 did_completion_writeback = True
         ## END if 'compute_and_export_pbe_flickering_completion_function' in ran_completion_fn_names...
@@ -1267,8 +1282,11 @@ class BatchSessionCompletionHandler:
             train_test_callback_outputs = (across_session_results_extended_dict or {}).get('compute_and_export_kdiba_train_test_position_error_completion_function', None)
             train_test_completion_failed: bool = isinstance(train_test_callback_outputs, dict) and (train_test_callback_outputs.get('error', None) is not None)
             if not train_test_completion_failed:
-                train_test_completion_kwargs = dict(active_laps_decoding_time_bin_size=0.025, min_num_spikes_per_bin_to_be_considered_active=1, min_num_unique_active_neurons_per_time_bin=1)
-                train_test_completion_kwargs.update(dict((self.override_user_completion_function_kwargs_dict or {}).get('compute_and_export_kdiba_train_test_position_error_completion_function', {}) or {}))
+                train_test_completion_kwargs = dict((self.override_user_completion_function_kwargs_dict or {}).get('compute_and_export_kdiba_train_test_position_error_completion_function', {}) or {})
+                if train_test_completion_kwargs.get('active_laps_decoding_time_bin_size', None) is None:
+                    directional_merged_decoders_result = self._get_pipeline_computed_data_item(curr_active_pipeline, 'DirectionalMergedDecoders')
+                    if directional_merged_decoders_result is not None:
+                        train_test_completion_kwargs['active_laps_decoding_time_bin_size'] = getattr(directional_merged_decoders_result, 'laps_decoding_time_bin_size', None)
                 train_test_writeback_kwargs = dict(train_test_completion_kwargs.get('train_test_split_computation_kwargs', None) or {})
                 if train_test_completion_kwargs.get('active_laps_decoding_time_bin_size', None) is not None:
                     train_test_writeback_kwargs['laps_decoding_time_bin_size'] = train_test_completion_kwargs.get('active_laps_decoding_time_bin_size')
