@@ -674,6 +674,226 @@ class BatchSessionCompletionHandler:
         print(f'wrote batch tbin override onto computation_config.merged_directional_placefields after matching DirectionalMergedDecoders: laps_decoding_time_bin_size={merged_params.laps_decoding_time_bin_size}, ripple_decoding_time_bin_size={merged_params.ripple_decoding_time_bin_size}')
 
 
+    @classmethod
+    def _get_pipeline_computed_data_item(cls, curr_active_pipeline, computed_data_key: str):
+        """ Return `global_computation_results.computed_data[computed_data_key]` when present. """
+        global_computation_results = getattr(curr_active_pipeline, 'global_computation_results', None)
+        if global_computation_results is None:
+            return None
+
+        computed_data = getattr(global_computation_results, 'computed_data', None)
+        if computed_data is None:
+            return None
+
+        if hasattr(computed_data, 'get'):
+            return computed_data.get(computed_data_key, None)
+        return getattr(computed_data, computed_data_key, None)
+
+
+    @classmethod
+    def _values_match_for_writeback(cls, computed_value, override_value) -> bool:
+        """ Compare a live result value with a batch override value for post-match writeback. """
+        if (computed_value is None) or (override_value is None):
+            return False
+        if isinstance(override_value, (list, tuple)) or isinstance(computed_value, (list, tuple)):
+            try:
+                return list(computed_value) == list(override_value)
+            except Exception:
+                return False
+        if isinstance(override_value, bool) or isinstance(computed_value, bool):
+            return bool(computed_value) == bool(override_value)
+        try:
+            return float(computed_value) == float(override_value)
+        except (TypeError, ValueError):
+            return computed_value == override_value
+
+
+    @classmethod
+    def _write_matching_override_fields_onto_params(cls, stored_params, override_kwargs: Optional[Dict], field_names: List[str], float_field_names: Optional[List[str]] = None, bool_field_names: Optional[List[str]] = None, int_field_names: Optional[List[str]] = None) -> bool:
+        """ Copy present override fields onto a stored `computation_config` parameter object. Returns True if any stored value changed. """
+        if (stored_params is None) or (not override_kwargs):
+            return False
+
+        float_field_names = float_field_names or []
+        bool_field_names = bool_field_names or []
+        int_field_names = int_field_names or []
+        did_change: bool = False
+        for field_name in field_names:
+            if field_name not in override_kwargs:
+                continue
+            override_value = override_kwargs.get(field_name, None)
+            if override_value is None:
+                continue
+            if field_name in float_field_names:
+                override_value = float(override_value)
+            elif field_name in bool_field_names:
+                override_value = bool(override_value)
+            elif field_name in int_field_names:
+                override_value = int(override_value)
+            elif isinstance(override_value, list):
+                override_value = list(override_value)
+            if getattr(stored_params, field_name, None) != override_value:
+                setattr(stored_params, field_name, override_value)
+                did_change = True
+        ## END for field_name in field_names...
+
+        return did_change
+
+
+    @classmethod
+    def _writeback_batch_overrides_to_computation_config(cls, curr_active_pipeline, force_recompute_override_computation_kwargs_dict: Optional[Dict]) -> bool:
+        """ Write canonical batch override fields onto stored `computation_config` only after each group's live result already matches.
+
+        Temporary override recomputes (tbin sweeps, one-off `perform_specific_computation` kwargs) do not use this path.
+        A later failure still writes any group whose own result already matches. Run-control flags are not written.
+        """
+        did_change: bool = False
+        cls._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, force_recompute_override_computation_kwargs_dict)
+        if not force_recompute_override_computation_kwargs_dict:
+            return did_change
+
+        computation_config = getattr(getattr(curr_active_pipeline, 'global_computation_results', None), 'computation_config', None)
+        if computation_config is None:
+            return did_change
+
+        non_pbe_kwargs = force_recompute_override_computation_kwargs_dict.get('non_PBE_epochs_results', None) or force_recompute_override_computation_kwargs_dict.get('non_pbe_epochs_results', None)
+        if non_pbe_kwargs:
+            epoch_computations_result = cls._get_pipeline_computed_data_item(curr_active_pipeline, 'EpochComputations')
+            non_pbe_result_matches: bool = epoch_computations_result is not None
+            if non_pbe_result_matches and (non_pbe_kwargs.get('epochs_decoding_time_bin_size', None) is not None):
+                non_pbe_result_matches = cls._values_match_for_writeback(getattr(epoch_computations_result, 'epochs_decoding_time_bin_size', None), non_pbe_kwargs.get('epochs_decoding_time_bin_size'))
+            if non_pbe_result_matches and (non_pbe_kwargs.get('training_data_portion', None) is not None):
+                non_pbe_result_matches = cls._values_match_for_writeback(getattr(epoch_computations_result, 'training_data_portion', None), non_pbe_kwargs.get('training_data_portion'))
+            if non_pbe_result_matches and (non_pbe_kwargs.get('frame_divide_bin_size', None) is not None):
+                non_pbe_result_matches = cls._values_match_for_writeback(getattr(epoch_computations_result, 'frame_divide_bin_size', None), non_pbe_kwargs.get('frame_divide_bin_size'))
+            if non_pbe_result_matches and (non_pbe_kwargs.get('compute_1D', None) is True) and (getattr(epoch_computations_result, 'results1D', None) is None):
+                non_pbe_result_matches = False
+            if non_pbe_result_matches:
+                if cls._write_matching_override_fields_onto_params(getattr(computation_config, 'non_pbe_epochs_results', None), non_pbe_kwargs, field_names=['epochs_decoding_time_bin_size', 'training_data_portion', 'frame_divide_bin_size', 'compute_1D', 'compute_2D', 'skip_training_test_split'], float_field_names=['epochs_decoding_time_bin_size', 'training_data_portion', 'frame_divide_bin_size'], bool_field_names=['compute_1D', 'compute_2D', 'skip_training_test_split']):
+                    did_change = True
+                    print(f'wrote batch override onto computation_config.non_pbe_epochs_results after matching EpochComputations')
+            ## END if non_pbe_result_matches...
+        ## END if non_pbe_kwargs...
+
+        rank_order_kwargs = force_recompute_override_computation_kwargs_dict.get('rank_order_shuffle_analysis', None)
+        if rank_order_kwargs:
+            rank_order_result = cls._get_pipeline_computed_data_item(curr_active_pipeline, 'RankOrder')
+            rank_order_result_matches: bool = rank_order_result is not None
+            if rank_order_result_matches and (rank_order_kwargs.get('minimum_inclusion_fr_Hz', None) is not None):
+                rank_order_result_matches = cls._values_match_for_writeback(getattr(rank_order_result, 'minimum_inclusion_fr_Hz', None), rank_order_kwargs.get('minimum_inclusion_fr_Hz'))
+            if rank_order_result_matches and (rank_order_kwargs.get('included_qclu_values', None) is not None):
+                rank_order_result_matches = cls._values_match_for_writeback(getattr(rank_order_result, 'included_qclu_values', None), rank_order_kwargs.get('included_qclu_values'))
+            if rank_order_result_matches and (rank_order_kwargs.get('skip_laps', None) is False):
+                rank_order_result_matches = (getattr(rank_order_result, 'LR_laps', None) is not None) or (getattr(rank_order_result, 'laps_most_likely_result_tuple', None) is not None)
+            if rank_order_result_matches:
+                if cls._write_matching_override_fields_onto_params(getattr(computation_config, 'rank_order_shuffle_analysis', None), rank_order_kwargs, field_names=['num_shuffles', 'minimum_inclusion_fr_Hz', 'included_qclu_values', 'skip_laps'], float_field_names=['minimum_inclusion_fr_Hz'], bool_field_names=['skip_laps'], int_field_names=['num_shuffles']):
+                    did_change = True
+                    print(f'wrote batch override onto computation_config.rank_order_shuffle_analysis after matching RankOrder')
+            ## END if rank_order_result_matches...
+        ## END if rank_order_kwargs...
+
+        epoch_score_kwargs = force_recompute_override_computation_kwargs_dict.get('epoch_score_shuffle_analysis', None) or force_recompute_override_computation_kwargs_dict.get('wcorr_shuffle_analysis', None)
+        if epoch_score_kwargs:
+            sequence_based_result = cls._get_pipeline_computed_data_item(curr_active_pipeline, 'SequenceBased')
+            wcorr_ripple_shuffle = getattr(sequence_based_result, 'wcorr_ripple_shuffle', None) if sequence_based_result is not None else None
+            epoch_score_result_matches: bool = wcorr_ripple_shuffle is not None
+            if epoch_score_result_matches and (epoch_score_kwargs.get('num_shuffles', None) is not None):
+                epoch_score_result_matches = int(getattr(wcorr_ripple_shuffle, 'n_completed_shuffles', 0) or 0) >= int(epoch_score_kwargs.get('num_shuffles'))
+            if epoch_score_result_matches and (epoch_score_kwargs.get('enable_heuristic_shuffle_scoring', None) is not None):
+                epoch_score_result_matches = cls._values_match_for_writeback(getattr(wcorr_ripple_shuffle, 'enable_heuristic_shuffle_scoring', None), epoch_score_kwargs.get('enable_heuristic_shuffle_scoring'))
+            if epoch_score_result_matches and (epoch_score_kwargs.get('enable_radon_shuffle_scoring', None) is not None):
+                epoch_score_result_matches = cls._values_match_for_writeback(getattr(wcorr_ripple_shuffle, 'enable_radon_shuffle_scoring', None), epoch_score_kwargs.get('enable_radon_shuffle_scoring'))
+            if epoch_score_result_matches:
+                if cls._write_matching_override_fields_onto_params(getattr(computation_config, 'wcorr_shuffle_analysis', None), epoch_score_kwargs, field_names=['num_shuffles', 'enable_heuristic_shuffle_scoring', 'enable_radon_shuffle_scoring'], bool_field_names=['enable_heuristic_shuffle_scoring', 'enable_radon_shuffle_scoring'], int_field_names=['num_shuffles']):
+                    did_change = True
+                    print(f'wrote batch override onto computation_config.wcorr_shuffle_analysis after matching SequenceBased epoch-score shuffles')
+            ## END if epoch_score_result_matches...
+        ## END if epoch_score_kwargs...
+
+        evaluate_epochs_kwargs = force_recompute_override_computation_kwargs_dict.get('directional_decoders_evaluate_epochs', None)
+        if evaluate_epochs_kwargs:
+            evaluate_epochs_result = cls._get_pipeline_computed_data_item(curr_active_pipeline, 'DirectionalDecodersEpochsEvaluations')
+            evaluate_epochs_result_matches: bool = evaluate_epochs_result is not None
+            if evaluate_epochs_result_matches and (evaluate_epochs_kwargs.get('should_skip_radon_transform', None) is False):
+                laps_radon_dict = getattr(evaluate_epochs_result, 'decoder_laps_radon_transform_df_dict', None)
+                ripple_radon_dict = getattr(evaluate_epochs_result, 'decoder_ripple_radon_transform_df_dict', None)
+                evaluate_epochs_result_matches = (laps_radon_dict is not None) and (ripple_radon_dict is not None) and (len(laps_radon_dict) > 0) and (len(ripple_radon_dict) > 0)
+            if evaluate_epochs_result_matches:
+                if cls._write_matching_override_fields_onto_params(getattr(computation_config, 'directional_decoders_evaluate_epochs', None), evaluate_epochs_kwargs, field_names=['should_skip_radon_transform'], bool_field_names=['should_skip_radon_transform']):
+                    did_change = True
+                    print(f'wrote batch override onto computation_config.directional_decoders_evaluate_epochs after matching DirectionalDecodersEpochsEvaluations')
+            ## END if evaluate_epochs_result_matches...
+        ## END if evaluate_epochs_kwargs...
+
+        train_test_kwargs = force_recompute_override_computation_kwargs_dict.get('directional_train_test_split', None)
+        if train_test_kwargs:
+            if cls._writeback_train_test_split_overrides_to_computation_config(curr_active_pipeline, train_test_kwargs):
+                did_change = True
+        ## END if train_test_kwargs...
+
+        return did_change
+
+
+    @classmethod
+    def _writeback_train_test_split_overrides_to_computation_config(cls, curr_active_pipeline, train_test_kwargs: Optional[Dict]) -> bool:
+        """ Write stored `directional_train_test_split` fields only after live `TrainTestSplit` matches the override. """
+        if not train_test_kwargs:
+            return False
+
+        train_test_result = cls._get_pipeline_computed_data_item(curr_active_pipeline, 'TrainTestSplit')
+        if train_test_result is None:
+            return False
+
+        train_test_result_matches: bool = True
+        if train_test_kwargs.get('laps_decoding_time_bin_size', None) is not None:
+            train_test_result_matches = cls._values_match_for_writeback(getattr(train_test_result, 'laps_decoding_time_bin_size', None), train_test_kwargs.get('laps_decoding_time_bin_size'))
+        if train_test_result_matches and (train_test_kwargs.get('should_filter_inactive_bins_before_split', None) is not None) and (getattr(train_test_result, 'should_filter_inactive_bins_before_split', None) is not None):
+            train_test_result_matches = cls._values_match_for_writeback(getattr(train_test_result, 'should_filter_inactive_bins_before_split', None), train_test_kwargs.get('should_filter_inactive_bins_before_split'))
+        if train_test_result_matches and (train_test_kwargs.get('min_num_spikes_per_bin_to_be_considered_active', None) is not None) and (getattr(train_test_result, 'min_num_spikes_per_bin_to_be_considered_active', None) is not None):
+            train_test_result_matches = cls._values_match_for_writeback(getattr(train_test_result, 'min_num_spikes_per_bin_to_be_considered_active', None), train_test_kwargs.get('min_num_spikes_per_bin_to_be_considered_active'))
+        if train_test_result_matches and (train_test_kwargs.get('min_num_unique_active_neurons_per_time_bin', None) is not None) and (getattr(train_test_result, 'min_num_unique_active_neurons_per_time_bin', None) is not None):
+            train_test_result_matches = cls._values_match_for_writeback(getattr(train_test_result, 'min_num_unique_active_neurons_per_time_bin', None), train_test_kwargs.get('min_num_unique_active_neurons_per_time_bin'))
+        if train_test_result_matches and (train_test_kwargs.get('training_data_portion', None) is not None) and (getattr(train_test_result, 'training_data_portion', None) is not None):
+            train_test_result_matches = cls._values_match_for_writeback(getattr(train_test_result, 'training_data_portion', None), train_test_kwargs.get('training_data_portion'))
+        if train_test_result_matches and (train_test_kwargs.get('train_test_full_lap', None) is not None) and (getattr(train_test_result, 'train_test_full_lap', None) is not None):
+            train_test_result_matches = cls._values_match_for_writeback(getattr(train_test_result, 'train_test_full_lap', None), train_test_kwargs.get('train_test_full_lap'))
+        if not train_test_result_matches:
+            return False
+
+        computation_config = getattr(getattr(curr_active_pipeline, 'global_computation_results', None), 'computation_config', None)
+        did_change: bool = cls._write_matching_override_fields_onto_params(getattr(computation_config, 'directional_train_test_split', None) if computation_config is not None else None, train_test_kwargs, field_names=['laps_decoding_time_bin_size', 'should_filter_inactive_bins_before_split', 'min_num_spikes_per_bin_to_be_considered_active', 'min_num_unique_active_neurons_per_time_bin', 'training_data_portion', 'train_test_full_lap'], float_field_names=['laps_decoding_time_bin_size', 'training_data_portion'], bool_field_names=['should_filter_inactive_bins_before_split', 'train_test_full_lap'], int_field_names=['min_num_spikes_per_bin_to_be_considered_active', 'min_num_unique_active_neurons_per_time_bin'])
+        if did_change:
+            print(f'wrote batch override onto computation_config.directional_train_test_split after matching TrainTestSplit')
+        return did_change
+
+
+    @classmethod
+    def _writeback_pbe_flickering_overrides_to_computation_config(cls, curr_active_pipeline, flickering_kwargs: Optional[Dict]) -> bool:
+        """ Write stored `pbe_flickering_analysis` fields only after live `PBEFlickering` matches the requested bin and thresholds. """
+        if not flickering_kwargs:
+            return False
+
+        flickering_result = cls._get_pipeline_computed_data_item(curr_active_pipeline, 'PBEFlickering')
+        if flickering_result is None:
+            return False
+
+        flickering_result_matches: bool = True
+        if flickering_kwargs.get('decoding_time_bin_size', None) is not None:
+            flickering_result_matches = cls._values_match_for_writeback(getattr(flickering_result, 'decoding_time_bin_size', None), flickering_kwargs.get('decoding_time_bin_size'))
+        if flickering_result_matches and (flickering_kwargs.get('conf_thresh', None) is not None):
+            flickering_result_matches = cls._values_match_for_writeback(getattr(flickering_result, 'conf_thresh', None), flickering_kwargs.get('conf_thresh'))
+        if flickering_result_matches and (flickering_kwargs.get('strict_conf_thresh', None) is not None):
+            flickering_result_matches = cls._values_match_for_writeback(getattr(flickering_result, 'strict_conf_thresh', None), flickering_kwargs.get('strict_conf_thresh'))
+        if not flickering_result_matches:
+            return False
+
+        computation_config = getattr(getattr(curr_active_pipeline, 'global_computation_results', None), 'computation_config', None)
+        did_change: bool = cls._write_matching_override_fields_onto_params(getattr(computation_config, 'pbe_flickering_analysis', None) if computation_config is not None else None, flickering_kwargs, field_names=['decoding_time_bin_size', 'conf_thresh', 'strict_conf_thresh', 'min_num_unique_active_neurons_per_time_bin', 'min_num_spikes_per_bin', 'min_valid_bins', 'num_within_shuffles', 'num_pool_shuffles', 'num_neuron_id_shuffles', 'include_laps_control'], float_field_names=['decoding_time_bin_size', 'conf_thresh', 'strict_conf_thresh'], bool_field_names=['include_laps_control'], int_field_names=['min_num_unique_active_neurons_per_time_bin', 'min_num_spikes_per_bin', 'min_valid_bins', 'num_within_shuffles', 'num_pool_shuffles', 'num_neuron_id_shuffles'])
+        if did_change:
+            print(f'wrote batch override onto computation_config.pbe_flickering_analysis after matching PBEFlickering')
+        return did_change
+
+
     def try_compute_global_computations_if_needed(self, curr_active_pipeline, curr_session_context):
         """ tries to load/compute the global computations if needed depending on the self.global_computations_options specifications.
 
@@ -764,15 +984,15 @@ class BatchSessionCompletionHandler:
                                                                         force_recompute=self.force_global_recompute, force_recompute_override_computations_includelist=force_recompute_override_computations_includelist,
                                                                         computation_kwargs_dict=force_recompute_override_computation_kwargs_dict, debug_print=False)
                     #TODO 2023-07-11 19:20: - [ ] We want to save the global results if they are computed, but we don't want them to be needlessly written to disk even when they aren't changed.
-                ## Batch `--tbin` is the canonical compute for this run: persist those bins onto stored config only after DirectionalMergedDecoders matches the override.
-                self._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
+                ## Canonical batch overrides are persisted onto stored config only after each group's live result already matches.
+                self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
                 return newly_computed_values # return the list of newly computed values
 
             except Exception as e:
                 ## TODO: catch/log saving error and indicate that it isn't saved.
                 exception_info = sys.exc_info()
-                ## Later failures (e.g. spatial_subsequence_extraction) still write back if merged_directional_placefields already succeeded at the override bins.
-                self._writeback_batch_tbin_override_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
+                ## Later failures (e.g. spatial_subsequence_extraction) still write back any group whose own result already matches the override.
+                self._writeback_batch_overrides_to_computation_config(curr_active_pipeline, self.force_recompute_override_computation_kwargs_dict)
                 e = CapturedException(e, exception_info)
                 print(f'ERROR perform `batch_extended_computations` or saving GLOBAL COMPUTATION RESULTS for pipeline of curr_session_context: "{curr_session_context}". error: {e}')
                 if self.fail_on_exception:
@@ -1033,6 +1253,45 @@ class BatchSessionCompletionHandler:
                 with PipelineFunctionProfiler.timed(kind='completion', function_name=a_fn.__name__):
                     across_session_results_extended_dict = a_fn(self, global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline, across_session_results_extended_dict, **a_found_override_kwargs)
         ## END for a_fn in self.completion_functions...
+
+        ## Completion-only computes (PBE flickering, KDIBA train/test) write stored config only after the live result matches.
+        did_completion_writeback: bool = False
+        ran_completion_fn_names = [a_fn.__name__ for a_fn in self.completion_functions]
+        if 'compute_and_export_pbe_flickering_completion_function' in ran_completion_fn_names:
+            flickering_kwargs = dict(decoding_time_bin_size=0.025, conf_thresh=0.65, strict_conf_thresh=0.75, min_num_unique_active_neurons_per_time_bin=2, min_num_spikes_per_bin=1, min_valid_bins=4, num_within_shuffles=500, num_pool_shuffles=500, num_neuron_id_shuffles=0, include_laps_control=True)
+            flickering_kwargs.update(dict((self.override_user_completion_function_kwargs_dict or {}).get('compute_and_export_pbe_flickering_completion_function', {}) or {}))
+            if self._writeback_pbe_flickering_overrides_to_computation_config(curr_active_pipeline, flickering_kwargs):
+                did_completion_writeback = True
+        ## END if 'compute_and_export_pbe_flickering_completion_function' in ran_completion_fn_names...
+        if 'compute_and_export_kdiba_train_test_position_error_completion_function' in ran_completion_fn_names:
+            train_test_callback_outputs = (across_session_results_extended_dict or {}).get('compute_and_export_kdiba_train_test_position_error_completion_function', None)
+            train_test_completion_failed: bool = isinstance(train_test_callback_outputs, dict) and (train_test_callback_outputs.get('error', None) is not None)
+            if not train_test_completion_failed:
+                train_test_completion_kwargs = dict(active_laps_decoding_time_bin_size=0.025, min_num_spikes_per_bin_to_be_considered_active=1, min_num_unique_active_neurons_per_time_bin=1)
+                train_test_completion_kwargs.update(dict((self.override_user_completion_function_kwargs_dict or {}).get('compute_and_export_kdiba_train_test_position_error_completion_function', {}) or {}))
+                train_test_writeback_kwargs = dict(train_test_completion_kwargs.get('train_test_split_computation_kwargs', None) or {})
+                if train_test_completion_kwargs.get('active_laps_decoding_time_bin_size', None) is not None:
+                    train_test_writeback_kwargs['laps_decoding_time_bin_size'] = train_test_completion_kwargs.get('active_laps_decoding_time_bin_size')
+                if train_test_completion_kwargs.get('min_num_spikes_per_bin_to_be_considered_active', None) is not None:
+                    train_test_writeback_kwargs['min_num_spikes_per_bin_to_be_considered_active'] = train_test_completion_kwargs.get('min_num_spikes_per_bin_to_be_considered_active')
+                if train_test_completion_kwargs.get('min_num_unique_active_neurons_per_time_bin', None) is not None:
+                    train_test_writeback_kwargs['min_num_unique_active_neurons_per_time_bin'] = train_test_completion_kwargs.get('min_num_unique_active_neurons_per_time_bin')
+                if self._writeback_train_test_split_overrides_to_computation_config(curr_active_pipeline, train_test_writeback_kwargs):
+                    did_completion_writeback = True
+            ## END if not train_test_completion_failed...
+        ## END if 'compute_and_export_kdiba_train_test_position_error_completion_function' in ran_completion_fn_names...
+        if did_completion_writeback and (self.global_computations_options.should_save.value != SavingOptions.NEVER.value):
+            try:
+                an_override_save_path = (self.global_computations_options.override_output_file or self.global_computations_options.override_file)
+                if an_override_save_path is not None:
+                    curr_active_pipeline.save_global_computation_results(override_global_pickle_path=an_override_save_path)
+                else:
+                    curr_active_pipeline.save_global_computation_results()
+            except Exception as e:
+                print(f'\n\n!!WARNING!!: saving the global results after completion writeback threw the exception: {e}')
+                if self.fail_on_exception:
+                    raise e.exc
+        ## END if did_completion_writeback and (self.global_computations_options.should_save.value != SavingOptions.NEVER.value)...
 
         try:
             PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=self)
