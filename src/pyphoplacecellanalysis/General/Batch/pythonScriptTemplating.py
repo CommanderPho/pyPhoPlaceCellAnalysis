@@ -1967,7 +1967,7 @@ class GreatlakesTurboToScratchHelpers:
     ## Bapun read-only session files (NeuroPy BapunDataSessionFormat required / common GEN sidecars):
     BAPUN_READONLY_SESSION_SIDECAR_SUFFIXES: Tuple[str, ...] = (
         '.xml', '.neurons.npy', '.position.npy', '.paradigm.npy', '.probegroup.npy',
-        '.ripple.npy', '.pbe.npy', '.mua.npy',
+        '.ripple.npy', '.pbe.npy', '.mua.npy', '.clusterless_spikes.npz',
         '.maze1.linear.npy', '.maze2.linear.npy', '.maze.linear.npy',
     )
 
@@ -1979,6 +1979,9 @@ class GreatlakesTurboToScratchHelpers:
         if format_name == 'bapun':
             disk_folder: str = Path(basedir).name if (basedir is not None) else str(context.session_name)
             return Path('Bapun').joinpath(context.animal, disk_folder)
+        if format_name == 'dandi_nwb':
+            nwb_disk_folder: str = Path(basedir).name if (basedir is not None) else f'sub-JDS-SingleDay-{context.animal}'
+            return Path('DANDI').joinpath('SingleDayWTrackLearning', context.exper_name, nwb_disk_folder)
         return Path('KDIBA').joinpath(context.animal, context.exper_name, context.session_name)
 
 
@@ -2154,11 +2157,24 @@ class GreatlakesTurboToScratchHelpers:
             ## Format-specific tiny read-only sidecars (KDIBA `.mat` / clean_run sources; Bapun `.xml` / `.npy`):
             session_name: str = turbo_basedir.name  # matches on-disk folder stem (KDIBA session name or Bapun Day* folder)
             is_bapun: bool = (getattr(a_folder.context, 'format_name', None) == 'bapun')
+            is_nwb: bool = (getattr(a_folder.context, 'format_name', None) == 'dandi_nwb')
             if is_bapun:
+                ## Bapun files are named for the sole .xml (e.g. `RatS-Day5TwoNovel-2020-12-04_07-55-09`), not the folder
+                bapun_xml_files: List[Path] = sorted(turbo_basedir.glob('*.xml'))
+                if len(bapun_xml_files) == 1:
+                    session_name = bapun_xml_files[0].stem
+                elif debug_print:
+                    print(f'  WARN: expected exactly one .xml in {turbo_basedir}, found {len(bapun_xml_files)}; using folder name')
                 _sidecar_suffixes_in_order: List[str] = list(cls.BAPUN_READONLY_SESSION_SIDECAR_SUFFIXES)
                 sidecar_names: List[str] = list(dict.fromkeys([f'{session_name}{a_suffix}' for a_suffix in _sidecar_suffixes_in_order]))
                 required_sidecar_names: List[str] = [f'{session_name}{a_suffix}' for a_suffix in ('.xml', '.neurons.npy', '.position.npy', '.paradigm.npy', '.probegroup.npy')]
                 preferred_sidecar_names: List[str] = []
+            elif is_nwb:
+                sidecar_names = [a_file.name for a_file in sorted(turbo_basedir.glob('*.nwb'))]
+                required_sidecar_names = list(sidecar_names)
+                preferred_sidecar_names = []
+                if len(sidecar_names) == 0:
+                    print(f'  WARN: no .nwb file on turbo: {turbo_basedir}')
             else:
                 _sidecar_suffixes_in_order = list(cls.READONLY_SESSION_SIDECAR_SUFFIXES) + list(cls.CLEAN_RUN_REQUIRED_SESSION_SUFFIXES) + list(cls.CLEAN_RUN_PREFERRED_SESSION_SUFFIXES)
                 sidecar_names = list(dict.fromkeys([f'{session_name}{a_suffix}' for a_suffix in _sidecar_suffixes_in_order] + list(cls.READONLY_SESSION_SIDECAR_STANDALONE_NAMES)))
