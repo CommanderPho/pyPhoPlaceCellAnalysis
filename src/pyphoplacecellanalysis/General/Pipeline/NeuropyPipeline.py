@@ -477,7 +477,15 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
                     a_sess.config.basepath = Path(basedir)
                 ## filePrefix drives raw-file-adjacent saves (e.g. `<session>.non_pbe.npy`); keep it under the (possibly relocated) basedir even if the pickled parent still exists elsewhere (e.g. read-only Turbo)
                 a_file_prefix = getattr(a_sess, 'filePrefix', None)
-                if (a_file_prefix is not None) and (Path(a_file_prefix).parent != Path(basedir)):
+                if active_data_mode_name in {'dandi_nwb', 'dandi_nwb_001754', 'dandi_nwb_001695'}:
+                    ## NWB caches live in a separate `export/` tree, not beside the source file
+                    an_nwb_format_class = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()[active_data_mode_name]
+                    desired_file_prefix = an_nwb_format_class._build_file_prefix(a_sess)
+                    if (a_file_prefix is None) or (Path(a_file_prefix) != Path(desired_file_prefix)):
+                        did_add_property = True
+                        a_sess.filePrefix = desired_file_prefix
+                        a_sess.filePrefix.parent.mkdir(parents=True, exist_ok=True)
+                elif (a_file_prefix is not None) and (Path(a_file_prefix).parent != Path(basedir)):
                     did_add_property = True
                     a_sess.filePrefix = Path(basedir).joinpath(Path(a_file_prefix).name)
                 if desired_time_variable_name != a_sess.spikes_df.spikes.time_variable_name:

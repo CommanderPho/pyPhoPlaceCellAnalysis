@@ -9231,7 +9231,9 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                     
                 
                 print(f'\ttime_bin_size: {time_bin_size}')
-                epochs_to_create_global_from_names = hardcoded_params.non_global_activity_session_names # ['roam', 'sprinkle']
+                available_epoch_names: List[str] = ensure_dataframe(owning_pipeline_reference.sess.epochs)['label'].astype(str).tolist()
+                epochs_to_create_global_from_names = [a_name for a_name in hardcoded_params.non_global_activity_session_names if a_name in available_epoch_names] # ['roam', 'sprinkle']; only runs this session has
+                assert len(epochs_to_create_global_from_names) > 0, f'none of {hardcoded_params.non_global_activity_session_names} are in the session epochs: {available_epoch_names}'
                 ## Build the merged decoder `contextual_pf2D`
                 contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder = build_contextual_pf2D_decoder(owning_pipeline_reference, epochs_to_create_global_from_names = epochs_to_create_global_from_names)
                 ## Use `contextual_pf2D` to decode specific epochs:
