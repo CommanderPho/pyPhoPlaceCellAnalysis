@@ -4694,21 +4694,14 @@ class BapunBatchHelpers:
         from neuropy.core.session.Formats.Specific.BapunDataSessionFormat import BapunDataSessionFormatRegisteredClass
         from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import final_process_bapun_all_comps
 
-        try:
-        # time_bin_size: float = 0.010 # 10ms bins
-         # 20ms bins
-            curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=False, time_bin_size=time_bin_size, overwrite_extant=overwrite_extant)
-            # curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=True)
-        except Exception as e:
-            print(f'exception: {e}')
-            # raise e
-            pass
+        ## Not wrapped in try/except: a failure here must stop the batch job instead of continuing with a half-processed pipeline.
+        curr_active_pipeline = final_process_bapun_all_comps(curr_active_pipeline=curr_active_pipeline, posthoc_save=False, time_bin_size=time_bin_size, overwrite_extant=overwrite_extant)
 
         ## 9m
         # desired_time_bin_size = 0.010 # 10ms
         # desired_time_bin_size = 0.250 # 250ms
         # desired_time_bin_size = epochs_decoding_time_bin_size # 250ms
-        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': epochs_decoding_time_bin_size, 'should_disable_cache': False}], enabled_filter_names=None, fail_on_exception=False, debug_print=False)
+        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'], computation_kwargs_list=[{'time_bin_size': epochs_decoding_time_bin_size, 'should_disable_cache': False}], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
 
         # # 2m 12s for 250ms
         # from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import build_non_kdiba_directional_decoders
