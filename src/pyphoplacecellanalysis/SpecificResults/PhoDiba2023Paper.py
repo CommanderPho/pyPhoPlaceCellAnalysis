@@ -4379,6 +4379,179 @@ class PrePostDeltaDistributionComparison:
         }
 
 
+    @function_attributes(short_name=None, tags=['stats', 'plot', 'fig4', 'P_opposite', 'laps', 'pbe', 'did', 'summary', 'bar', 'pre-post-delta'], input_requires=[], output_provides=[], uses=['compute_laps_vs_pbe_session_mean_p_short', 'add_significance_bars'], used_by=['FigureS8.main_all_figs'], creation_date='2026-12-24', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'plot_confident_long_like_share'])
+    @classmethod
+    def plot_p_opposite_pbe_laps_gap_did(cls, did_result: Dict[str, Any], ax=None, figsize: Optional[Tuple[float, float]] = None,
+                                         animal_marker_mapping: Optional[Dict[str, str]] = None, animal_legend_labels: Optional[Dict[str, str]] = None,
+                                         window_title: str = 'Laps vs PBEs: P_opposite PBE-Laps gaps, then difference of those differences',
+                                         title: Optional[str] = None, ylabel: Optional[str] = None, bar_color: str = '#4C9BE8',
+                                         separate_laps_pbes_figures: bool = False, prepare_for_publication: bool = True, export_legend_separately: bool = False, show_animal_legend: bool = True,
+                                         save_figure: bool = False, export_folder: Optional[Path] = None, fig_file_name: str = 'figure4_diff_of_diff', fignum=None,
+                                         write_vector_format: bool = False, write_png: bool = False, write_svg: bool = True, active_context: Optional[IdentifyingContext] = None, defer_show: bool = False) -> Dict[str, Any]:
+        """Two-bar P_opposite PBE-Laps gap figure: pre-delta vs post-delta, with a DiD sign-flip bracket.
+
+        `did_result` is either `compute_laps_vs_pbe_session_mean_p_short(...)` or its `p_opposite_did` payload.
+        Bars are session-mean gaps; markers are sessions joined pre-to-post. The bracket tests `(post gap) - (pre gap)`.
+        Combined panel only: `separate_laps_pbes_figures=True` raises, because the contrast is Laps vs PBEs.
+
+        Usage:
+            laps_vs_pbe = PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short(_laps_tbin_df, _pbe_tbin_df)
+            plot_out = PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_did(laps_vs_pbe)
+            plot_out['fig']
+        """
+        from matplotlib.figure import Figure
+        from matplotlib.lines import Line2D
+        from pyphoplacecellanalysis.General.Mixins.ExportHelpers import FileOutputManager, FigureOutputLocation, ContextToPathMode, build_and_write_to_file, savefig_svg_semantic
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionsVisualizations
+
+        if separate_laps_pbes_figures:
+            raise ValueError("diff_of_diff summary bars require separate_laps_pbes_figures=False; the P_opposite PBE-Laps gap is one combined Laps-vs-PBEs panel.")
+        if 'p_opposite_did' in did_result:
+            did_result = did_result['p_opposite_did']
+        session_summary = did_result['session_summary']
+        if animal_marker_mapping is None:
+            animal_marker_mapping = {'gor01': 'o', 'vvp01': '^', 'pin01': 's'}
+        else:
+            animal_marker_mapping = {str(k): v for k, v in dict(animal_marker_mapping).items()}
+        if animal_legend_labels is None:
+            animal_legend_labels = PhoPublicationFigureHelper.publication_animal_legend_labels()
+        else:
+            animal_legend_labels = {str(k): str(v) for k, v in dict(animal_legend_labels).items()}
+        if title is None:
+            title = r'$(\overline{P}_{\mathrm{opposite}}^{\mathrm{PBE}} - \overline{P}_{\mathrm{opposite}}^{\mathrm{Laps}})_{\mathrm{post}\Delta} - (\overline{P}_{\mathrm{opposite}}^{\mathrm{PBE}} - \overline{P}_{\mathrm{opposite}}^{\mathrm{Laps}})_{\mathrm{pre}\Delta}$'
+        if ylabel is None:
+            ylabel = r'Session-mean $P_{\mathrm{opposite}}^{\mathrm{PBE}} - P_{\mathrm{opposite}}^{\mathrm{Laps}}$'
+
+        fig2_bar_style = PhoPublicationFigureHelper.align_to_publication_text_sizes(PhoPublicationFigureHelper.get_figure2_bar_style(prepare_for_publication=prepare_for_publication, **{'figure.dpi': '220', 'figure.frameon': False}))
+        tick_fs: float = float(fig2_bar_style.tick_labelsize) if (fig2_bar_style.tick_labelsize is not None) else 8.0
+        axis_fs: float = float(fig2_bar_style.axis_labelsize) if (fig2_bar_style.axis_labelsize is not None) else 9.0
+        title_fs: float = float(fig2_bar_style.title_font_size) if (fig2_bar_style.title_font_size is not None) else 9.0
+        inset_fs: float = float(fig2_bar_style.subtitle_font_size) if (fig2_bar_style.subtitle_font_size is not None) else 8.0
+        panel_figsize: Tuple[float, float] = (float(figsize[0]), float(figsize[1])) if (figsize is not None) else (3.5, 3.55)
+        animals = list(session_summary['animal'].astype(str).unique()) if (len(session_summary) > 0) else []
+        animal_handles = [Line2D([], [], ls='', marker=animal_marker_mapping.get(a, 'D'), ms=3.6, mfc='white', mec='#333333', mew=0.6, label=animal_legend_labels.get(a, PhoPublicationFigureHelper.publication_animal_display_name(a))) for a in animals]
+        draw_on_figure_legend: bool = (not export_legend_separately)
+
+        def _subfn_export_standalone_legend(handles, out_path: Path) -> Path:
+            out_path = Path(out_path).resolve()
+            if out_path.suffix.lower() != '.svg':
+                out_path = out_path.with_suffix('.svg')
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            _legend_fontsize: float = inset_fs
+            _legend_markersize: float = 5.0 * (_legend_fontsize / 8.0)
+            _n_items: int = max(len(handles), 1)
+            _leg_figsize = (max(1.4, 0.55 * float(_n_items)), 0.30)
+            _leg_handles = [Line2D([0], [0], linestyle=h.get_linestyle(), marker=h.get_marker(), color=h.get_color(),
+                                   markerfacecolor=h.get_markerfacecolor(), markeredgecolor=h.get_markeredgecolor(),
+                                   markersize=_legend_markersize, label=h.get_label()) for h in handles]
+            with fig2_bar_style.rc_context():
+                fig_leg = Figure(figsize=_leg_figsize, dpi=220)
+                fig_leg.legend(_leg_handles, [h.get_label() for h in _leg_handles], loc='center', frameon=True, fontsize=_legend_fontsize,
+                               ncol=_n_items, columnspacing=0.8, handletextpad=0.35, borderpad=0.3, labelspacing=0.3)
+                savefig_svg_semantic(fig_leg, out_path, bbox_inches='tight', pad_inches=0.02, dpi=220, transparent=True)
+                plt.close(fig_leg)
+            ## END with fig2_bar_style.rc_context()...
+            print(f'exported summary-bar legend SVG: {out_path}')
+            return out_path
+
+        def _subfn_resolve_legend_export_path(suffix: str, panel_saved_paths: Optional[List[Path]] = None) -> Path:
+            stem: str = f'{fig_file_name}_{suffix}'
+            if panel_saved_paths:
+                return Path(panel_saved_paths[0]).with_name(f'{stem}.svg')
+            if export_folder is not None:
+                return Path(export_folder).joinpath(f'{stem}.svg')
+            fig_man = FileOutputManager(figure_output_location=FigureOutputLocation.DAILY_PROGRAMMATIC_OUTPUT_FOLDER, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE)
+            save_context = (active_context or IdentifyingContext(display_fn_name=stem)).overwriting_context(display_fn_name=stem)
+            return fig_man.get_figure_save_file_path(save_context, make_folder_if_needed=True).with_suffix('.svg')
+
+        def _subfn_save_panel_figure(fig) -> Tuple[List[Path], Optional[Path]]:
+            panel_saved_paths: List[Path] = []
+            if not save_figure:
+                return panel_saved_paths, None
+            save_context = (active_context or IdentifyingContext(display_fn_name=fig_file_name)).overwriting_context(display_fn_name=fig_file_name)
+            fig_man = None
+            export_folder_path = None if export_folder is None else Path(export_folder)
+            if export_folder_path is not None:
+                export_folder_path.mkdir(parents=True, exist_ok=True)
+                fig_man = FileOutputManager(figure_output_location=FigureOutputLocation.CUSTOM, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE, override_output_parent_path=export_folder_path)
+                panel_saved_paths = list(build_and_write_to_file(fig, save_context, fig_man=fig_man, write_vector_format=write_vector_format, write_png=write_png) or [])
+            else:
+                panel_saved_paths, _save_context = AcrossSessionsVisualizations.output_figure(save_context, fig, write_vector_format=write_vector_format, write_png=write_png)
+                panel_saved_paths = list(panel_saved_paths or [])
+                fig_man = AcrossSessionsVisualizations._fig_out_man
+            if write_svg:
+                if panel_saved_paths:
+                    svg_path = Path(panel_saved_paths[0]).with_suffix('.svg')
+                else:
+                    if fig_man is None:
+                        fig_man = FileOutputManager(figure_output_location=FigureOutputLocation.DAILY_PROGRAMMATIC_OUTPUT_FOLDER, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE)
+                    svg_path = fig_man.get_figure_save_file_path(save_context, make_folder_if_needed=True).with_suffix('.svg')
+                savefig_svg_semantic(fig, svg_path, transparent=True)
+                from pyphocorehelpers.plotting.media_output_helpers import SVGHelpers
+                SVGHelpers.set_physical_size_inches(svg_path, width_in=float(panel_figsize[0]), height_in=float(panel_figsize[1]))
+                panel_saved_paths.append(svg_path)
+            return panel_saved_paths, (panel_saved_paths[0] if panel_saved_paths else None)
+
+        is_new_figure: bool = (ax is None)
+        if is_new_figure:
+            panel_fignum = fignum if (fignum is not None) else window_title
+            with fig2_bar_style.rc_context():
+                fig, ax = plt.subplots(num=panel_fignum, figsize=panel_figsize, clear=True)
+            ## END with fig2_bar_style.rc_context()...
+        else:
+            fig = ax.figure
+
+        y_pre = session_summary['pre_gap'].to_numpy(dtype=float) if (len(session_summary) > 0) else np.array([], dtype=float)
+        y_post = session_summary['post_gap'].to_numpy(dtype=float) if (len(session_summary) > 0) else np.array([], dtype=float)
+        with fig2_bar_style.rc_context():
+            ax.axhline(0.0, color='0.6', lw=0.8, zorder=0)
+            if len(session_summary) > 0:
+                ax.bar([0, 1], [float(np.nanmean(y_pre)), float(np.nanmean(y_post))], width=0.7, color=bar_color, zorder=1)
+            for animal, rows in session_summary.groupby('animal', sort=False):
+                marker = animal_marker_mapping.get(str(animal), 'o')
+                ax.scatter(np.full(len(rows), 0.0), rows['pre_gap'], marker=marker, c='black', s=28, zorder=3, label=animal_legend_labels.get(str(animal), str(animal)))
+                ax.scatter(np.full(len(rows), 1.0), rows['post_gap'], marker=marker, c='black', s=28, zorder=3)
+                for y0, y1 in zip(rows['pre_gap'].to_numpy(dtype=float), rows['post_gap'].to_numpy(dtype=float)):
+                    ax.plot([0, 1], [y0, y1], color='0.6', lw=0.6, zorder=2)
+                ## END for y0, y1 in zip(rows['pre_gap'].to_numpy(dtype=float), rows['post_gap'].to_numpy(dtype=float))...
+            ## END for animal, rows in session_summary.groupby('animal', sort=False)...
+
+            if (did_result.get('p_value') is not None) and (len(session_summary) > 0):
+                bracket_y = float(np.nanmax(np.concatenate([y_pre, y_post])))
+                add_significance_bars(ax, did_result['p_value'], 0, 1, bracket_y, ns_fontsize=inset_fs, sig_fontsize=tick_fs)
+            all_y = np.concatenate([y_pre, y_post]) if (len(session_summary) > 0) else np.array([0.0])
+            ymin = min(0.0, float(np.nanmin(all_y)))
+            ymax = max(float(ax.get_ylim()[1]), float(np.nanmax(all_y)), 0.0)
+            span = max(ymax - ymin, 1e-12)
+            ax.set_ylim(ymin - 0.06 * span, ymax)
+            ax.set_xticks([0, 1])
+            ax.set_xticklabels(['pre-Δ', 'post-Δ'])
+            ax.tick_params(axis='x', length=0)
+            ax.tick_params(axis='both', labelsize=tick_fs)
+            for a_spine in ('top', 'right'):
+                ax.spines[a_spine].set_visible(False)
+            ## END for a_spine in ('top', 'right')...
+            ax.set_ylabel(ylabel, fontsize=axis_fs)
+            if title:
+                ax.set_title(title, fontsize=title_fs)
+            fig2_bar_style.apply_to_axes(ax)
+            ax.tick_params(axis='x', length=0)
+            if draw_on_figure_legend and show_animal_legend and animal_handles:
+                handles, labels = ax.get_legend_handles_labels()
+                ax.legend(dict(zip(labels, handles)).values(), dict(zip(labels, handles)).keys(), frameon=False, fontsize=inset_fs)
+        ## END with fig2_bar_style.rc_context()...
+        if is_new_figure:
+            fig.tight_layout()
+
+        saved_paths, saved_path = _subfn_save_panel_figure(fig)
+        legend_paths: List[Path] = []
+        if export_legend_separately and save_figure and animal_handles:
+            legend_paths.append(_subfn_export_standalone_legend(animal_handles, _subfn_resolve_legend_export_path('animal_legend', saved_paths)))
+        if is_new_figure and (not defer_show):
+            plt.show()
+        return dict(fig=fig, ax=ax, figs=[fig], saved_path=saved_path, saved_paths=saved_paths, legend_paths=legend_paths, did_result=did_result)
+
+
     @function_attributes(short_name=None, tags=['stats', 'anova', 'P_Short', 'P_same', 'laps', 'pbe', 'interaction', 'pre-post-delta'], input_requires=[], output_provides=['anova_table', 'interaction', 'session_summary'], uses=[], used_by=[], creation_date='2026-12-21', related_items=['compute_laps_vs_pbe_session_mean_p_short', 'compute_track_identity_transition_analysis', 'plot_pre_post_p_same'])
     @classmethod
     def compute_laps_pbe_two_way_anova(cls, laps_df: pd.DataFrame, pbe_df: pd.DataFrame, value_col='P_Short', long_col: str = 'P_Long', condition_col='pre_post_delta_category', animal_col='animal', session_col='session_name',
@@ -8988,18 +9161,19 @@ class FigureS8:
     def consume_summary_bar_figure_config(cls, fig_config_dict: Dict) -> Dict[str, Any]:
         """Pop summary-bar-only keys so they are not forwarded into ``FigureS8.main``.
 
-        Accepted ``summary_bar_primary`` values: ``extreme_occupancy`` (default), ``mean_P_Short``, ``mean_P_opposite``, ``mean_P_same``, ``track_identity``, ``confident_long_like_share``.
+        Accepted ``summary_bar_primary`` values: ``extreme_occupancy`` (default), ``mean_P_Short``, ``mean_P_opposite``, ``mean_P_same``, ``track_identity``, ``confident_long_like_share``, ``diff_of_diff``.
         ``mean_P_opposite`` keeps pre-delta session-mean ``P_Short`` and plots post-delta as ``P_Long = 1 - P_Short``.
         ``mean_P_same`` plots pre-delta as ``P_Long = 1 - P_Short`` and keeps post-delta as session-mean ``P_Short``.
         ``confident_long_like_share`` plots the session-level Long-like share of confident time bins (`P_Short<0.1` vs `P_Short>0.9`).
+        ``diff_of_diff`` plots the P_opposite PBE-Laps gaps in pre-delta and post-delta, then the difference of those differences.
         """
         if 'enable_extreme_occupancy_summary_bars' in fig_config_dict:
             fig_config_dict.pop('enable_extreme_occupancy_summary_bars')
-            raise ValueError("enable_extreme_occupancy_summary_bars was removed. Set summary_bar_primary to 'extreme_occupancy', 'mean_P_Short', 'mean_P_opposite', 'mean_P_same', 'track_identity', or 'confident_long_like_share'.")
+            raise ValueError("enable_extreme_occupancy_summary_bars was removed. Set summary_bar_primary to 'extreme_occupancy', 'mean_P_Short', 'mean_P_opposite', 'mean_P_same', 'track_identity', 'confident_long_like_share', or 'diff_of_diff'.")
         fig_summary_bar_primary: str = str(fig_config_dict.pop('summary_bar_primary', None) or '').strip()
         if not fig_summary_bar_primary:
             fig_summary_bar_primary = 'extreme_occupancy'
-        _accepted = ('extreme_occupancy', 'mean_P_Short', 'mean_P_opposite', 'mean_P_same', 'track_identity', 'confident_long_like_share')
+        _accepted = ('extreme_occupancy', 'mean_P_Short', 'mean_P_opposite', 'mean_P_same', 'track_identity', 'confident_long_like_share', 'diff_of_diff')
         if fig_summary_bar_primary not in _accepted:
             raise ValueError(f'summary_bar_primary must be one of {_accepted}, got {fig_summary_bar_primary!r}')
         _summary_panel_title_keys = ('laps_panel_title', 'laps_panel_metric_name', 'laps_panel_title_subtitle', 'pbe_panel_title', 'pbe_panel_metric_name', 'pbe_panel_title_subtitle')
@@ -9017,12 +9191,15 @@ class FigureS8:
             primary_is_p_opposite=(fig_summary_bar_primary == 'mean_P_opposite'),
             primary_is_p_same=(fig_summary_bar_primary == 'mean_P_same'),
             primary_is_confident_long_like_share=(fig_summary_bar_primary == 'confident_long_like_share'),
+            primary_is_diff_of_diff=(fig_summary_bar_primary == 'diff_of_diff'),
             summary_bar_kwargs=fig_summary_bar_kwargs,
             extreme_summary_bar_kwargs=dict(fig_config_dict.pop('extreme_summary_bar_kwargs', None) or {}),
             track_identity_analysis_kwargs=dict(fig_config_dict.pop('track_identity_analysis_kwargs', None) or {}),
             track_identity_summary_bar_kwargs=dict(fig_config_dict.pop('track_identity_summary_bar_kwargs', None) or {}),
             confident_long_like_share_kwargs=dict(fig_config_dict.pop('confident_long_like_share_kwargs', None) or {}),
             confident_long_like_share_plot_kwargs=dict(fig_config_dict.pop('confident_long_like_share_plot_kwargs', None) or {}),
+            diff_of_diff_kwargs=dict(fig_config_dict.pop('diff_of_diff_kwargs', None) or {}),
+            diff_of_diff_plot_kwargs=dict(fig_config_dict.pop('diff_of_diff_plot_kwargs', None) or {}),
         )
 
 
@@ -9334,7 +9511,7 @@ class FigureS8:
 
 
 
-    @function_attributes(short_name=None, tags=['main', 'figure', 'output', 'batch'], input_requires=[], output_provides=[], uses=['cls.main', 'PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar', 'PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis', 'PrePostDeltaDistributionComparison.compute_confident_long_like_share', 'PrePostDeltaDistributionComparison.plot_confident_long_like_share'], used_by=[], creation_date='2026-10-28 16:33', related_items=['FigureS8.main'])
+    @function_attributes(short_name=None, tags=['main', 'figure', 'output', 'batch'], input_requires=[], output_provides=[], uses=['cls.main', 'PrePostDeltaDistributionComparison.plot_fig2_style_summary_four_bar', 'PrePostDeltaDistributionComparison.compute_track_identity_transition_analysis', 'PrePostDeltaDistributionComparison.compute_confident_long_like_share', 'PrePostDeltaDistributionComparison.plot_confident_long_like_share', 'PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short', 'PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_did'], used_by=[], creation_date='2026-10-28 16:33', related_items=['FigureS8.main'])
     @classmethod
     def main_all_figs(cls, df_filter, plotly_helpers: PlotlyHelpers, additional_filter_predicates: Dict,
                       earliest_delta_aligned_t_start: Optional[float] = None, latest_delta_aligned_t_end: Optional[float] = None,
@@ -9369,6 +9546,10 @@ class FigureS8:
         ``summary_bar_primary='confident_long_like_share'`` plots the session-level Long-like share of confident time bins
         (``P_Short<0.1`` vs ``P_Short>0.9``) with ``plot_confident_long_like_share``. ``fig_summary`` and
         ``fig_summary_confident_long_like_share`` both hold that figure; primary stems stay the usual ``*_SummaryStats_*`` names.
+        Extreme and raw mean stay on their secondary stems. Overlay filter series are skipped for this metric.
+        ``summary_bar_primary='diff_of_diff'`` plots the P_opposite PBE-Laps gaps in pre-delta and post-delta with
+        ``plot_p_opposite_pbe_laps_gap_did``. ``fig_summary`` and ``fig_summary_diff_of_diff`` both hold that figure;
+        primary stems stay the usual ``*_SummaryStats_*`` names. Requires ``separate_laps_pbes_figures=False``.
         Extreme and raw mean stay on their secondary stems. Overlay filter series are skipped for this metric.
         When extreme is primary, ``fig_summary_extreme`` aliases ``fig_summary``. Overlay filter series (S8a–c) use the same metric as their parent export.
         ``summary_bar_primary='track_identity'`` adds a third metric: the per-session fraction of short-like decoded time bins
@@ -9460,7 +9641,7 @@ class FigureS8:
                 fig_overlay_filter_panels = fig_config_dict.get('overlay_filter_panels', None)
                 fig_enabled_epoch_kinds = fig_config_dict.get('enabled_epoch_kinds', None)
                 fig_enable_main_figures: bool = bool(fig_config_dict.pop('enable_main_figures', enable_main_figures))
-                ## Summary-bar primacy: extreme occupancy (default), session-mean P_Short, session-mean P_opposite, or track-identity fraction.
+                ## Summary-bar primacy: extreme occupancy (default), session-mean P_Short, session-mean P_opposite, track-identity fraction, confident long-like share, or P_opposite DiD.
                 # Pops summary-only keys before **fig_config_dict is forwarded into FigureS8.main().
                 _summary_cfg: Dict[str, Any] = cls.consume_summary_bar_figure_config(fig_config_dict)
                 fig_summary_bar_primary: str = _summary_cfg['summary_bar_primary']
@@ -9469,12 +9650,17 @@ class FigureS8:
                 fig_primary_is_p_opposite: bool = bool(_summary_cfg['primary_is_p_opposite'])
                 fig_primary_is_p_same: bool = bool(_summary_cfg['primary_is_p_same'])
                 fig_primary_is_confident_long_like_share: bool = bool(_summary_cfg['primary_is_confident_long_like_share'])
+                fig_primary_is_diff_of_diff: bool = bool(_summary_cfg['primary_is_diff_of_diff'])
+                if fig_primary_is_diff_of_diff and fig_separate_laps_pbes_figures:
+                    raise ValueError(f'summary_bar_primary=\'diff_of_diff\' requires separate_laps_pbes_figures=False for "{fig_name}"; the P_opposite PBE-Laps gap is one combined Laps-vs-PBEs panel.')
                 fig_summary_bar_kwargs: Dict[str, Any] = _summary_cfg['summary_bar_kwargs']
                 fig_extreme_summary_bar_kwargs: Dict[str, Any] = _summary_cfg['extreme_summary_bar_kwargs']
                 fig_track_identity_analysis_kwargs: Dict[str, Any] = _summary_cfg['track_identity_analysis_kwargs']
                 fig_track_identity_summary_bar_kwargs: Dict[str, Any] = _summary_cfg['track_identity_summary_bar_kwargs']
                 fig_confident_long_like_share_kwargs: Dict[str, Any] = _summary_cfg['confident_long_like_share_kwargs']
                 fig_confident_long_like_share_plot_kwargs: Dict[str, Any] = _summary_cfg['confident_long_like_share_plot_kwargs']
+                fig_diff_of_diff_kwargs: Dict[str, Any] = _summary_cfg['diff_of_diff_kwargs']
+                fig_diff_of_diff_plot_kwargs: Dict[str, Any] = _summary_cfg['diff_of_diff_plot_kwargs']
                 # full_width: S3/S4/S8 (separate combined summary); reduced_width: Figure 4 / S9 (summary side-by-side).
                 fig_pub_fig_size_key: str = cls.resolve_pub_fig_size_key(fig_config_dict.pop('pub_fig_size_key', None), fig_name=fig_name)
                 fig_include_laps: bool = (fig_enabled_epoch_kinds is None) or ('Laps' in fig_enabled_epoch_kinds)
@@ -9485,7 +9671,7 @@ class FigureS8:
                 try:
                     if fig_legend_groups_to_hide is not None:
                         plotly_helpers.legend_groups_to_hide = fig_legend_groups_to_hide
-                    _captured_base_frames: Optional[Dict[str, Any]] = {} if ((fig_primary_is_track_identity or fig_primary_is_confident_long_like_share) and fig_should_compute_stats) else None
+                    _captured_base_frames: Optional[Dict[str, Any]] = {} if ((fig_primary_is_track_identity or fig_primary_is_confident_long_like_share or fig_primary_is_diff_of_diff) and fig_should_compute_stats) else None
                     _out = cls.main(df_filter=df_filter, plotly_helpers=plotly_helpers, additional_filter_predicates=additional_filter_predicates, figures_parent_folder=figures_parent_folder,
                                     should_concatenate_figures=should_concatenate_figures, split_by_column=split_by_column,
                                     should_compute_stats=fig_should_compute_stats, enable_add_stats_to_figures=fig_enable_add_stats_to_figures, store_debug_values=store_debug_values,
@@ -10119,11 +10305,98 @@ class FigureS8:
                         _subfn_finalize_summary_dict(out_dict, 'fig_summary', stacked_suffix='_confident_long_like_share')
                         _out_figs_dict_dict_dict['fig_summary_confident_long_like_share'] = _out_figs_dict_dict_dict['fig_summary']
 
+                    def _subfn_plot_diff_of_diff_one(laps_vs_pbe_session_means: Dict[str, Any], *, group_name: Optional[str] = None) -> Dict[str, Any]:
+                        kind_token: str = 'all'
+                        combined_basename: str = _subfn_summary_fig_file_name(kind_token, group_name)
+                        save_folder = figures_parent_folder
+                        if group_name is not None:
+                            intermediates_folder = cls.figures_intermediates_parent_folder()
+                            if intermediates_folder is not None:
+                                save_folder = intermediates_folder
+                        plot_kwargs: Dict[str, Any] = dict(
+                            fignum=combined_basename, fig_file_name=combined_basename, save_figure=True, export_folder=save_folder,
+                            separate_laps_pbes_figures=False,
+                            active_context=IdentifyingContext(display_fn_name=combined_basename),
+                            figsize=_subfn_confident_share_figsize(),
+                            show_animal_legend=(fig_name != 'Figure 4'),
+                            export_legend_separately=bool(cls.SUMMARY_BAR_STYLE.get('export_legend_separately', True)),
+                            defer_show=True,
+                        )
+                        if fig_diff_of_diff_plot_kwargs:
+                            plot_kwargs.update(fig_diff_of_diff_plot_kwargs)
+                        if (group_name is not None) and ('title' not in fig_diff_of_diff_plot_kwargs):
+                            plot_kwargs['title'] = f'P_opposite PBE-Laps gap DiD | {PhoPublicationFigureHelper.publication_animal_display_text(group_name)}'
+                        return PrePostDeltaDistributionComparison.plot_p_opposite_pbe_laps_gap_did(laps_vs_pbe_session_means, **plot_kwargs)
+
+
+                    def _subfn_export_diff_of_diff_summaries() -> None:
+                        """P_opposite PBE-Laps gap DiD for Laps and PBEs. Overlay bar series are skipped."""
+                        if (not _captured_base_frames) or ('base_df_dict_dict' not in _captured_base_frames):
+                            print(f'WARN: diff_of_diff summary skipped for "{fig_name}" (no captured time-bin frames).')
+                            return
+                        try:
+                            laps_final, pbes_final = cls._final_per_time_bin_track_identity_frames(_captured_base_frames, additional_filter_predicates)
+                        except (KeyError, TypeError, ValueError) as exc:
+                            print(f'WARN: diff_of_diff summary skipped for "{fig_name}": {exc}')
+                            return
+                        overlay_pred_keys = [str(pred_key) for _panel_id, pred_key in (fig_overlay_filter_panels or []) if pred_key is not None]
+                        if overlay_pred_keys:
+                            print(f'WARN: diff_of_diff summary for "{fig_name}" plots the base Laps+PBEs population; skipping overlay series {overlay_pred_keys}')
+                        analysis_kwargs: Dict[str, Any] = dict(fig_diff_of_diff_kwargs)
+                        out_dict: Dict[str, Any] = {}
+                        results_by_group: Dict[str, Any] = {}
+                        if fig_color_by_time_bin_size and ('time_bin_size' in laps_final.columns) and ('time_bin_size' in pbes_final.columns):
+                            tbin_values = cls._sorted_split_values([str(v) for v in pd.unique(pd.concat([laps_final['time_bin_size'], pbes_final['time_bin_size']], ignore_index=True).dropna())], split_by_column='time_bin_size')
+                            for tbin_key in tbin_values:
+                                laps_tbin = laps_final.loc[np.isclose(pd.to_numeric(laps_final['time_bin_size'], errors='coerce'), float(tbin_key))].copy()
+                                pbes_tbin = pbes_final.loc[np.isclose(pd.to_numeric(pbes_final['time_bin_size'], errors='coerce'), float(tbin_key))].copy()
+                                try:
+                                    laps_vs_pbe_session_means = PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short(laps_tbin, pbes_tbin, **analysis_kwargs)
+                                except ValueError as exc:
+                                    print(f'WARN: diff_of_diff skipped for "{fig_name}" tbin={tbin_key!r}: {exc}')
+                                    continue
+                                results_by_group[str(tbin_key)] = laps_vs_pbe_session_means
+                                plot_out = _subfn_plot_diff_of_diff_one(laps_vs_pbe_session_means, group_name=str(tbin_key))
+                                out_dict[str(tbin_key)] = plot_out
+                                _subfn_append_saved_paths(out_dict, plot_out)
+                                did_payload = laps_vs_pbe_session_means['p_opposite_did']
+                                print(f'\tdiff_of_diff {fig_name} tbin={tbin_key}: n_sessions={did_payload.get("n_sessions")}, did={did_payload.get("did")}, p={did_payload.get("p_value")}')
+                            ## END for tbin_key in tbin_values...
+                        else:
+                            try:
+                                laps_vs_pbe_session_means = PrePostDeltaDistributionComparison.compute_laps_vs_pbe_session_mean_p_short(laps_final, pbes_final, **analysis_kwargs)
+                            except ValueError as exc:
+                                print(f'WARN: diff_of_diff summary skipped for "{fig_name}": {exc}')
+                                return
+                            results_by_group['all'] = laps_vs_pbe_session_means
+                            plot_out = _subfn_plot_diff_of_diff_one(laps_vs_pbe_session_means, group_name=None)
+                            out_dict['all'] = plot_out
+                            _subfn_append_saved_paths(out_dict, plot_out)
+                            did_payload = laps_vs_pbe_session_means['p_opposite_did']
+                            print(f'\tdiff_of_diff {fig_name}: n_sessions={did_payload.get("n_sessions")}, did={did_payload.get("did")}, p={did_payload.get("p_value")}')
+                        if len(results_by_group) < 1:
+                            print(f'WARN: diff_of_diff summary has no plottable groups for "{fig_name}"')
+                            return
+                        _out_figs_dict_dict_dict['diff_of_diff_results'] = (results_by_group['all'] if (list(results_by_group.keys()) == ['all']) else dict(groups=results_by_group))
+                        _subfn_finalize_summary_dict(out_dict, 'fig_summary', stacked_suffix='_diff_of_diff')
+                        _out_figs_dict_dict_dict['fig_summary_diff_of_diff'] = _out_figs_dict_dict_dict['fig_summary']
+
                     summary_specs = list(_subfn_iter_summary_four_bar_specs(pre_post_delta_stats_results_dict, grainularity=grainularity))
                     if fig_primary_is_track_identity:
                         _subfn_export_track_identity_summaries()
                     elif fig_primary_is_confident_long_like_share:
                         _subfn_export_confident_long_like_share_summaries()
+                        if len(summary_specs) == 0:
+                            print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for mean/extreme summary figures. Skipping those for fig_name: "{fig_name}"')
+                        else:
+                            fig_extreme_summary_dict = _subfn_plot_extreme_four_bar_summaries(is_primary=False)
+                            fig_mean_summary_dict = _subfn_plot_mean_four_bar_summaries(is_primary=False)
+                            if len(fig_extreme_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_extreme_summary_dict, 'fig_summary_extreme', stacked_suffix='_extreme')
+                            if len(fig_mean_summary_dict) > 0:
+                                _subfn_finalize_summary_dict(fig_mean_summary_dict, 'fig_summary_mean_P_Short', stacked_suffix='_mean_P_Short')
+                    elif fig_primary_is_diff_of_diff:
+                        _subfn_export_diff_of_diff_summaries()
                         if len(summary_specs) == 0:
                             print(f'WARN: keys missing from pre_post_delta_stats_results_dict. Keys: {list(pre_post_delta_stats_results_dict.keys())} required for mean/extreme summary figures. Skipping those for fig_name: "{fig_name}"')
                         else:
