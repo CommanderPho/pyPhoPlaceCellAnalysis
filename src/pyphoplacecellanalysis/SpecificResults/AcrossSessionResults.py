@@ -4337,6 +4337,132 @@ class OldFileArchiver:
         return deleted_file_list
 
 
+    @function_attributes(short_name=None, tags=['filesystem', 'clean', 'delete', 'archive', 'collected_outputs'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-23 00:00', related_items=['OldFileArchiver.remove_backup_files_from_session_data_folders'])
+    @classmethod
+    def remove_or_archive_old_files_from_output_folders(cls, output_folder_paths: Dict[str, Path], output_custom_file_globs_dict: Dict[str, Dict[str, str]], conditional_delete_files_cutoff_date: Optional[datetime.datetime]=None, output_rel_search_dir: Optional[Union[str, Dict[str, str]]]=None, is_dryrun: bool=True, archive: bool=False, debug_print: bool=False) -> List[Path]:
+        """ Glob/mtime cleanup for shared Output folders (``collected_outputs``, ``gen_scripts``, ``collected_figures``).
+
+        Matches session-folder cleanup: ``Path.glob(pattern)``, filesystem mtime vs cutoff, dry-run by default.
+        ``archive=True`` moves matches into each folder's ``OLD/`` instead of unlinking. Paths under ``OLD/`` are skipped.
+
+        Usage:
+            selected_paths = OldFileArchiver.remove_or_archive_old_files_from_output_folders(
+                output_folder_paths={'collected_outputs': collected_outputs_path, 'gen_scripts': scripts_output_path},
+                output_custom_file_globs_dict={'collected_outputs': {'h5': '**/*.h5', 'pkl': '**/*.pkl'}, 'gen_scripts': {'py': '**/*.py'}},
+                conditional_delete_files_cutoff_date=datetime(2026, 12, 23),
+                is_dryrun=True,
+            )
+        """
+        selected_file_list: List[Path] = []
+        archive_folder_name: str = 'OLD'
+
+        if conditional_delete_files_cutoff_date is not None:
+            if conditional_delete_files_cutoff_date.tzinfo is None:
+                cutoff_timestamp = conditional_delete_files_cutoff_date.timestamp()
+            else:
+                cutoff_timestamp = conditional_delete_files_cutoff_date.astimezone(datetime.timezone.utc).timestamp()
+        else:
+            cutoff_timestamp = None
+
+
+        def _subfn_resolve_search_folder(folder_path: Path, rel_search_dir: Optional[str]) -> Path:
+            """ None / '' / '.' / '/' → folder root; otherwise join relative path under folder_path """
+            if rel_search_dir is None:
+                return folder_path
+            _rel = (rel_search_dir or '').strip().strip('/\\')
+            if _rel in ('', '.'):
+                return folder_path
+            return folder_path.joinpath(_rel)
+
+
+        def _subfn_rel_search_dir_for_folder(folder_name: str) -> Optional[str]:
+            if output_rel_search_dir is None:
+                return None
+            if isinstance(output_rel_search_dir, dict):
+                return output_rel_search_dir.get(folder_name)
+            return output_rel_search_dir
+
+
+        def _subfn_is_under_old(a_path: Path) -> bool:
+            return archive_folder_name in a_path.parts
+
+
+        def _subfn_collect_matching_files(search_folder: Path, patterns: Dict[str, str]) -> List[Path]:
+            files: List[Path] = []
+            for desc, pattern in patterns.items():
+                matched_files = list(search_folder.glob(pattern))
+                if debug_print:
+                    print(f'\tLooking for {desc} files with pattern "{pattern}": Found {len(matched_files)} files.')
+                for file_path in matched_files:
+                    if (not file_path.is_file()) or _subfn_is_under_old(file_path):
+                        continue
+                    if cutoff_timestamp is None:
+                        if debug_print:
+                            print(f'\t\tNo cutoff_date provided. Skipping "{file_path.as_posix()}".')
+                        continue
+                    try:
+                        file_mtime = file_path.stat().st_mtime
+                    except OSError as e:
+                        print(f'\t\tError accessing file "{file_path}": {e}')
+                        continue
+                    if file_mtime >= cutoff_timestamp:
+                        if debug_print:
+                            print(f'\t\tSkipping "{file_path.as_posix()}" (modified on {datetime.fromtimestamp(file_mtime)}) - newer than cutoff.')
+                        continue
+                    files.append(file_path)
+                ## END for file_path in matched_files...
+            ## END for desc, pattern in patterns.items()...
+            return files
+
+
+        def _subfn_archive_or_delete_file(a_path: Path, archive_folder: Path) -> bool:
+            action_name: str = 'archive' if archive else 'delete'
+            print(f'\t{"Would " if is_dryrun else ""}{action_name} "{a_path.as_posix()}"...')
+            if is_dryrun:
+                return True
+            try:
+                if archive:
+                    dest_path: Path = archive_folder.joinpath(a_path.name)
+                    shutil.move(str(a_path), str(dest_path))
+                    print(f'\t\tArchived "{a_path.as_posix()}" -> "{dest_path.as_posix()}".')
+                else:
+                    a_path.unlink()
+                    print(f'\t\tDeleted "{a_path.as_posix()}".')
+                return True
+            except OSError as e:
+                print(f'\t\tFailed to {action_name} "{a_path.as_posix()}": {e}')
+                return False
+
+
+        for folder_name, folder_path in output_folder_paths.items():
+            folder_path = Path(folder_path)
+            patterns: Optional[Dict[str, str]] = output_custom_file_globs_dict.get(folder_name)
+            if not patterns:
+                raise ValueError(f'output_custom_file_globs_dict is missing globs for selected folder {folder_name!r}')
+            search_folder: Path = _subfn_resolve_search_folder(folder_path, _subfn_rel_search_dir_for_folder(folder_name))
+            print(f'cleaning output folder {folder_name!r}: {search_folder.as_posix()} (archive={archive}, dryrun={is_dryrun})')
+            if not search_folder.is_dir():
+                print(f'\tSkipping missing search folder: {search_folder.as_posix()}')
+                continue
+
+            matched_files: List[Path] = list(dict.fromkeys(_subfn_collect_matching_files(search_folder, patterns)))
+            archive_folder: Path = folder_path.joinpath(archive_folder_name)
+            if archive and (not is_dryrun) and (len(matched_files) > 0):
+                archive_folder.mkdir(parents=False, exist_ok=True)
+
+            for a_path in matched_files:
+                if _subfn_archive_or_delete_file(a_path, archive_folder):
+                    selected_file_list.append(a_path)
+            ## END for a_path in matched_files...
+
+            print(f'\tDone processing output folder "{folder_name}": {len(matched_files)} file(s).')
+        ## END for folder_name, folder_path in output_folder_paths.items()...
+
+        action_word: str = 'archived' if archive else 'deleted'
+        print(f'Total Output-folder files {"would be " if is_dryrun else ""}{action_word}: {len(selected_file_list)}')
+        return selected_file_list
+
+
 
 
 # ==================================================================================================================== #
