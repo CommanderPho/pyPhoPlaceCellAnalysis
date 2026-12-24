@@ -2678,7 +2678,7 @@ class RankOrderGlobalComputationFunctions(AllFunctionEnumeratingMixin, metaclass
                          input_requires=['DirectionalLaps', 'global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz', 'global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values'], output_provides=['RankOrder'], uses=['RankOrderAnalyses'], used_by=[], creation_date='2023-11-08 17:27', related_items=[],
         requires_global_keys=['DirectionalLaps'], provides_global_keys=['RankOrder'],
         validate_computation_test=validate_has_rank_order_results, is_global=True)
-    def perform_rank_order_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, num_shuffles:int=500, minimum_inclusion_fr_Hz:float=5.0, included_qclu_values=[1,2,4,6,7,9], skip_laps=False):
+    def perform_rank_order_shuffle_analysis(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, num_shuffles:Optional[int]=None, minimum_inclusion_fr_Hz:Optional[float]=None, included_qclu_values: Optional[List[int]]=None, skip_laps:Optional[bool]=None):
         """ Performs the computation of the spearman and pearson correlations for the ripple and lap epochs.
 
         Does this not depend on the desired_ripple_decoding_time_bin_size?
@@ -2704,95 +2704,176 @@ class RankOrderGlobalComputationFunctions(AllFunctionEnumeratingMixin, metaclass
         if include_includelist is not None:
             print(f'WARN: perform_rank_order_shuffle_analysis(...): include_includelist: {include_includelist} is specified but include_includelist is currently ignored! Continuing with defaults.')
 
-        print(f'####> perform_rank_order_shuffle_analysis(..., num_shuffles={num_shuffles})')
+        print(f'####> perform_rank_order_shuffle_analysis(..., num_shuffles={num_shuffles}, minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}, included_qclu_values: {included_qclu_values})')
 
         # Needs to store the parameters
         # num_shuffles:int=1000
         # minimum_inclusion_fr_Hz:float=12.0
         # included_qclu_values=[1,2]
 
-        if ('RankOrder' not in global_computation_results.computed_data) or (not hasattr(global_computation_results.computed_data, 'RankOrder')):
+        ## Values explicitly passed are taken to be !overrides! of config values and will be used instead
+        did_change_parameters: bool = False
+        needs_replace_result: bool = False
+
+        _config_minimum_inclusion_fr_Hz = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'minimum_inclusion_fr_Hz', None) ## Check against values in the config:
+        _config_included_qclu_values = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'included_qclu_values', None) ## Check against values in the config:
+        _config_num_shuffles = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'num_shuffles', None)
+
+        _prev_RankOrder_result: Optional[RankOrderComputationsContainer] = global_computation_results.computed_data.get('RankOrder', None) # `getattr(global_computation_results.computed_data, 'RankOrder', None)` won't work due to `DynamicParameters` bug with `getattr`
+        # minimum_inclusion_fr_Hz ____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        if (minimum_inclusion_fr_Hz is not None):
+            print(f'\tWARN: `minimum_inclusion_fr_Hz` is non-None, taking as override: minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}')
+            did_change_parameters = (did_change_parameters or (_config_minimum_inclusion_fr_Hz != minimum_inclusion_fr_Hz)) ## Mark whether a change occured
+            global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz = minimum_inclusion_fr_Hz ## Update the `global_computation_results.computation_config`
+        else:
+            minimum_inclusion_fr_Hz = _config_minimum_inclusion_fr_Hz
+
+        assert (minimum_inclusion_fr_Hz is not None), f"\tWARN: `minimum_inclusion_fr_Hz` is None even after the config block!"
+        if (_prev_RankOrder_result is not None):
+            _prev_RankOrder_result_minimum_inclusion_fr_Hz = getattr(_prev_RankOrder_result, 'minimum_inclusion_fr_Hz', None)
+            needs_replace_result = (needs_replace_result or (_prev_RankOrder_result_minimum_inclusion_fr_Hz != minimum_inclusion_fr_Hz))
+            # global_computation_results.computed_data['RankOrder'].minimum_inclusion_fr_Hz = minimum_inclusion_fr_Hz ## set the new property on the object in-place. This seems unwise as this object will temporary contain a result computed with different parameters
+            if (_prev_RankOrder_result_minimum_inclusion_fr_Hz != minimum_inclusion_fr_Hz):
+                print(f'\tWARN: _prev_RankOrder_result_minimum_inclusion_fr_Hz: {_prev_RankOrder_result_minimum_inclusion_fr_Hz} != minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz} RESULT WILL BE REPLACED!')
+
+        # included_qclu_values _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        if (included_qclu_values is not None):
+            print(f'\tWARN: included_qclu_values is non-None, taking as override: included_qclu_values: {included_qclu_values}')    
+            did_change_parameters = (did_change_parameters or (_config_included_qclu_values != included_qclu_values)) ## Mark whether a change occured
+            global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values = included_qclu_values ## Update the `global_computation_results.computation_config`
+        else:
+            included_qclu_values = _config_included_qclu_values
+
+        assert (included_qclu_values is not None), f"\tWARN: `included_qclu_values` is None even after the config block!"
+        if (_prev_RankOrder_result is not None):
+            _prev_RankOrder_result_included_qclu_values = getattr(_prev_RankOrder_result, 'included_qclu_values', None)
+            needs_replace_result = (needs_replace_result or (_prev_RankOrder_result_included_qclu_values != included_qclu_values))
+            # global_computation_results.computed_data['RankOrder'].included_qclu_values = included_qclu_values ## set the new property on the object in-place. This seems unwise as this object will temporary contain a result computed with different parameters
+            if (_prev_RankOrder_result_included_qclu_values != included_qclu_values):
+                print(f'\tWARN: _prev_RankOrder_result_included_qclu_values: {_prev_RankOrder_result_included_qclu_values} != included_qclu_values: {included_qclu_values} RESULT WILL BE REPLACED!')
+
+        # num_shuffles ____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        if (num_shuffles is not None):
+            print(f'\tWARN: `num_shuffles` is non-None, taking as override: num_shuffles: {num_shuffles}')
+            did_change_parameters = (did_change_parameters or (_config_num_shuffles != num_shuffles)) ## Mark whether a change occured
+            global_computation_results.computation_config.rank_order_shuffle_analysis.num_shuffles = num_shuffles ## Update the `global_computation_results.computation_config`
+        else:
+            num_shuffles = _config_num_shuffles
+
+        assert (num_shuffles is not None), f"\tWARN: `num_shuffles` is None even after the config block!"
+        ## Do not compare or store `num_shuffles` on the previous RankOrder result. Repeated runs with the same inclusion parameters accumulate additional shuffles into the existing result.
+
+        # skip_laps ____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        _config_skip_laps = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'skip_laps', None)
+        if (skip_laps is not None):
+            print(f'\tWARN: `skip_laps` is non-None, taking as override: skip_laps: {skip_laps}')
+            did_change_parameters = (did_change_parameters or (_config_skip_laps != skip_laps)) ## Mark whether a change occured
+            global_computation_results.computation_config.rank_order_shuffle_analysis.skip_laps = skip_laps ## Update the `global_computation_results.computation_config`
+        else:
+            skip_laps = _config_skip_laps
+
+        assert (skip_laps is not None), f"\tWARN: `skip_laps` is None even after the config block!"
+
+
+        if ('RankOrder' not in global_computation_results.computed_data) or needs_replace_result:
             # initialize
             global_computation_results.computed_data['RankOrder'] = RankOrderComputationsContainer(LR_ripple=None, RL_ripple=None, LR_laps=None, RL_laps=None,
                                                                                                    minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz,
                                                                                                    included_qclu_values=included_qclu_values,
                                                                                                    is_global=True)
 
-        global_computation_results.computed_data['RankOrder'].included_qclu_values = included_qclu_values
+        
         global_computation_results.computed_data['RankOrder'].minimum_inclusion_fr_Hz = minimum_inclusion_fr_Hz
+        global_computation_results.computed_data['RankOrder'].included_qclu_values = included_qclu_values
 
 
-        ## Update the `global_computation_results.computation_config`
-        global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz = minimum_inclusion_fr_Hz
-        global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values = included_qclu_values
-        global_computation_results.computation_config.rank_order_shuffle_analysis.num_shuffles = num_shuffles
-            
+        # ## Update the `global_computation_results.computation_config`
+        # global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz = minimum_inclusion_fr_Hz
+        # global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values = included_qclu_values
+        # global_computation_results.computation_config.rank_order_shuffle_analysis.num_shuffles = num_shuffles
 
-        ## Laps Rank-Order Analysis:
-        if not skip_laps:
-            print(f'\t##> computing Laps rank-order shuffles:')
-            print(f'\t\tnum_shuffles: {num_shuffles}, minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz} Hz')
-            # _laps_outputs = RankOrderAnalyses.main_laps_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='center_of_mass')
-            _laps_outputs = RankOrderAnalyses.main_laps_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='median', minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
-            # _laps_outputs = RankOrderAnalyses.main_laps_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='first')
-            (LR_laps_outputs, RL_laps_outputs, laps_paired_tests)  = _laps_outputs
-            global_computation_results.computed_data['RankOrder'].LR_laps = LR_laps_outputs
-            global_computation_results.computed_data['RankOrder'].RL_laps = RL_laps_outputs
+        ## Check against values in the config:
+        _config_minimum_inclusion_fr_Hz = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'minimum_inclusion_fr_Hz', None)
+        _config_included_qclu_values = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'included_qclu_values', None)
+        _config_num_shuffles = getattr(global_computation_results.computation_config.rank_order_shuffle_analysis, 'num_shuffles', None)
 
+
+        if (_config_minimum_inclusion_fr_Hz is not None) and (_config_minimum_inclusion_fr_Hz != minimum_inclusion_fr_Hz):
+            print(f'\t!!WARN: post-init _config_minimum_inclusion_fr_Hz: {_config_minimum_inclusion_fr_Hz} != minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}')
+
+        if (_config_included_qclu_values is not None) and (_config_included_qclu_values != included_qclu_values):
+            print(f'\t!!WARN: post-init _config_included_qclu_values: {_config_included_qclu_values} != included_qclu_values: {included_qclu_values}')
+
+        if (_config_num_shuffles is not None) and (_config_num_shuffles != num_shuffles):
+            print(f'\t!!WARN: post-init _config_num_shuffles: {_config_num_shuffles} != num_shuffles: {num_shuffles}')
+
+        if (needs_replace_result or did_change_parameters):
+
+            ## Laps Rank-Order Analysis:
+            if not skip_laps:
+                print(f'\t##> computing Laps rank-order shuffles:')
+                print(f'\t\tnum_shuffles: {num_shuffles}, minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz} Hz')
+                # _laps_outputs = RankOrderAnalyses.main_laps_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='center_of_mass')
+                _laps_outputs = RankOrderAnalyses.main_laps_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='median', minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+                # _laps_outputs = RankOrderAnalyses.main_laps_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='first')
+                (LR_laps_outputs, RL_laps_outputs, laps_paired_tests)  = _laps_outputs
+                global_computation_results.computed_data['RankOrder'].LR_laps = LR_laps_outputs
+                global_computation_results.computed_data['RankOrder'].RL_laps = RL_laps_outputs
+
+                try:
+                    print(f'\tdone. building global result.')
+                    directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
+                    selected_spikes_df = deepcopy(global_computation_results.computed_data['RankOrder'].LR_laps.selected_spikes_df) # WARNING: this is only using the `selected_spikes_df` from LR_laps!! This would miss spikes of any RL-specific cells?
+                    # active_epochs = global_computation_results.computed_data['RankOrder'].laps_most_likely_result_tuple.active_epochs
+                    active_epochs = deepcopy(LR_laps_outputs.epochs_df)
+                    track_templates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+                    laps_combined_epoch_stats_df, laps_new_output_tuple = RankOrderAnalyses.pandas_df_based_correlation_computations(selected_spikes_df=selected_spikes_df, active_epochs_df=active_epochs, track_templates=track_templates, num_shuffles=num_shuffles)
+                    # new_output_tuple (output_active_epoch_computed_values, valid_stacked_arrays, real_stacked_arrays, n_valid_shuffles) = laps_new_output_tuple
+                    global_computation_results.computed_data['RankOrder'].laps_combined_epoch_stats_df, global_computation_results.computed_data['RankOrder'].laps_new_output_tuple = laps_combined_epoch_stats_df, laps_new_output_tuple
+                    print(f'done!')
+
+                except (AssertionError, BaseException) as e:
+                    print(f'Issue with Laps computation in new method 2023-12-15: e: {e}')
+                    raise
+
+            ## END `if not skip_laps`
+
+
+            ## Ripple Rank-Order Analysis:
+            print(f'\t##> computing Ripple rank-order shuffles:')
+            _ripples_outputs = RankOrderAnalyses.main_ripples_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='first', minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values) # rank_alignment='first'
+            (LR_ripple_outputs, RL_ripple_outputs, ripple_evts_paired_tests) = _ripples_outputs
+            global_computation_results.computed_data['RankOrder'].LR_ripple = LR_ripple_outputs
+            global_computation_results.computed_data['RankOrder'].RL_ripple = RL_ripple_outputs
+
+            # New method 2023-12-15:
             try:
                 print(f'\tdone. building global result.')
                 directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
-                selected_spikes_df = deepcopy(global_computation_results.computed_data['RankOrder'].LR_laps.selected_spikes_df) # WARNING: this is only using the `selected_spikes_df` from LR_laps!! This would miss spikes of any RL-specific cells?
-                # active_epochs = global_computation_results.computed_data['RankOrder'].laps_most_likely_result_tuple.active_epochs
-                active_epochs = deepcopy(LR_laps_outputs.epochs_df)
+                selected_spikes_df = deepcopy(global_computation_results.computed_data['RankOrder'].LR_ripple.selected_spikes_df)
+                # active_epochs = global_computation_results.computed_data['RankOrder'].ripple_most_likely_result_tuple.active_epochs
+                active_epochs = deepcopy(LR_ripple_outputs.epochs_df)
                 track_templates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
-                laps_combined_epoch_stats_df, laps_new_output_tuple = RankOrderAnalyses.pandas_df_based_correlation_computations(selected_spikes_df=selected_spikes_df, active_epochs_df=active_epochs, track_templates=track_templates, num_shuffles=num_shuffles)
-                # new_output_tuple (output_active_epoch_computed_values, valid_stacked_arrays, real_stacked_arrays, n_valid_shuffles) = laps_new_output_tuple
-                global_computation_results.computed_data['RankOrder'].laps_combined_epoch_stats_df, global_computation_results.computed_data['RankOrder'].laps_new_output_tuple = laps_combined_epoch_stats_df, laps_new_output_tuple
+                ripple_combined_epoch_stats_df, ripple_new_output_tuple = RankOrderAnalyses.pandas_df_based_correlation_computations(selected_spikes_df=selected_spikes_df, active_epochs_df=active_epochs, track_templates=track_templates, num_shuffles=num_shuffles)
+                # new_output_tuple (output_active_epoch_computed_values, valid_stacked_arrays, real_stacked_arrays, n_valid_shuffles) = ripple_new_output_tuple
+                global_computation_results.computed_data['RankOrder'].ripple_combined_epoch_stats_df, global_computation_results.computed_data['RankOrder'].ripple_new_output_tuple = ripple_combined_epoch_stats_df, ripple_new_output_tuple
                 print(f'done!')
 
             except (AssertionError, BaseException) as e:
-                print(f'Issue with Laps computation in new method 2023-12-15: e: {e}')
+                print(f'New method 2023-12-15: e: {e}')
                 raise
 
-        ## END `if not skip_laps`
 
-
-        ## Ripple Rank-Order Analysis:
-        print(f'\t##> computing Ripple rank-order shuffles:')
-        _ripples_outputs = RankOrderAnalyses.main_ripples_analysis(owning_pipeline_reference, num_shuffles=num_shuffles, rank_alignment='first', minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values) # rank_alignment='first'
-        (LR_ripple_outputs, RL_ripple_outputs, ripple_evts_paired_tests) = _ripples_outputs
-        global_computation_results.computed_data['RankOrder'].LR_ripple = LR_ripple_outputs
-        global_computation_results.computed_data['RankOrder'].RL_ripple = RL_ripple_outputs
-
-        # New method 2023-12-15:
-        try:
-            print(f'\tdone. building global result.')
-            directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
-            selected_spikes_df = deepcopy(global_computation_results.computed_data['RankOrder'].LR_ripple.selected_spikes_df)
-            # active_epochs = global_computation_results.computed_data['RankOrder'].ripple_most_likely_result_tuple.active_epochs
-            active_epochs = deepcopy(LR_ripple_outputs.epochs_df)
-            track_templates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
-            ripple_combined_epoch_stats_df, ripple_new_output_tuple = RankOrderAnalyses.pandas_df_based_correlation_computations(selected_spikes_df=selected_spikes_df, active_epochs_df=active_epochs, track_templates=track_templates, num_shuffles=num_shuffles)
-            # new_output_tuple (output_active_epoch_computed_values, valid_stacked_arrays, real_stacked_arrays, n_valid_shuffles) = ripple_new_output_tuple
-            global_computation_results.computed_data['RankOrder'].ripple_combined_epoch_stats_df, global_computation_results.computed_data['RankOrder'].ripple_new_output_tuple = ripple_combined_epoch_stats_df, ripple_new_output_tuple
-            print(f'done!')
-
-        except (AssertionError, BaseException) as e:
-            print(f'New method 2023-12-15: e: {e}')
-            raise
-
-
-        ## Requires "New method 2023-12-15" result
-        # Set the global result:
-        try:
-            print(f'\tdone. building global result.')
-            global_computation_results.computed_data['RankOrder'].adding_active_aclus_info()
-            global_computation_results.computed_data['RankOrder'].ripple_most_likely_result_tuple, global_computation_results.computed_data['RankOrder'].laps_most_likely_result_tuple = RankOrderAnalyses.most_likely_directional_rank_order_shuffling(owning_pipeline_reference)
-        
-        except (AssertionError, BaseException) as e:
-            print(f'Issue with `RankOrderAnalyses.most_likely_directional_rank_order_shuffling(...)` e: {e}')
-            raise
+            ## Requires "New method 2023-12-15" result
+            # Set the global result:
+            try:
+                print(f'\tdone. building global result.')
+                global_computation_results.computed_data['RankOrder'].adding_active_aclus_info()
+                global_computation_results.computed_data['RankOrder'].ripple_most_likely_result_tuple, global_computation_results.computed_data['RankOrder'].laps_most_likely_result_tuple = RankOrderAnalyses.most_likely_directional_rank_order_shuffling(owning_pipeline_reference)
+            
+            except (AssertionError, BaseException) as e:
+                print(f'Issue with `RankOrderAnalyses.most_likely_directional_rank_order_shuffling(...)` e: {e}')
+                raise
 
 
         print(f'< done with `perform_rank_order_shuffle_analysis(...)`')
@@ -3304,7 +3385,7 @@ class RankOrderGlobalDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Dis
             print(f'minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}')
 
             ## RankOrderRastersDebugger:
-            _out_rank_order_event_raster_debugger = RankOrderRastersDebugger.init_rank_order_debugger(global_spikes_df, ripple_result_tuple.active_epochs, track_templates, rank_order_results.RL_ripple.selected_spikes_fragile_linear_neuron_IDX_dict, rank_order_results.LR_ripple.selected_spikes_fragile_linear_neuron_IDX_dict)
+            _out_rank_order_event_raster_debugger = RankOrderRastersDebugger.init_rank_order_debugger(global_spikes_df, ripple_result_tuple.active_epochs, track_templates, rank_order_results, rank_order_results.RL_ripple.selected_spikes_fragile_linear_neuron_IDX_dict, rank_order_results.LR_ripple.selected_spikes_fragile_linear_neuron_IDX_dict)
 
             return _out_rank_order_event_raster_debugger
 
@@ -3324,10 +3405,9 @@ class RankOrderGlobalDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Dis
         if include_includelist is None:
             include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
 
-        long_epoch_name = include_includelist[0] # 'maze1_PYR'
-        short_epoch_name = include_includelist[1] # 'maze2_PYR'
-        assert len(include_includelist) > 2
-        global_epoch_name = include_includelist[-1] # 'maze_PYR'
+        # For kdiba: Primary/Secondary == Long/Short (maze1_any / maze2_any), not maze1_odd / maze2_odd.
+        long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.safe_resolve_PrimarySecondaryGlobal_epoch_names(include_includelist)
+        assert (global_epoch_name != '') and (global_epoch_name is not None)
 
         directional_laps_results = global_computation_results.computed_data['DirectionalLaps']
         assert 'RankOrder' in global_computation_results.computed_data, f"as of 2023-11-30 - RankOrder is required to determine the appropriate 'minimum_inclusion_fr_Hz' to use. Previously None was used."

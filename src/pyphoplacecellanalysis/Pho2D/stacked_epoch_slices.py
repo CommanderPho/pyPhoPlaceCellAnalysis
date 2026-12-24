@@ -1333,13 +1333,23 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
 
     @staticmethod
     def _subfn_helper_build_paginator(active_filter_epochs, filter_epochs_decoder_result, max_subplots_per_page, debug_print, active_marginal_fn) -> Paginator:
+        ## Normalize Epoch/DataFrame first so label bootstrap works for both (custom-sort resync passes DataFrame to avoid Epoch start-resort):
+        if isinstance(active_filter_epochs, pd.DataFrame):
+            epochs_df = active_filter_epochs
+        elif isinstance(active_filter_epochs, Epoch):
+            epochs_df = active_filter_epochs.to_dataframe()
+        else:
+            raise NotImplementedError
+        n_epochs: int = len(epochs_df)
+
         epoch_labels = filter_epochs_decoder_result.epoch_description_list.copy()
-        if epoch_labels is None or len(epoch_labels) < active_filter_epochs.n_epochs:
-            if 'label' not in active_filter_epochs._df.columns:
-                active_filter_epochs._df['label'] = active_filter_epochs._df.index.to_numpy() # integer ripple indexing
+        if epoch_labels is None or len(epoch_labels) < n_epochs:
+            if 'label' not in epochs_df.columns:
+                epochs_df = epochs_df.copy()
+                epochs_df['label'] = epochs_df.index.to_numpy() # integer ripple indexing
             # active_filter_epochs.labels ?
-            active_labels = active_filter_epochs._df['label'].to_numpy()
-            # active_labels = np.arange(active_filter_epochs.n_epochs)
+            active_labels = epochs_df['label'].to_numpy()
+            # active_labels = np.arange(n_epochs)
             epoch_labels = np.array([f"Epoch[{epoch_idx}]" for epoch_idx in active_labels])
             if debug_print:
                 print(f'epoch_labels: {epoch_labels}')
@@ -1352,14 +1362,6 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
             posterior_containers = filter_epochs_decoder_result.marginal_x_list
 
         # Provide a tuple or list containing equally sized sequences of items:
-        ## Build Epochs:
-        if isinstance(active_filter_epochs, pd.DataFrame):
-            epochs_df = active_filter_epochs
-        elif isinstance(active_filter_epochs, Epoch):
-            epochs_df = active_filter_epochs.to_dataframe()
-        else:
-            raise NotImplementedError
-
         epoch_slices = epochs_df[['start', 'stop']].to_numpy()
         
         epoch_slices_paginator = Paginator.init_from_data((epoch_slices, epoch_labels, time_bin_containers, posterior_containers), max_num_columns=1, max_subplots_per_page=max_subplots_per_page, data_indicies=None, last_figure_subplots_same_layout=False)
@@ -1392,7 +1394,17 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
 
         # self.params.on_secondary_click_item_callbacks['copy_epoch_times_to_clipboard_callback'] = ClickActionCallbacks.copy_epoch_times_to_clipboard_callback
         self.params.on_secondary_click_item_callbacks['log_clicked_epoch_times_to_message_box_callback'] = ClickActionCallbacks.log_clicked_epoch_times_to_message_box_callback
-        
+
+
+    @classmethod
+    def _configure_time_axis_seconds_formatter(cls, curr_ax, nbins: int = 6):
+        """ Absolute time in seconds; sparse ticks; never scientific / offset notation. """
+        from matplotlib.ticker import MaxNLocator, ScalarFormatter
+        curr_ax.xaxis.set_major_locator(MaxNLocator(nbins=nbins))
+        fmt = ScalarFormatter(useOffset=False)
+        fmt.set_scientific(False)
+        curr_ax.xaxis.set_major_formatter(fmt)
+
 
     @function_attributes(short_name=None, tags=['update', 'jump-to-page', 'page', 'callback'], input_requires=[], output_provides=[], uses=['plot_1D_most_likely_position_comparsions', '_pagination_helper_plot_single_epoch_slice'], used_by=[], creation_date='2023-08-12 00:00', related_items=[])
     def on_jump_to_page(self, page_idx: int):
@@ -1498,6 +1510,8 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
                     
                 curr_ax.set_xlim(*curr_epoch_slice)
                 curr_ax.set_title(f'') # needs to be set to empty string '' because this is the title that appears above each subplot/slice
+                time_axis_max_nbins: int = int(self.params.setdefault('time_axis_max_nbins', 6))
+                self._configure_time_axis_seconds_formatter(curr_ax, nbins=time_axis_max_nbins)
                 # Update selections:
                 assert curr_slice_idx in self.params.is_selected, f"curr_slice_idx: {curr_slice_idx} is not in self.params.is_selected!"
                 curr_is_selected: bool = self.params.is_selected[curr_slice_idx] # need to get whether the data indicies (curr_slice_idxs) are selected
@@ -1763,12 +1777,15 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
 
     @function_attributes(short_name=None, tags=['data-overlays', 'add'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-08-12 00:00', related_items=['remove_data_overlays'])
     def add_data_overlays(self, decoder_decoded_epochs_result, included_columns=None, defer_refresh=False):
-        """ builds the Radon Transforms and Weighted Correlation data for this decoder and adds them to the plot.
+        """ builds the Radon Transforms and Overlay Labels (wcorr/heuristic/radon corner text) data for this decoder and adds them to the plot.
         
         I think decoder_decoded_epochs_result:DecodedFilterEpochsResult
+
+        When `included_columns` is None/empty, load columns are expanded from the enable flags
+        (`enable_radon_transform_info` -> radon columns; `enable_overlay_labels_info` -> wcorr/heuristic columns), mirroring the multi-decoder wrapper.
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import RadonTransformPlotDataProvider
-        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import WeightedCorrelationPaginatedPlotDataProvider
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import OverlayLabelsPaginatedPlotDataProvider
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import DecodedPositionsPlotDataProvider, DecodedSequenceAndHeuristicsPlotDataProvider, MarginalLabelsPlotDataProvider
         # from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import TrainTestSplitPlotDataProvider, TrainTestSplitPlotData
         # self: PaginatedFigureController
@@ -1778,16 +1795,60 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
         ## Choose which columns from the filter_epochs dataframe to include on the plot.
         if included_columns is None:
             included_columns = []
+        else:
+            included_columns = list(included_columns)
 
-        # Build Radon Transforms and add them:
-        radon_transform_epochs_data = RadonTransformPlotDataProvider.decoder_build_single_radon_transform_data(deepcopy(decoder_decoded_epochs_result), included_columns=included_columns)
-        if radon_transform_epochs_data is not None:
+        radon_column_names: List[str] = list(RadonTransformPlotDataProvider.column_names) # ['radon', 'velocity', 'intercept', 'speed']
+        overlay_label_column_names: List[str] = list(OverlayLabelsPaginatedPlotDataProvider.get_column_names()) # wcorr/P_decoder/pearsonr + heuristic keys
+
+        if len(included_columns) == 0:
+            # Default: extend from master enable flags when caller did not pass an explicit list
+            if bool(self.params.get('enable_radon_transform_info', False)):
+                included_columns.extend(deepcopy(radon_column_names))
+            if bool(self.params.get('enable_overlay_labels_info', False)):
+                included_columns.extend(deepcopy(overlay_label_column_names))
+        else:
+            # Explicit request: provider defaults are only applied to params when the key is missing (`add_data_to_pagination_controller`), so an init-time `False`
+            # would otherwise stay sticky and keep the artists hidden even though the data registered. Force-enable the matching gates and ensure radon has its structural columns.
+            requested_set = set(included_columns)
+            if len(requested_set.intersection(radon_column_names)) > 0:
+                self.params['enable_radon_transform_info'] = True
+                for a_structural_col in ['velocity', 'intercept', 'speed']:
+                    if a_structural_col not in requested_set:
+                        included_columns.append(a_structural_col)
+                        requested_set.add(a_structural_col)
+                ## END for a_structural_col in ['velocity', 'intercept', 'speed']....
+
+            if len(requested_set.intersection(overlay_label_column_names)) > 0:
+                self.params['enable_overlay_labels_info'] = True
+        ## END if len(included_columns) == 0...
+
+        # Resolve n_neighbours for scoring-band overlay (pipeline default margin=4.0 cm)
+        pos_bin_edges = deepcopy(self.params.xbin) if (self.params.get('xbin', None) is not None) else None
+        pos_bin_size = self.params.get('pos_bin_size', None)
+        if (pos_bin_size is None) and (pos_bin_edges is not None) and (len(pos_bin_edges) > 1):
+            pos_bin_size = float(np.nanmean(np.diff(np.asarray(pos_bin_edges, dtype=float))))
+        n_neighbours = self.params.get('radon_transform_n_neighbours', None)
+        if n_neighbours is None:
+            margin = float(self.params.get('radon_transform_margin', 4.0))
+            if (pos_bin_size is not None) and (pos_bin_size > 0):
+                n_neighbours = max(int(round(margin / float(pos_bin_size))), 1)
+
+        # Build Radon Transforms and add them (line/band geometry; radon corner text strings consumed by OverlayLabels below):
+        radon_transform_epochs_data = RadonTransformPlotDataProvider.decoder_build_single_radon_transform_data(deepcopy(decoder_decoded_epochs_result), included_columns=included_columns, pos_bin_edges=pos_bin_edges, n_neighbours=n_neighbours)
+        did_add_radon_transform_data: bool = (radon_transform_epochs_data is not None)
+        if did_add_radon_transform_data:
             RadonTransformPlotDataProvider.add_data_to_pagination_controller(self, radon_transform_epochs_data, update_controller_on_apply=False)
+        elif len(set(included_columns).intersection(radon_column_names)) > 0:
+            print(f'add_data_overlays(...): RadonTransform builder returned None for included_columns: {included_columns} (missing structural velocity/intercept/speed columns on active_filter_epochs?) so skipping radon line/band/label')
     
-        # Build Weighted Correlation Data Info and add them:    
-        wcorr_epochs_data = WeightedCorrelationPaginatedPlotDataProvider.decoder_build_single_weighted_correlation_data(deepcopy(decoder_decoded_epochs_result), included_columns=included_columns)
-        if wcorr_epochs_data is not None:
-            WeightedCorrelationPaginatedPlotDataProvider.add_data_to_pagination_controller(self, wcorr_epochs_data, update_controller_on_apply=False)
+        # Build Overlay Labels data (wcorr/heuristic DF scores) and add them. Must be registered after radon so the label callback can read radon_transform_data.
+        # Register even when DF-derived data is None if radon was added, so the radon corner label (owned by OverlayLabels) still renders on radon-only paths.
+        overlay_labels_epochs_data = OverlayLabelsPaginatedPlotDataProvider.decoder_build_single_overlay_labels_data(deepcopy(decoder_decoded_epochs_result), included_columns=included_columns)
+        if (overlay_labels_epochs_data is None) and (len(set(included_columns).intersection(overlay_label_column_names)) > 0):
+            print(f'add_data_overlays(...): OverlayLabels builder returned None for included_columns: {included_columns} so skipping wcorr/heuristic labels')
+        if (overlay_labels_epochs_data is not None) or did_add_radon_transform_data:
+            OverlayLabelsPaginatedPlotDataProvider.add_data_to_pagination_controller(self, (overlay_labels_epochs_data if (overlay_labels_epochs_data is not None) else {}), update_controller_on_apply=False)
 
 
         # Build Decoded Positions Data and add them:    
@@ -1796,7 +1857,19 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
             DecodedPositionsPlotDataProvider.add_data_to_pagination_controller(self, decoded_position_curves_epochs_data, update_controller_on_apply=False)
 
         pos_bin_edges = deepcopy(self.params.xbin)
-        decoder_track_length: float = self.params.get('track_length_cm', None)
+
+        decoder_track_length: Optional[float] = self.params.get('track_length_cm', None)
+        if decoder_track_length is None:
+            # Fallback: resolve the per-decoder scalar from the persisted `track_length_cm_dict` by matching this controller's decoder name (e.g. 'DecodedEpochSlices[long_LR]' -> 'long_LR')
+            track_length_cm_dict = self.params.get('track_length_cm_dict', None)
+            if (track_length_cm_dict is not None) and (len(track_length_cm_dict) > 0):
+                a_controller_name: str = str(self.params.get('name', ''))
+                matching_decoder_names = [a_decoder_name for a_decoder_name in track_length_cm_dict.keys() if (a_decoder_name in a_controller_name)]
+                if len(matching_decoder_names) == 1:
+                    decoder_track_length = track_length_cm_dict[matching_decoder_names[0]]
+                    self.params['track_length_cm'] = decoder_track_length ## cache for subsequent calls
+            ## END if (track_length_cm_dict is not None) and (len(track_length_cm_dict) > 0)...
+        ## END if decoder_track_length is None...
         # heuristic_kwargs = self.params.get('heuristic_kwargs', dict(same_thresh_fraction_of_track = 0.075, max_jump_distance_cm = 60, max_ignore_bins = 2))
         data_overlay_heuristic_kwargs = self.params.get('data_overlay_heuristic_kwargs', dict(same_thresh_fraction_of_track = 0.075, max_jump_distance_cm = 60, max_ignore_bins = 2))
         # assert decoder_track_length is not None
@@ -1822,14 +1895,14 @@ class DecodedEpochSlicesPaginatedFigureController(PaginatedFigureController):
 
     @function_attributes(short_name=None, tags=['data-overlays', 'remove'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-08-12 00:00', related_items=['add_data_overlays'])
     def remove_data_overlays(self, defer_refresh=False):
-        """ builds the Radon Transforms and Weighted Correlation data for this decoder and adds them to the plot.
+        """ removes the Radon Transforms and Overlay Labels data for this decoder from the plot.
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import RadonTransformPlotDataProvider
-        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import WeightedCorrelationPaginatedPlotDataProvider
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import OverlayLabelsPaginatedPlotDataProvider
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import DecodedPositionsPlotDataProvider, DecodedSequenceAndHeuristicsPlotDataProvider
 
         RadonTransformPlotDataProvider.remove_data_from_pagination_controller(self, update_controller_on_apply=False)
-        WeightedCorrelationPaginatedPlotDataProvider.remove_data_from_pagination_controller(self, update_controller_on_apply=False)
+        OverlayLabelsPaginatedPlotDataProvider.remove_data_from_pagination_controller(self, update_controller_on_apply=False)
         DecodedPositionsPlotDataProvider.remove_data_from_pagination_controller(self, update_controller_on_apply=False)
         DecodedSequenceAndHeuristicsPlotDataProvider.remove_data_from_pagination_controller(self, update_controller_on_apply=False)
 
@@ -2281,24 +2354,61 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         
     @function_attributes(short_name=None, tags=['data-overlays', 'add'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-08-12 00:00', related_items=['remove_data_overlays'])
     def add_data_overlays(self, included_columns=None, defer_refresh=False):
-        """ builds the Radon Transforms and Weighted Correlation data and adds them to the plot.
+        """ builds the Radon Transforms and Overlay Labels (wcorr/heuristic/radon corner text) data and adds them to the plot.
         
         REFINEMENT: note that it only plots either 'laps' or 'ripple', not both, so it doesn't need all this data.
+
+        A non-empty `included_columns` is treated as the display selection (same role as `visible_overlay_label_keys`):
+            paginated_multi_decoder_decoded_epochs_window.add_data_overlays(included_columns=['radon', 'wcorr'])
+            # equivalent display intent:
+            paginated_multi_decoder_decoded_epochs_window.update_params(visible_overlay_label_keys=['radon', 'wcorr'])
+            paginated_multi_decoder_decoded_epochs_window.refresh_current_page()
+
+        When `included_columns` is None/empty, defaults are taken from enable_radon_transform_info / enable_overlay_labels_info.
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import RadonTransformPlotDataProvider
-        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import WeightedCorrelationPaginatedPlotDataProvider
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import OverlayLabelsPaginatedPlotDataProvider
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import DecodedPositionsPlotDataProvider, DecodedSequenceAndHeuristicsPlotDataProvider
         
         ## Choose which columns from the filter_epochs dataframe to include on the plot.
-        if included_columns is None:
-            included_columns = []
+        user_provided_columns = deepcopy(included_columns) if included_columns else None
+        user_specified_display_columns: bool = (user_provided_columns is not None) and (len(user_provided_columns) > 0)
 
+        if user_specified_display_columns:
+            # Outward-facing key is 'radon' (DF column remains 'score' and is read inside the radon provider)
+            display_label_keys = deepcopy(user_provided_columns)
+            load_columns = deepcopy(display_label_keys)
+            self.update_params(visible_overlay_label_keys=display_label_keys)
+        else:
+            load_columns = []
+            display_label_keys = None
+
+        ## from params
         decoder_decoded_epochs_result_dict = deepcopy(self.decoder_filter_epochs_decoder_result_dict)
         
         ## Add the overlays to each of the four figures:
         for a_name, a_pagination_controller in self.pagination_controllers.items():          
             # a_pagination_controller.params.xbin 
-            a_pagination_controller.add_data_overlays(decoder_decoded_epochs_result=decoder_decoded_epochs_result_dict[a_name], included_columns=included_columns, defer_refresh=True)
+            per_decoder_included_columns = deepcopy(load_columns)
+
+            if not user_specified_display_columns:
+                # Default: extend from master enable flags when caller did not pass an explicit list
+                enable_radon_transform_info = a_pagination_controller.params.get('enable_radon_transform_info', None)
+                if (enable_radon_transform_info is not None) and enable_radon_transform_info:
+                    radon_transform_columns = ['radon', 'velocity', 'intercept', 'speed']
+                    per_decoder_included_columns.extend(radon_transform_columns)
+
+                enable_overlay_labels_info = a_pagination_controller.params.get('enable_overlay_labels_info', None)
+                if (enable_overlay_labels_info is not None) and enable_overlay_labels_info:
+                    wcorr_columns = ['wcorr', 'P_decoder', 'pearsonr']
+                    per_decoder_included_columns.extend(wcorr_columns)
+
+            track_length_cm_dict = a_pagination_controller.params.get('track_length_cm_dict', None)
+            if (track_length_cm_dict is not None) and (a_name in track_length_cm_dict):
+                a_pagination_controller.params.track_length_cm = track_length_cm_dict[a_name] ## per-decoder scalar used by child add_data_overlays
+            a_pagination_controller.add_data_overlays(decoder_decoded_epochs_result=decoder_decoded_epochs_result_dict[a_name], included_columns=per_decoder_included_columns, defer_refresh=True)
+        ## END for a_name, a_pagination_controller in self.pagination_controllers.items()...
+
 
         if not defer_refresh:
             self.refresh_current_page()
@@ -2338,7 +2448,10 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         
         decoder_names: List[str] = track_templates.get_decoder_names()
         
-        track_length_dict = track_templates.get_track_length_dict()
+        track_length_cm_dict = params_kwargs.pop('track_length_cm_dict', None)
+        if track_length_cm_dict is None:
+            track_length_cm_dict = track_templates.get_track_length_dict()
+        params_kwargs['track_length_cm_dict'] = deepcopy(track_length_cm_dict) ## persist on every child controller so later `add_data_overlays(...)` calls can re-resolve the per-decoder `track_length_cm` (needed for heuristics overlays)
         
         controlling_pagination_item_name: str = decoder_names[0] # first item # 'long_LR'
         # controlled_pagination_controller_names_list = decoder_names[1:]
@@ -2355,7 +2468,7 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
                 else:
                     curr_params_kwargs['disable_y_label'] = True
                     
-            curr_params_kwargs['track_length_cm'] = track_length_dict[a_name] ## get the track length in cm
+            curr_params_kwargs['track_length_cm'] = track_length_cm_dict[a_name] ## get the track length in cm from track_length_cm_dict
 
             # a_name: str = 
             a_decoder_decoded_epochs_result: DecodedFilterEpochsResult = decoder_decoded_epochs_result_dict[a_name] # DecodedFilterEpochsResult
@@ -2364,7 +2477,7 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
                                                                                                 xbin=a_decoder.xbin, global_pos_df=curr_active_pipeline.sess.position.df,
                                                                                                 a_name=f'DecodedEpochSlices[{a_name}]', active_context=curr_active_pipeline.build_display_context_for_session(display_fn_name='DecodedEpochSlices', epochs=epochs_name, decoder=a_name),
                                                                                                 max_subplots_per_page=max_subplots_per_page, debug_print=debug_print, included_epoch_indicies=included_epoch_indicies, params_kwargs=curr_params_kwargs) # , save_figure=save_figure
-
+        ## END for i, (a_name, a_decoder) in enumerate(track_templates.get_decoders_dict().items())...
 
         # Constrains each of the plotters at least to the minimum height:
         for a_name, a_pagination_controller in pagination_controller_dict.items():
@@ -2805,12 +2918,24 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
             paginated_multi_decoder_decoded_epochs_window.update_params(posterior_heatmap_imshow_kwargs = dict(vmin=0.0))
             paginated_multi_decoder_decoded_epochs_window.refresh_current_page()
 
+            # Show only specific overlay label fields (None restores all).
+            # Use 'radon' (not 'score') for the radon quality label (displayed as "radon: ...").
+            # Radon auto-stacks under the full wcorr(+heuristic) label block; radon_label_bbox_y is only a measurement-failure fallback:
+            paginated_multi_decoder_decoded_epochs_window.update_params(visible_overlay_label_keys=['radon', 'wcorr'])
+            paginated_multi_decoder_decoded_epochs_window.refresh_current_page()
+            # Equivalent at add-time (also sets visible_overlay_label_keys):
+            # paginated_multi_decoder_decoded_epochs_window.add_data_overlays(included_columns=['radon', 'wcorr', 'coverage', 'mseq_tcov'])
+            # Fallback Y only if window-extent measurement fails (dynamic stack is preferred):
+            # paginated_multi_decoder_decoded_epochs_window.update_params(radon_label_bbox_y=0.78)
+
 
         """
         # if self.debug_print:
         #     self.ui.print(f'PhoPaginatedMultiDecoderDecodedEpochsWindow.refresh_current_page():') # for page_idx == max_index this is called but doesn't continue
         for a_name, a_pagination_controller in self.pagination_controllers.items():
             a_pagination_controller.params.update(**updated_values)
+        ## END for a_name, a_pagination_controller in self.pagination_controllers.items()....
+
         
     # ==================================================================================================================== #
     # Passthrough methods/properties                                                                                       #
@@ -2907,20 +3032,33 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
                 a_pagination_controller.params.on_middle_click_item_callbacks.pop('copy_epoch_times_to_clipboard_callback', None)
 
     @function_attributes(short_name=None, tags=['spike_raster', 'attached'], input_requires=[], output_provides=[], uses=['_build_attached_raster_viewer', '_apply_xticks_to_pyqtgraph_plotitem'], used_by=[], creation_date='2024-09-25 15:50', related_items=[])
-    def build_attached_raster_viewer_widget(self, track_templates, active_spikes_df: pd.DataFrame, filtered_epochs_df: pd.DataFrame,  enable_adding_to_embedded_dockarea: bool=True) -> Tuple["RankOrderRastersDebugger", Callable]:
+    def build_attached_raster_viewer_widget(self, track_templates, active_spikes_df: pd.DataFrame, filtered_epochs_df: pd.DataFrame, enable_adding_to_embedded_dockarea: bool=True,
+                                            include_pseudo2D_raster: bool = True, pseudo2D_decoder=None) -> Tuple["RankOrderRastersDebugger", Callable]:
         """ Plots a synchronized raster_viewer_widget for the epochs in 
         Usage:
             from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
             
             __out_ripple_rasters, update_attached_raster_viewer_epoch_callback = paginated_multi_decoder_decoded_epochs_window.build_attached_raster_viewer_widget(track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_epochs_df=long_like_during_post_delta_only_filter_epochs_df) # Long-like-during-post-delta
 
+        include_pseudo2D_raster: when True (default), adds a 5th spikes-raster dock for the merged Pseudo2D decoder
+        (`pseudo2D_decoder` or `DirectionalMergedDecoders.all_directional_pf1D_Decoder`), sharing the 1D unit colormap.
         """
         from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
         from pyphocorehelpers.gui.Qt.widget_positioning_helpers import WidgetPositioningHelpers, DesiredWidgetLocation, WidgetGeometryInfo
 
         print(f'Middle-click any epoch to adjust the Attached Raster Window to that epoch.')
         
-        _out_ripple_rasters: RankOrderRastersDebugger = _build_attached_raster_viewer(self, track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_ripple_simple_pf_pearson_merged_df=filtered_epochs_df)
+        _out_ripple_rasters: RankOrderRastersDebugger = _build_attached_raster_viewer(self, track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_ripple_simple_pf_pearson_merged_df=filtered_epochs_df,
+                                                                                     pseudo2D_decoder=(pseudo2D_decoder if include_pseudo2D_raster else None))
+
+        if include_pseudo2D_raster:
+            if pseudo2D_decoder is not None:
+                _out_ripple_rasters.add_pseudo2D_spikes_raster(pseudo2D_decoder=pseudo2D_decoder)
+            else:
+                print('WARN: include_pseudo2D_raster=True but pseudo2D_decoder is None; pass DirectionalMergedDecoders.all_directional_pf1D_Decoder.')
+            ## END if pseudo2D_decoder is not None...
+        ## END if include_pseudo2D_raster...
+
 
 
         ## Get the time bin within the clicked epoch
@@ -3136,9 +3274,9 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         params_kwargs = dict(skip_plotting_measured_positions=True, skip_plotting_most_likely_positions=True, isPaginatorControlWidgetBackedMode=True) | params_kwargs ## merge 
         params_kwargs = {'max_subplots_per_page': 10, 'scrollable_figure': False, 'use_AnchoredCustomText': False,
                 'should_suppress_callback_exceptions': False, 'isPaginatorControlWidgetBackedMode': True,
-                'enable_update_window_title_on_page_change': False, 'build_internal_callbacks': True, 'debug_print': True, 'skip_plotting_measured_positions': True,  'enable_decoded_most_likely_position_curve': False, 
+                'enable_update_window_title_on_page_change': False, 'build_internal_callbacks': True, 'debug_print': False, 'skip_plotting_measured_positions': True,  'enable_decoded_most_likely_position_curve': False, 
                                                                                                     'enable_decoded_sequence_and_heuristics_curve': False, 'show_pre_merged_debug_sequences': False, 'show_heuristic_criteria_filter_epoch_inclusion_status': False,
-                                                                                                     'enable_radon_transform_info': False, 'enable_weighted_correlation_info': False, 'enable_weighted_corr_data_provider_modify_axes_rect': False, 'enable_marginal_labels': True, 'marginal_y_bin_labels': marginal_y_bin_labels} | params_kwargs
+                                                                                                     'enable_radon_transform_info': False, 'enable_overlay_labels_info': False, 'enable_overlay_labels_modify_axes_rect': False, 'enable_marginal_labels': True, 'marginal_y_bin_labels': marginal_y_bin_labels} | params_kwargs
         
         print(f'params_kwargs: {params_kwargs}')
         
@@ -3222,9 +3360,16 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
             from pyphoplacecellanalysis.GUI.PyQtPlot.DockingWidgets.DynamicDockDisplayAreaContent import CustomDockDisplayConfig, get_utility_dock_colors
             print(f'moving yellow-blue marginals attached window into main window dock...')
             yellowBlueMarginal_dock_name: str = 'yellowBlueMarginal'
+            relative_dock = self.find_display_dock('short_RL')
+            assert relative_dock is not None
+            # Embedding reparents mw so later showEvent/setWindowTitle would overwrite this window's title.
+            saved_window_title = self.windowTitle()
             self.contents.dock_configs[yellowBlueMarginal_dock_name] = CustomDockDisplayConfig(custom_get_colors_callback_fn=get_utility_dock_colors, showCloseButton=False)
-            self.contents.dock_widgets[yellowBlueMarginal_dock_name] = self.add_display_dock(identifier=yellowBlueMarginal_dock_name, widget=a_win, dockSize=(430,780), dockAddLocationOpts=['right'],
+            self.contents.dock_widgets[yellowBlueMarginal_dock_name] = self.add_display_dock(identifier=yellowBlueMarginal_dock_name, widget=a_win, dockSize=(430,780), dockAddLocationOpts=['right', relative_dock],
                                                                                       display_config=self.contents.dock_configs[yellowBlueMarginal_dock_name], autoOrientation=False)
+            # Keep dock title via Dock identifier; stop mw.showEvent from re-applying YellowBlue's name to the parent window.
+            a_yellow_blue_controller.ui.mw.params.window_title = saved_window_title
+            self.setWindowTitle(saved_window_title)
 
         else:
             ## separate window        
@@ -3266,8 +3411,10 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
 
 
     @function_attributes(short_name=None, tags=['export', 'image', 'marginal'], input_requires=[], output_provides=[], uses=['PosteriorExporting._perform_export_current_epoch_marginal_and_raster_images'], used_by=['cls.export_all_epochs_to_images'], creation_date='2024-10-09 16:29', related_items=[])
-    def export_current_epoch_marginal_and_raster_images(self, directional_merged_decoders_result, root_export_path: Path, active_context: Optional[IdentifyingContext]=None):
+    def export_current_epoch_marginal_and_raster_images(self, directional_merged_decoders_result, root_export_path: Path, active_context: Optional[IdentifyingContext]=None, include_pseudo2D_raster: bool = True, **kwargs):
         """ Export Marginal Pseudo2D posteriors and rasters for middle-clicked epochs
+
+        include_pseudo2D_raster: when True (default), also writes `pseudo2D_raster.png` for the merged all_directional decoder.
         
 
         Usage:        
@@ -3306,6 +3453,8 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
             filtered_decoder_filter_epochs_decoder_result_dict=self.decoder_filter_epochs_decoder_result_dict, epoch_id_identifier_str=epoch_id_identifier_str,
             active_session_context=active_context, 
             root_export_path = root_export_path,
+            include_pseudo2D_raster=include_pseudo2D_raster,
+            **kwargs,
         )
         print(f"exported to '{epoch_specific_folder}'")
         return epoch_specific_folder, (out_image_save_tuple_dict, _out_rasters_save_paths, merged_img_save_path)
@@ -3389,12 +3538,16 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
                                                 active_decoder_decoded_epochs_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], directional_decoders_epochs_decode_result: "DecoderDecodedEpochsResult", 
                                                 active_filter_epochs_df: pd.DataFrame, known_epochs_type='ripple', title='Long-like post-Delta Ripples Only', **kwargs):
         """ 
-        Plots 3 connected windows: the main decoded position posteriors, the track identity posteriors, and the rasters
+        Plots 3 connected windows: the main decoded position posteriors, the track identity posteriors, and the rasters.
 
+        Pass `enable_directional_template_debugger=False` to skip creating the Pho Directional Template Debugger window.
         """
         from neuropy.utils.matplotlib_helpers import get_heatmap_cmap
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import co_filter_epochs_and_spikes
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import get_proper_global_spikes_df
+
+        enable_directional_template_debugger: bool = kwargs.pop('enable_directional_template_debugger', True)
+        include_pseudo2D_raster: bool = kwargs.pop('include_pseudo2D_raster', True)
 
         ## INPUTS: curr_active_pipeline, track_templates, active_spikes_df, active_decoder_decoded_epochs_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], known_epochs_type='ripple', title='Long-like post-Delta Ripples Only'
         assert known_epochs_type in ['ripple', 'laps'], f"known_epochs_type: '{known_epochs_type}' should be either 'ripple' or 'laps'"
@@ -3415,7 +3568,6 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         directional_merged_decoders_result = curr_active_pipeline.global_computation_results.computed_data['DirectionalMergedDecoders'] # DirectionalPseudo2DDecodersResult, pull from global computations
 
 
-        
         _shared_plotting_kwargs = {                # 'debug_print': True,
                 'max_subplots_per_page': kwargs.get('params_kwargs', {}).get('max_subplots_per_page', 3),
                 'scrollable_figure': kwargs.get('params_kwargs', {}).get('scrollable_figure', False),
@@ -3431,8 +3583,8 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         params_kwargs = {'known_epochs_type': known_epochs_type,
                          'enable_per_epoch_action_buttons': False,
                 'skip_plotting_most_likely_positions': True, 'skip_plotting_measured_positions': True, 
-                'enable_decoded_most_likely_position_curve': False, 'enable_decoded_sequence_and_heuristics_curve': False, 'enable_radon_transform_info': False, 'enable_weighted_correlation_info': False,
-                # 'enable_radon_transform_info': False, 'enable_weighted_correlation_info': False,
+                'enable_decoded_most_likely_position_curve': False, 'enable_decoded_sequence_and_heuristics_curve': False, 'enable_radon_transform_info': False, 'enable_overlay_labels_info': False,
+                # 'enable_radon_transform_info': False, 'enable_overlay_labels_info': False,
                 # 'disable_y_label': True,
                 'isPaginatorControlWidgetBackedMode': True,
                 'enable_update_window_title_on_page_change': False, 'build_internal_callbacks': True,
@@ -3450,14 +3602,11 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
             **kwargs,
         )
         
-        # Build Raster Widget ________________________________________________________________________________________________ #
-        ripple_rasters_plot_tuple = paginated_multi_decoder_decoded_epochs_window.build_attached_raster_viewer_widget(track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_epochs_df=active_filter_epochs_df) 
-        _out_ripple_rasters, update_attached_raster_viewer_epoch_callback = ripple_rasters_plot_tuple    
-        ## Attach TemplateViewer to raster:
-        _out_directional_template_pfs_debugger, debug_update_paired_directional_template_pfs_debugger = _out_ripple_rasters.plot_attached_directional_templates_pf_debugger(curr_active_pipeline=curr_active_pipeline)
-        # Accessible via `directional_template_pfs_debugger = paginated_multi_decoder_decoded_epochs_window.ui.attached_ripple_rasters_widget.ui.controlled_references['directional_template_pfs_debugger']`
-
-        # Build Yellow-Blue Marginal Widget __________________________________________________________________________________ #        
+        # Build Yellow-Blue Marginal Widget __________________________________________________________________________________ #
+        # Attach before rasters so YellowBlue joins the decoded row as a peer; rasters top strip then spans all 5 columns.
+        # Save title: embedding YellowBlue then adding the rasters top dock can re-show child matplotlib widgets, whose
+        # showEvent calls window().setWindowTitle(...) and would otherwise overwrite this main window title.
+        saved_window_title = paginated_multi_decoder_decoded_epochs_window.windowTitle()
         _build_attached_yellow_blue_track_identity_marginal_window_kwargs_DICT = {'ripple': dict(decoding_time_bin_size=directional_decoders_epochs_decode_result.ripple_decoding_time_bin_size, name='TrackIdentity_Marginal_Ripples', filter_epochs_decoder_result=deepcopy(directional_merged_decoders_result.all_directional_ripple_filter_epochs_decoder_result)),
             'laps': dict(decoding_time_bin_size=directional_decoders_epochs_decode_result.laps_decoding_time_bin_size, name='TrackIdentity_Marginal_Laps', filter_epochs_decoder_result=deepcopy(directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result)),
         }
@@ -3468,6 +3617,17 @@ class PhoPaginatedMultiDecoderDecodedEpochsWindow(PhoDockAreaContainingWindow):
         yellow_blue_trackID_marginals_plot_tuple = paginated_multi_decoder_decoded_epochs_window.build_attached_yellow_blue_track_identity_marginal_window(directional_merged_decoders_result, global_session=global_session, filter_epochs=deepcopy(active_filter_epochs_df), epochs_name=known_epochs_type, 
                                                                                                                                                            **active_build_attached_yellow_blue_track_identity_marginal_window_kwargs, **_shared_plotting_kwargs,
                                                                                                                                                            active_context=yellow_blue_plot_context)
+
+        # Build Raster Widget ________________________________________________________________________________________________ #
+        ripple_rasters_plot_tuple = paginated_multi_decoder_decoded_epochs_window.build_attached_raster_viewer_widget(track_templates=track_templates, active_spikes_df=active_spikes_df, filtered_epochs_df=active_filter_epochs_df,
+                                                                                                                     include_pseudo2D_raster=include_pseudo2D_raster, pseudo2D_decoder=getattr(directional_merged_decoders_result, 'all_directional_pf1D_Decoder', None))
+        _out_ripple_rasters, update_attached_raster_viewer_epoch_callback = ripple_rasters_plot_tuple    
+        ## Attach TemplateViewer to raster (optional):
+        if enable_directional_template_debugger:
+            _out_directional_template_pfs_debugger, debug_update_paired_directional_template_pfs_debugger = _out_ripple_rasters.plot_attached_directional_templates_pf_debugger(curr_active_pipeline=curr_active_pipeline)
+            # Accessible via `directional_template_pfs_debugger = paginated_multi_decoder_decoded_epochs_window.ui.attached_ripple_rasters_widget.ui.controlled_references['directional_template_pfs_debugger']`
+        ## END if enable_directional_template_debugger...
+        paginated_multi_decoder_decoded_epochs_window.setWindowTitle(saved_window_title)
 
         return (app, paginated_multi_decoder_decoded_epochs_window, pagination_controller_dict), ripple_rasters_plot_tuple, yellow_blue_trackID_marginals_plot_tuple
 
@@ -3595,7 +3755,7 @@ def _apply_xticks_to_pyqtgraph_plotitem(plot_item, custom_ticks: List[Tuple]):
 
 
 @function_attributes(short_name=None, tags=['raster', 'attached'], input_requires=[], output_provides=[], uses=[], used_by=['build_attached_raster_viewer_widget'], creation_date='2024-04-29 17:14', related_items=[])
-def _build_attached_raster_viewer(paginated_multi_decoder_decoded_epochs_window: PhoPaginatedMultiDecoderDecodedEpochsWindow, track_templates, active_spikes_df: pd.DataFrame, filtered_ripple_simple_pf_pearson_merged_df: pd.DataFrame):
+def _build_attached_raster_viewer(paginated_multi_decoder_decoded_epochs_window: PhoPaginatedMultiDecoderDecodedEpochsWindow, track_templates, active_spikes_df: pd.DataFrame, filtered_ripple_simple_pf_pearson_merged_df: pd.DataFrame, pseudo2D_decoder=None):
     """ creates a new RankOrderRastersDebugger for use by `paginated_multi_decoder_decoded_epochs_window`.
     
     You can middle-click on any epoch heatmap in `paginated_multi_decoder_decoded_epochs_window` to display that corresponding epoch in the RankOrderRastersDebugger
@@ -3617,10 +3777,15 @@ def _build_attached_raster_viewer(paginated_multi_decoder_decoded_epochs_window:
     # long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
     # global_spikes_df = deepcopy(curr_active_pipeline.computation_results[global_epoch_name]['computed_data'].pf1D.spikes_df)
     global_spikes_df = deepcopy(active_spikes_df)
+    _init_kwargs = {}
+    if pseudo2D_decoder is not None:
+        _init_kwargs['pseudo2D_decoder'] = pseudo2D_decoder
+    ## END if pseudo2D_decoder is not None...
     _out_ripple_rasters: RankOrderRastersDebugger = RankOrderRastersDebugger.init_rank_order_debugger(global_spikes_df, deepcopy(filtered_ripple_simple_pf_pearson_merged_df),
                                                                                                     track_templates, None,
                                                                                                         None, None,
                                                                                                         dock_add_locations = dict(zip(('long_LR', 'long_RL', 'short_LR', 'short_RL'), (['right'], ['right'], ['right'], ['right']))),
+                                                                                                        **_init_kwargs,
                                                                                                         )
     _out_ripple_rasters.set_top_info_bar_visibility(False)
     _out_ripple_rasters.set_bottom_controls_visibility(False)

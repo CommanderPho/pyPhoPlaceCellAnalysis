@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import datetime
 from enum import Enum # for getting the current date to set the ouptut folder name
 from pathlib import Path
+import re
 from typing import Any, Callable, List, Optional, Tuple, Union, Dict
 # from neuropy.core.user_annotations import metadata_attributes
 import pandas as pd
@@ -103,6 +104,10 @@ def export_pyqtgraph_plot(graphics_item, savepath='fileName.png', progress_print
     Args:
         graphics_item (_type_): _description_
         savepath (str, optional): _description_. Defaults to 'fileName.png'.
+        width / height (via kwargs): optional absolute export size in px.
+            If both are provided, both are applied with blockSignal so the exporter's
+            linked aspect-ratio callbacks do not overwrite a custom AR.
+            PNG coerces to int; SVG keeps float.
 
     Usage:
         from pyphoplacecellanalysis.General.Mixins.ExportHelpers import export_pyqtgraph_plot
@@ -116,6 +121,7 @@ def export_pyqtgraph_plot(graphics_item, savepath='fileName.png', progress_print
         export_pyqtgraph_plot(background_static_scroll_plot_widget, savepath='background_static_scroll_plot_widget_HUGE.png') # works
 
         export_pyqtgraph_plot(background_static_scroll_plot_widget, savepath='background_static_scroll_plot_widget_VECTOR.svg') # works
+        export_pyqtgraph_plot(main_plot_widget, savepath='sized.svg', width=114.6818, height=156.474)
 
     """
     if not isinstance(savepath, Path):
@@ -136,20 +142,41 @@ def export_pyqtgraph_plot(graphics_item, savepath='fileName.png', progress_print
         exporter = ImageExporter(graphics_item)
         bg = pg.mkColor(0,0,0,0.0) # clear color unless a different one is specified
         kwargs = ({'background': bg} | kwargs) # add 'width' to kwargs if not specified
-        kwargs = ({'width': 4096} | kwargs) # add 'width' to kwargs if not specified
+        # Default width only when neither absolute dimension was requested
+        if ('width' not in kwargs) and ('height' not in kwargs):
+            kwargs = ({'width': 4096} | kwargs)
+        coerce_size_to_int: bool = True
     elif file_extension == ExportFiletype.SVG.value:
         from pyphoplacecellanalysis.External.pyqtgraph.exporters.SVGExporter import SVGExporter
         bg = pg.mkColor(0,0,0,0.0) # clear color unless a different one is specified
         kwargs = ({'background': bg} | kwargs) # add 'width' to kwargs if not specified
         exporter = SVGExporter(graphics_item)
+        coerce_size_to_int: bool = False
     else:
         print(f'Unknown file_extension: {file_extension}')
         raise NotImplementedError
 
-    ## set export parameters if needed
+    ## Apply width/height specially so both can stick without linked-AR overwrite
+    requested_width = kwargs.pop('width', None)
+    requested_height = kwargs.pop('height', None)
+    params = exporter.parameters()
+
+    if (requested_width is not None) and (requested_height is not None):
+        w = int(round(float(requested_width))) if coerce_size_to_int else float(requested_width)
+        h = int(round(float(requested_height))) if coerce_size_to_int else float(requested_height)
+        params.param('width').setValue(w, blockSignal=exporter.widthChanged)
+        params.param('height').setValue(h, blockSignal=exporter.heightChanged)
+    elif requested_width is not None:
+        w = int(round(float(requested_width))) if coerce_size_to_int else float(requested_width)
+        params['width'] = w  # height follows via widthChanged linked AR
+    elif requested_height is not None:
+        h = int(round(float(requested_height))) if coerce_size_to_int else float(requested_height)
+        params['height'] = h  # width follows via heightChanged linked AR
+
+    ## set remaining export parameters if needed
     for k, v in kwargs.items():
         # exporter.parameters()['width'] = 4096*4   # (note this also affects height parameter)   
-        exporter.parameters()[k] = v
+        params[k] = v
     ## save to file
     exporter.export(str(savepath))
     if progress_print:
@@ -946,6 +973,8 @@ class FigureToImageHelpers:
         from matplotlib.axes import Axes
         from matplotlib.artist import Artist
         import matplotlib.pyplot as plt
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
         import io
         from qtpy import QtWidgets
         from pyphoplacecellanalysis.Pho2D.PyQtPlots.TimeSynchronizedPlotters.PyqtgraphTimeSynchronizedWidget import PyqtgraphTimeSynchronizedWidget
@@ -975,42 +1004,53 @@ class FigureToImageHelpers:
 
             captures: active_2d_plot, 
             """
-            if hasattr(active_2d_plot, 'perform_update_zoomed_plot'):
-                active_2d_plot.perform_update_zoomed_plot(min_t=start, max_t=end)
-            if hasattr(active_2d_plot, 'update_scroll_window_region'):
-                active_2d_plot.update_scroll_window_region(start, end, block_signals=True)
+            # Block TimeWindow signals during export sync so bottom-bar / paired-widget slots
+            # (and any SignalProxy-packed deliveries) do not spam missing-end_t errors mid-export.
+            time_window = getattr(getattr(active_2d_plot, 'spikes_window', None), 'timeWindow', None)
+            if time_window is not None:
+                time_window.blockSignals(True)
+            try:
+                if hasattr(active_2d_plot, 'perform_update_zoomed_plot'):
+                    active_2d_plot.perform_update_zoomed_plot(min_t=start, max_t=end)
+                if hasattr(active_2d_plot, 'update_scroll_window_region'):
+                    active_2d_plot.update_scroll_window_region(start, end, block_signals=True)
 
-            ui_connections = getattr(getattr(active_2d_plot, 'ui', None), 'connections', {}) or {}
+                ui_connections = getattr(getattr(active_2d_plot, 'ui', None), 'connections', {}) or {}
 
-            for dock_id, widget in zip(included_track_dock_identifiers, found_track_widgets):
-                if widget is None:
-                    continue
-                is_to_window_matplotlib = (dock_id in ui_connections and dock_id != 'tracks')
-                if is_to_window_matplotlib and hasattr(widget, 'on_window_changed'):
-                    if debug_print:
-                        print(f'_subfn_sync_export_chunk_window: TO_WINDOW matplotlib track "{dock_id}"')
-                    widget.on_window_changed(start, end)
-                elif isinstance(widget, PyqtgraphTimeSynchronizedWidget) or (hasattr(widget, 'getRootPlotItem') and callable(getattr(widget, 'getRootPlotItem', None))):
-                    if hasattr(widget, 'on_window_changed'):
+                for dock_id, widget in zip(included_track_dock_identifiers, found_track_widgets):
+                    if widget is None:
+                        continue
+                    is_to_window_matplotlib = (dock_id in ui_connections and dock_id != 'tracks')
+                    if is_to_window_matplotlib and hasattr(widget, 'on_window_changed'):
                         if debug_print:
-                            print(f'_subfn_sync_export_chunk_window: pyqtgraph track "{dock_id}"')
+                            print(f'_subfn_sync_export_chunk_window: TO_WINDOW matplotlib track "{dock_id}"')
                         widget.on_window_changed(start, end)
-                elif hasattr(widget, 'on_window_changed'):
-                    try:
-                        sig = inspect.signature(widget.on_window_changed)
-                        if 'defer_render' in sig.parameters:
+                    elif isinstance(widget, PyqtgraphTimeSynchronizedWidget) or (hasattr(widget, 'getRootPlotItem') and callable(getattr(widget, 'getRootPlotItem', None))):
+                        if hasattr(widget, 'on_window_changed'):
                             if debug_print:
-                                print(f'_subfn_sync_export_chunk_window: defer_render track "{dock_id}"')
-                            widget.on_window_changed(start, end, defer_render=False)
-                        else:
+                                print(f'_subfn_sync_export_chunk_window: pyqtgraph track "{dock_id}"')
                             widget.on_window_changed(start, end)
-                    except (TypeError, ValueError):
-                        widget.on_window_changed(start, end)
+                    elif hasattr(widget, 'on_window_changed'):
+                        try:
+                            sig = inspect.signature(widget.on_window_changed)
+                            if 'defer_render' in sig.parameters:
+                                if debug_print:
+                                    print(f'_subfn_sync_export_chunk_window: defer_render track "{dock_id}"')
+                                widget.on_window_changed(start, end, defer_render=False)
+                            else:
+                                widget.on_window_changed(start, end)
+                        except (TypeError, ValueError):
+                            widget.on_window_changed(start, end)
+                    ## END if/elif on_window_changed branches...
+                ## END for dock_id, widget in zip(included_track_dock_identifiers, found_track_widgets)...
 
-            QtWidgets.QApplication.processEvents()
-            if hasattr(active_2d_plot, 'repaint'):
-                active_2d_plot.repaint()
-            QtWidgets.QApplication.processEvents()
+                QtWidgets.QApplication.processEvents()
+                if hasattr(active_2d_plot, 'repaint'):
+                    active_2d_plot.repaint()
+                QtWidgets.QApplication.processEvents()
+            finally:
+                if time_window is not None:
+                    time_window.blockSignals(False)
 
 
 
@@ -1037,6 +1077,9 @@ class FigureToImageHelpers:
         debug_print = kwargs.pop('debug_print', False)
         min_track_height_px = kwargs.pop('min_track_height_px', 1)
         min_track_height_inches = kwargs.pop('min_track_height_inches', 0.05)
+        # Optional cooperative cancel: callable returning True, or a threading.Event (.is_set()).
+        # Notebook Interrupt still only surfaces between Python iterations (Qt C++ work is uninterruptible).
+        should_cancel = kwargs.pop('should_cancel', None)
 
         normalized_track_heights = _subfn_compute_normalized_track_heights(found_track_widgets, min_track_height_px=min_track_height_px, debug_print=debug_print)
 
@@ -1124,79 +1167,107 @@ class FigureToImageHelpers:
         ui_connections = getattr(getattr(active_2d_plot, 'ui', None), 'connections', {}) or {}
         max_export_width_px = int(figsize[0] * dpi)
 
-        with backend_pdf.PdfPages(output_pdf_path) as pdf:
-            for page_chunks in pages:
-                fig, axes = plt.subplots(nrows=len(page_chunks), figsize=figsize, dpi=dpi, constrained_layout=True)
-                if len(page_chunks) == 1:
-                    axes = [axes]
+        import time as _time
 
-                first_chunk = True
-                for ax, (start, end) in zip(axes, page_chunks):
-                    ## one temp axes to draw into:
-                    # active_2d_plot.Render2DScrollWindowPlot_on_window_update(start, end)
-                    # active_2d_plot.TimeCurvesViewMixin_on_window_update(new_start=start, new_end=end) ## the passed times don't actually do anything, but it does trigger the curve updates
-                    _subfn_sync_export_chunk_window(start, end, included_track_dock_identifiers, found_track_widgets, debug_print=debug_print)
+        def _subfn_raise_if_cancelled(page_idx: Optional[int] = None):
+            """Surface notebook Interrupt / cooperative cancel between pages/chunks (Qt C++ work itself cannot be interrupted)."""
+            try:
+                _time.sleep(0)  # let pending KeyboardInterrupt surface once control returns to Python
+            except KeyboardInterrupt:
+                where = f' after page {page_idx}/{len(pages)}' if page_idx is not None else ''
+                print(f'Export interrupted by KeyboardInterrupt{where}. Partial PDF kept at: {output_pdf_path}')
+                raise
+            cancelled = False
+            if should_cancel is not None:
+                if callable(should_cancel):
+                    cancelled = bool(should_cancel())
+                elif hasattr(should_cancel, 'is_set'):
+                    cancelled = bool(should_cancel.is_set())
+            if cancelled:
+                where = f' after page {page_idx}/{len(pages)}' if page_idx is not None else ''
+                print(f'Export cancelled via should_cancel{where}. Partial PDF kept at: {output_pdf_path}')
+                raise KeyboardInterrupt('export_wrapped_tracks_to_paged_df cancelled')
 
-                    # render each track
-                    for track_IDX, (a_widget, info) in enumerate(zip(found_track_widgets, export_infos)):
-                        dock_id = included_track_dock_identifiers[track_IDX]
-                        if debug_print:
-                            print(f'track_IDX: {track_IDX} dock_id: "{dock_id}" info["extent"]: {info["extent"]}')
+        with plt.ioff():
+            ## Disables showing the figure by default; Agg canvas avoids Qt GUI windows under QtAgg backends.
+            with backend_pdf.PdfPages(output_pdf_path) as pdf:
+                for page_idx, page_chunks in enumerate(pages, start=1):
+                    _subfn_raise_if_cancelled(page_idx=page_idx - 1)
+                    fig = Figure(figsize=figsize, dpi=dpi, layout='constrained')
+                    FigureCanvasAgg(fig)
+                    axes = fig.subplots(nrows=len(page_chunks))
+                    if len(page_chunks) == 1:
+                        axes = [axes]
 
-                        apply_chunk_xlim = (dock_id in ui_connections and dock_id != 'tracks')
-                        arr = a_widget.export_as_img_arr(start=start, end=end, dpi=dpi, info=info, apply_chunk_xlim=apply_chunk_xlim, debug_print=debug_print, max_export_width_px=max_export_width_px, force_render_interval_labels=True)
-                        if arr is None or arr.size == 0:
-                            print(f'WARN: empty export for track "{dock_id}" (track_IDX={track_IDX}) chunk ({start}, {end}); skipping imshow.')
-                            continue
-                        if debug_print:
-                            print(f'\ttrack "{dock_id}" arr.shape: {arr.shape}')
-                        if arr.shape[0] < 2 or arr.shape[1] < 2:
-                            print(f'WARN: export for track "{dock_id}" is very small ({arr.shape}); content may be blank.')
-                        ## render the image into the temporary matplotlib ax using `ax.imshow(...)`
-                        ax.imshow(arr, extent=[start, end, info['extent'][2], info['extent'][3]], aspect='auto', origin='upper') 
-                    ## END for track_IDX, (t, info) in enumerate(zip(found_track_widgets, export_infos))...
+                    first_chunk = True
+                    for ax, (start, end) in zip(axes, page_chunks):
+                        _subfn_raise_if_cancelled(page_idx=page_idx - 1)
+                        ## one temp axes to draw into:
+                        # active_2d_plot.Render2DScrollWindowPlot_on_window_update(start, end)
+                        # active_2d_plot.TimeCurvesViewMixin_on_window_update(new_start=start, new_end=end) ## the passed times don't actually do anything, but it does trigger the curve updates
+                        _subfn_sync_export_chunk_window(start, end, included_track_dock_identifiers, found_track_widgets, debug_print=debug_print)
 
-                    # separators between tracks (drawn in reserved gap above each track's content extent)
-                    if len(export_infos) > 1 and separator_height_inches > 0:
-                        for info in export_infos[:-1]:
-                            sep_y = info['extent'][3] + separator_height_inches / 2.0
-                            ax.axhline(y=sep_y, **track_separator_line_kwargs)
-                        ## END for i, info in enumerate(export_infos[:-1])...
+                        # render each track
+                        for track_IDX, (a_widget, info) in enumerate(zip(found_track_widgets, export_infos)):
+                            dock_id = included_track_dock_identifiers[track_IDX]
+                            if debug_print:
+                                print(f'track_IDX: {track_IDX} dock_id: "{dock_id}" info["extent"]: {info["extent"]}')
 
-                    ax.set_xlim(start, end)
-                    ax.set_ylim(total_y_min, total_y_max)
+                            apply_chunk_xlim = (dock_id in ui_connections and dock_id != 'tracks')
+                            arr = a_widget.export_as_img_arr(start=start, end=end, dpi=dpi, info=info, apply_chunk_xlim=apply_chunk_xlim, debug_print=debug_print, max_export_width_px=max_export_width_px, force_render_interval_labels=True)
+                            if arr is None or arr.size == 0:
+                                print(f'WARN: empty export for track "{dock_id}" (track_IDX={track_IDX}) chunk ({start}, {end}); skipping imshow.')
+                                continue
+                            if debug_print:
+                                print(f'\ttrack "{dock_id}" arr.shape: {arr.shape}')
+                            if arr.shape[0] < 2 or arr.shape[1] < 2:
+                                print(f'WARN: export for track "{dock_id}" is very small ({arr.shape}); content may be blank.')
+                            ## render the image into the temporary matplotlib ax using `ax.imshow(...)`
+                            ax.imshow(arr, extent=[start, end, info['extent'][2], info['extent'][3]], aspect='auto', origin='upper') 
+                        ## END for track_IDX, (t, info) in enumerate(zip(found_track_widgets, export_infos))...
 
-                    # labels (only first chunk per page)
-                    if first_chunk and has_labels:
-                        for info, lbl in zip(export_infos, track_labels):
-                            yc = (info['extent'][2]+info['extent'][3])/2
-                            ynorm = (yc-total_y_min)/(total_y_max-total_y_min)
-                            ax.text(-0.01, ynorm, lbl, rotation=90, va='center', ha='center', transform=ax.transAxes, **multi_track_label_formatting_kwargs)
-                        ## END for info, lbl in zip(export_infos, track_labels)...
-                    ## END if first_chunk and has_labels...
+                        # separators between tracks (drawn in reserved gap above each track's content extent)
+                        if len(export_infos) > 1 and separator_height_inches > 0:
+                            for info in export_infos[:-1]:
+                                sep_y = info['extent'][3] + separator_height_inches / 2.0
+                                ax.axhline(y=sep_y, **track_separator_line_kwargs)
+                            ## END for i, info in enumerate(export_infos[:-1])...
+
+                        ax.set_xlim(start, end)
+                        ax.set_ylim(total_y_min, total_y_max)
+
+                        # labels (only first chunk per page)
+                        if first_chunk and has_labels:
+                            for info, lbl in zip(export_infos, track_labels):
+                                yc = (info['extent'][2]+info['extent'][3])/2
+                                ynorm = (yc-total_y_min)/(total_y_max-total_y_min)
+                                ax.text(-0.01, ynorm, lbl, rotation=90, va='center', ha='center', transform=ax.transAxes, **multi_track_label_formatting_kwargs)
+                            ## END for info, lbl in zip(export_infos, track_labels)...
+                        ## END if first_chunk and has_labels...
 
 
-                    # start/end time outside edges
-                    ax.text(-0.02 if has_labels else -0.01, 0.5, f"{start:.0f}", rotation=90, va='center', ha='center', transform=ax.transAxes, **time_label_formatting_kwargs)
-                    ax.text(1.02, 0.5, f"{end:.0f}", rotation=90, va='center', ha='center', transform=ax.transAxes, **time_label_formatting_kwargs)
+                        # start/end time outside edges
+                        ax.text(-0.02 if has_labels else -0.01, 0.5, f"{start:.0f}", rotation=90, va='center', ha='center', transform=ax.transAxes, **time_label_formatting_kwargs)
+                        ax.text(1.02, 0.5, f"{end:.0f}", rotation=90, va='center', ha='center', transform=ax.transAxes, **time_label_formatting_kwargs)
 
-                    ax.set_xticks([]); ax.set_yticks([])
-                    first_chunk = False
+                        ax.set_xticks([]); ax.set_yticks([])
+                        first_chunk = False
 
-                ## END for ax, (start, end) in zip(axes, page_chunks)...
+                    ## END for ax, (start, end) in zip(axes, page_chunks)...
 
-                pdf.savefig(fig)
-                try:
-                    plt.close(fig)
-                except ValueError as e:
-                    print(f'failed to close temp figure with error e: {e}.')
-                    pass
-                except Exception as e:
-                    print(f'ERROR: unhandled exception {e} while trying to close temp fig.')
-                    raise
-                
-            ## END for page_chunks in pages...
-        ## END with backend_pdf.PdfPages(output_pdf_path) as pdf:...
+                    pdf.savefig(fig)
+                    try:
+                        plt.close(fig)
+                    except ValueError as e:
+                        print(f'failed to close temp figure with error e: {e}.')
+                        pass
+                    except Exception as e:
+                        print(f'ERROR: unhandled exception {e} while trying to close temp fig.')
+                        raise
+                    print(f'exported page {page_idx}/{len(pages)}')
+                ## END for page_idx, page_chunks in enumerate(pages, start=1)...
+            ## END with backend_pdf.PdfPages(output_pdf_path) as pdf:...
+        ## END with plt.ioff():...
         
         print(f"PDF saved to {output_pdf_path}")
         return output_pdf_path
@@ -1312,11 +1383,337 @@ def programmatic_render_to_file(curr_active_pipeline, curr_display_function_name
 
 
 
-@function_attributes(short_name=None, tags=['file','export','output','matplotlib','display','active','PDF','batch','automated'], input_requires=[], output_provides=[], uses=['write_to_file'], used_by=[], creation_date='2023-06-14 19:06', related_items=[])
-def build_and_write_to_file(a_fig, active_identifying_ctx, fig_man:Optional[FileOutputManager]=None, subset_includelist=None, subset_excludelist=None, context_tuple_join_character='_', write_vector_format=False, write_png=True, register_output_file_fn=None, progress_print=True, debug_print=False, **kwargs):
+def _svg_safe_gid(gid: str) -> str:
+    """XML/SVG id-safe token (axes labels like ax_lap_spikes[05] → ax_lap_spikes_05_)."""
+    return re.sub(r'[^A-Za-z0-9_\-.]', '_', str(gid))
+
+
+@function_attributes(short_name=None, tags=['file','export','output','matplotlib','SVG','Illustrator','gid'], input_requires=[], output_provides=[], uses=[], used_by=['savefig_svg_semantic'], creation_date='2026-11-17 01:41', related_items=['matplotlib SVG Histogram gallery'])
+def prepare_figure_artists_for_semantic_svg(fig, a_fig_container=None, clear_clips: bool = True) -> None:
+    """Assign hierarchical SVG-safe gids (and optionally clear clips) for Illustrator-friendly SVG layers.
+
+    Naming convention (``__`` separators) enables post-save regrouping in ``savefig_svg_semantic``:
+      ``{ax_gid}``, ``{ax_gid}__ticks__x_0``, ``{ax_gid}__axes__spine_left``,
+      ``{ax_gid}__labels__xlabel``, ``{ax_gid}__data__line_0``, twin roots ``{primary}__twin``.
+
+    Pass ``clear_clips=False`` to keep matplotlib axes clipping (needed when ``xlim``/``ylim`` crop data that still exists outside the view, e.g. Figure5 ``show_only_track_body``).
+    """
+    fig.patch.set_visible(False)
+    fig.patch.set_facecolor('none')
+    fig.patch.set_edgecolor('none')
+    try:
+        fig.set_facecolor('none')
+    except Exception:
+        pass
+
+    # Map twin axes → primary axes label for nested twin groups
+    twin_to_primary_gid: Dict[Any, str] = {}
+    for ax in fig.axes:
+        ax_label = ax.get_label() or ''
+        ax_gid = _svg_safe_gid(ax_label) if ax_label else ''
+        for twin_attr in ('right_ax', 'left_ax', 'top_ax', 'bottom_ax'):
+            twin = getattr(ax, twin_attr, None)
+            if twin is not None and twin is not ax and ax_gid:
+                twin_to_primary_gid[id(twin)] = ax_gid
+        ## END for twin_attr in ('right_ax', 'left_ax', 'top_ax', 'bottom_ax')...
+    ## END for ax in fig.axes...
+
+    for ax_i, ax in enumerate(fig.axes):
+        ax_label = ax.get_label() or ''
+        base_gid = _svg_safe_gid(ax_label) if ax_label else f'axes_{ax_i}'
+        primary_gid = twin_to_primary_gid.get(id(ax))
+        ax_gid = f'{primary_gid}__twin' if primary_gid else base_gid
+        ax.set_gid(ax_gid)
+
+        ax.patch.set_visible(False)
+        ax.patch.set_facecolor('none')
+        ax.patch.set_edgecolor('none')
+        ax.set_facecolor('none')
+        ax.patch.set_gid(f'{ax_gid}__axes__patch')
+
+        for spine_name, spine in ax.spines.items():
+            spine.set_gid(f'{ax_gid}__axes__spine_{_svg_safe_gid(spine_name)}')
+        ## END for spine_name, spine in ax.spines.items()...
+
+        for i, tick in enumerate(ax.xaxis.get_major_ticks()):
+            tick.tick1line.set_gid(f'{ax_gid}__ticks__x_{i}')
+            tick.tick2line.set_gid(f'{ax_gid}__ticks__x_{i}_top')
+            if tick.label1 is not None:
+                tick.label1.set_gid(f'{ax_gid}__ticks__x_{i}_label')
+            if tick.label2 is not None:
+                tick.label2.set_gid(f'{ax_gid}__ticks__x_{i}_label2')
+        ## END for i, tick in enumerate(ax.xaxis.get_major_ticks())...
+        for i, tick in enumerate(ax.yaxis.get_major_ticks()):
+            tick.tick1line.set_gid(f'{ax_gid}__ticks__y_{i}')
+            tick.tick2line.set_gid(f'{ax_gid}__ticks__y_{i}_right')
+            if tick.label1 is not None:
+                tick.label1.set_gid(f'{ax_gid}__ticks__y_{i}_label')
+            if tick.label2 is not None:
+                tick.label2.set_gid(f'{ax_gid}__ticks__y_{i}_label2')
+        ## END for i, tick in enumerate(ax.yaxis.get_major_ticks())...
+
+        if ax.title is not None:
+            ax.title.set_gid(f'{ax_gid}__labels__title')
+        if ax.xaxis.label is not None:
+            ax.xaxis.label.set_gid(f'{ax_gid}__labels__xlabel')
+        if ax.yaxis.label is not None:
+            ax.yaxis.label.set_gid(f'{ax_gid}__labels__ylabel')
+
+        for i, line in enumerate(ax.lines):
+            existing = line.get_gid()
+            label = line.get_label() or ''
+            if existing:
+                line.set_gid(_svg_safe_gid(existing) if '__data__' in str(existing) or '__' in str(existing) else f'{ax_gid}__data__{_svg_safe_gid(existing)}')
+            elif label and not label.startswith('_'):
+                line.set_gid(f'{ax_gid}__data__{_svg_safe_gid(label)}')
+            else:
+                line.set_gid(f'{ax_gid}__data__line_{i}')
+        ## END for i, line in enumerate(ax.lines)...
+        for i, coll in enumerate(ax.collections):
+            existing = coll.get_gid()
+            label = coll.get_label() or ''
+            if existing:
+                coll.set_gid(_svg_safe_gid(existing) if '__data__' in str(existing) or '__' in str(existing) else f'{ax_gid}__data__{_svg_safe_gid(existing)}')
+            elif label and not label.startswith('_'):
+                coll.set_gid(f'{ax_gid}__data__{_svg_safe_gid(label)}')
+            else:
+                coll.set_gid(f'{ax_gid}__data__collection_{i}')
+        ## END for i, coll in enumerate(ax.collections)...
+        for i, patch in enumerate(ax.patches):
+            existing = patch.get_gid()
+            label = patch.get_label() or ''
+            if existing:
+                patch.set_gid(_svg_safe_gid(existing) if '__data__' in str(existing) or '__' in str(existing) else f'{ax_gid}__data__{_svg_safe_gid(existing)}')
+            elif label and not label.startswith('_'):
+                patch.set_gid(f'{ax_gid}__data__{_svg_safe_gid(label)}')
+            else:
+                patch.set_gid(f'{ax_gid}__data__patch_{i}')
+        ## END for i, patch in enumerate(ax.patches)...
+        for i, txt in enumerate(ax.texts):
+            existing = txt.get_gid()
+            if existing:
+                txt.set_gid(_svg_safe_gid(existing) if '__' in str(existing) else f'{ax_gid}__data__{_svg_safe_gid(existing)}')
+            else:
+                txt.set_gid(f'{ax_gid}__data__text_{i}')
+        ## END for i, txt in enumerate(ax.texts)...
+    ## END for ax_i, ax in enumerate(fig.axes)...
+
+    if a_fig_container is not None:
+        for i, a_subfig in enumerate(getattr(a_fig_container, 'subfigs', None) or []):
+            try:
+                if not a_subfig.get_gid():
+                    a_subfig.set_gid(f'cell_row_{i}')
+            except Exception:
+                pass
+        ## END for i, a_subfig in enumerate(...)...
+
+    if clear_clips:
+        for an_artist in fig.findobj():
+            try:
+                an_artist.set_clip_on(False)
+                an_artist.set_clip_path(None)
+            except Exception:
+                pass
+        ## END for an_artist in fig.findobj()...
+    ## END if clear_clips...
+
+
+def _restructure_svg_into_semantic_groups(svg_bytes: bytes) -> Any:
+    """Nest Matplotlib SVG elements into subplot → ticks|axes|labels|data groups via ElementTree XMLID."""
+    import xml.etree.ElementTree as ET
+    from collections import defaultdict
+
+    SVG_NS = 'http://www.w3.org/2000/svg'
+    ET.register_namespace('', SVG_NS)
+    ET.register_namespace('xlink', 'http://www.w3.org/1999/xlink')
+
+    tree, xmlid = ET.XMLID(svg_bytes)
+    # Collect leaf gids that follow ``{subplot}__{category}__...``
+    by_subplot_category: Dict[str, Dict[str, List[str]]] = defaultdict(lambda: defaultdict(list))
+    subplot_roots: Dict[str, str] = {}  # subplot_gid -> element id if present as exact match
+
+    for eid in list(xmlid.keys()):
+        if '__' not in eid:
+            # Possible subplot root gid (no category suffix)
+            if eid in xmlid:
+                subplot_roots[eid] = eid
+            continue
+        parts = eid.split('__')
+        if len(parts) < 2:
+            continue
+        # Twin roots look like ``laps_pre-delta__twin__ticks__x_0`` → subplot ``laps_pre-delta__twin``, cat ``ticks``
+        category = None
+        subplot_gid = None
+        for cat in ('ticks', 'axes', 'labels', 'data'):
+            marker = f'__{cat}__'
+            if marker in eid:
+                subplot_gid = eid.split(marker, 1)[0]
+                category = cat
+                break
+            if eid.endswith(f'__{cat}'):
+                subplot_gid = eid[: -(len(cat) + 2)]
+                category = cat
+                break
+        ## END for cat in ('ticks', 'axes', 'labels', 'data')...
+        if subplot_gid and category:
+            by_subplot_category[subplot_gid][category].append(eid)
+    ## END for eid in list(xmlid.keys())...
+
+    # Find a parent container to attach regrouped subplots (prefer figure group, else root svg)
+    def _find_insert_parent(root: ET.Element) -> ET.Element:
+        for child in list(root):
+            cid = child.get('id') or ''
+            if cid.startswith('figure') or child.tag.endswith('g'):
+                return child
+        ## END for child in list(root)...
+        return root
+
+    insert_parent = _find_insert_parent(tree)
+    categories_order = ('axes', 'ticks', 'labels', 'data')
+
+    for subplot_gid, cat_map in by_subplot_category.items():
+        # Build or reuse subplot group
+        subplot_el = xmlid.get(subplot_gid)
+        if subplot_el is None:
+            subplot_el = ET.Element(f'{{{SVG_NS}}}g', {'id': subplot_gid})
+            insert_parent.append(subplot_el)
+            xmlid[subplot_gid] = subplot_el
+        else:
+            # Ensure subplot group sits under insert_parent for Illustrator layer order
+            parent = None
+            for cand in insert_parent.iter():
+                if subplot_el in list(cand):
+                    parent = cand
+                    break
+            ## END for cand in insert_parent.iter()...
+            if parent is not None and parent is not insert_parent:
+                parent.remove(subplot_el)
+                insert_parent.append(subplot_el)
+
+        for cat in categories_order:
+            eids = cat_map.get(cat) or []
+            if not eids:
+                continue
+            cat_gid = f'{subplot_gid}__{cat}'
+            cat_el = xmlid.get(cat_gid)
+            if cat_el is None:
+                cat_el = ET.Element(f'{{{SVG_NS}}}g', {'id': cat_gid})
+                subplot_el.append(cat_el)
+                xmlid[cat_gid] = cat_el
+            elif cat_el not in list(subplot_el):
+                # Move existing category group under subplot
+                for cand in tree.iter():
+                    if cat_el in list(cand):
+                        cand.remove(cat_el)
+                        break
+                ## END for cand in tree.iter()...
+                subplot_el.append(cat_el)
+
+            for eid in eids:
+                el = xmlid.get(eid)
+                if el is None:
+                    continue
+                # Detach from current parent
+                for cand in tree.iter():
+                    children = list(cand)
+                    if el in children:
+                        cand.remove(el)
+                        break
+                ## END for cand in tree.iter()...
+                cat_el.append(el)
+            ## END for eid in eids...
+        ## END for cat in categories_order...
+    ## END for subplot_gid, cat_map in by_subplot_category.items()...
+
+    return tree
+
+
+@function_attributes(short_name=None, tags=['file','export','output','matplotlib','SVG','Illustrator','semantic'], input_requires=[], output_provides=[], uses=['prepare_figure_artists_for_semantic_svg', 'postprocess_matplotlib_svg_for_publication'], used_by=['Figure5.main', '_perform_save_single_plotted_fig'], creation_date='2026-11-17 01:41', related_items=['matplotlib SVG Histogram gallery'])
+def savefig_svg_semantic(fig, svg_path: Union[str, Path], a_fig_container=None, transparent: bool = True, bbox_inches: Optional[str] = 'tight', pad_inches: Optional[float] = 0.02, dpi: Optional[Union[int, float]] = None, run_publication_postprocess: bool = True, clear_clips: bool = True, **savefig_kwargs) -> Path:
+    """Save a Matplotlib figure as an Illustrator-friendly SVG with nested semantic groups.
+
+    Assigns hierarchical gids, writes SVG (via BytesIO), regroups elements into
+    ``subplot → ticks|axes|labels|data``, then applies ``postprocess_matplotlib_svg_for_publication``.
+    Pass ``clear_clips=False`` to preserve axes clipping (see ``prepare_figure_artists_for_semantic_svg``).
+    """
+    from io import BytesIO
+    import xml.etree.ElementTree as ET
+    import matplotlib as mpl
+
+    svg_path = Path(svg_path)
+    if svg_path.suffix.lower() != '.svg':
+        svg_path = svg_path.with_suffix('.svg')
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+
+    prepare_figure_artists_for_semantic_svg(fig, a_fig_container=a_fig_container, clear_clips=clear_clips)
+
+    save_kw = dict(format='svg', transparent=transparent, facecolor='none', edgecolor='none', **savefig_kwargs)
+    if bbox_inches is not None:
+        save_kw['bbox_inches'] = bbox_inches
+    if pad_inches is not None:
+        save_kw['pad_inches'] = pad_inches
+    if dpi is not None:
+        save_kw['dpi'] = dpi
+
+    buf = BytesIO()
+    with mpl.rc_context({'svg.fonttype': 'none', 'savefig.transparent': True}):
+        fig.savefig(buf, **save_kw)
+    tree = _restructure_svg_into_semantic_groups(buf.getvalue())
+    ET.ElementTree(tree).write(svg_path, encoding='utf-8', xml_declaration=True)
+
+    if run_publication_postprocess:
+        postprocess_matplotlib_svg_for_publication(svg_path)
+    return svg_path
+
+
+@function_attributes(short_name=None, tags=['file','export','output','matplotlib','SVG','publication','Illustrator'], input_requires=[], output_provides=[], uses=[], used_by=['write_to_file'], creation_date='2026-11-04 02:58', related_items=['matplotlib#13200', 'matplotlib#14283'])
+def postprocess_matplotlib_svg_for_publication(svg_path: Path) -> Path:
+    """ Fix matplotlib SVG text whitespace after `svg.fonttype='none'` savefig.
+
+    Scopes matplotlib's style under `svg.mplsvg` and adds `white-space:pre` so leading/trailing
+    spaces in flexitext-split `<text>` runs are preserved (otherwise `Lap Firing Rates` → `LapFiring Rates`).
+
+    Uses string edits (not ElementTree rewrite) so matplotlib namespaces / coordinates stay intact.
+    Does **not** rewrite font `px`→`pt`: in SVG, `px` == user units and must match glyph positions;
+    renaming to `pt` inflates text (~4/3) and causes overlaps with tiny-looking ticks.
+
+    Usage:
+        from pyphoplacecellanalysis.General.Mixins.ExportHelpers import postprocess_matplotlib_svg_for_publication
+        fig.savefig(svg_path, format='svg', transparent=True)
+        postprocess_matplotlib_svg_for_publication(svg_path)
+    """
+    svg_path = Path(svg_path)
+    text = svg_path.read_text(encoding='utf-8')
+
+    # Add mplsvg class on the root <svg ...> tag (first occurrence)
+    if 'class="' in text and 'mplsvg' not in text.split('>', 1)[0]:
+        text = re.sub(r'(<svg\b[^>]*?)\s*>', lambda m: (m.group(1) + ' class="mplsvg">') if 'class=' not in m.group(1) else m.group(0).replace('class="', 'class="mplsvg ', 1) if 'mplsvg' not in m.group(0) else m.group(0), text, count=1)
+    elif re.search(r'<svg\b', text) and 'mplsvg' not in text.split('>', 1)[0]:
+        text = re.sub(r'(<svg\b[^>]*?)(/?>)', r'\1 class="mplsvg"\2', text, count=1)
+
+    # Matplotlib emits: <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+    def _fix_style(match: re.Match) -> str:
+        open_tag, style_body, close_tag = match.group(1), match.group(2).strip(), match.group(3)
+        if 'white-space' in style_body:
+            return match.group(0)
+        # style_body like `*{stroke-linejoin: round; stroke-linecap: butt}`
+        if style_body.startswith('*') and style_body.endswith('}'):
+            inner = style_body[1:-1].rstrip()
+            new_body = f'svg.mplsvg*{{{inner}; white-space:pre}}'
+            return f'{open_tag}{new_body}{close_tag}'
+        return f'{open_tag}{style_body}\nsvg.mplsvg * {{ white-space:pre; }}{close_tag}'
+
+    text = re.sub(r'(<style\b[^>]*>)(.*?)(</style>)', _fix_style, text, count=1, flags=re.S | re.I)
+
+    svg_path.write_text(text, encoding='utf-8')
+    return svg_path
+
+
+@function_attributes(short_name=None, tags=['file','export','output','matplotlib','display','active','PDF','SVG','batch','automated'], input_requires=[], output_provides=[], uses=['write_to_file'], used_by=[], creation_date='2023-06-14 19:06', related_items=[])
+def build_and_write_to_file(a_fig, active_identifying_ctx, fig_man:Optional[FileOutputManager]=None, subset_includelist=None, subset_excludelist=None, context_tuple_join_character='_', write_vector_format=False, write_png=True, write_svg=False, register_output_file_fn=None, progress_print=True, debug_print=False, **kwargs):
     """ From the context, fig_man, and arguments builds the final save path for the figure and calls `write_to_file` with these values. """
     active_out_figure_paths = []
-    write_any_figs = write_vector_format or write_png
+    write_any_figs = write_vector_format or write_png or write_svg
     if not write_any_figs:
         return active_out_figure_paths # return empty list if no output formats are requested.
 
@@ -1324,12 +1721,12 @@ def build_and_write_to_file(a_fig, active_identifying_ctx, fig_man:Optional[File
     fig_man = fig_man or FileOutputManager(figure_output_location=FigureOutputLocation.DAILY_PROGRAMMATIC_OUTPUT_FOLDER, context_to_path_mode=ContextToPathMode.GLOBAL_UNIQUE)
     curr_fig_save_path = fig_man.get_figure_save_file_path(active_identifying_ctx, make_folder_if_needed=True, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist, context_tuple_join_character=context_tuple_join_character)
 
-    return write_to_file(a_fig, active_identifying_ctx, final_fig_save_basename_path=curr_fig_save_path, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist, write_vector_format=write_vector_format, write_png=write_png, register_output_file_fn=register_output_file_fn, progress_print=progress_print, debug_print=debug_print, **kwargs)
+    return write_to_file(a_fig, active_identifying_ctx, final_fig_save_basename_path=curr_fig_save_path, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist, write_vector_format=write_vector_format, write_png=write_png, write_svg=write_svg, register_output_file_fn=register_output_file_fn, progress_print=progress_print, debug_print=debug_print, **kwargs)
     
 
-@function_attributes(short_name=None, tags=['file','export','output','matplotlib','display','active','PDF','batch','automated'], input_requires=[], output_provides=[], uses=[], used_by=['build_and_write_to_file'], creation_date='2023-05-31 19:16', related_items=['build_and_write_to_file'])
-def write_to_file(a_fig, active_identifying_ctx: IdentifyingContext, final_fig_save_basename_path:Path, subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, register_output_file_fn=None, progress_print=True, debug_print=False, **kwargs):
-    """ Lowest level figure write function. Writes a single matplotlib figure out to one or more files based on whether write_png and write_vector_format are specified AND registers the output using `register_output_file_fn` if one is provided. 
+@function_attributes(short_name=None, tags=['file','export','output','matplotlib','display','active','PDF','SVG','batch','automated'], input_requires=[], output_provides=[], uses=[], used_by=['build_and_write_to_file'], creation_date='2023-05-31 19:16', related_items=['build_and_write_to_file'])
+def write_to_file(a_fig, active_identifying_ctx: IdentifyingContext, final_fig_save_basename_path:Path, subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, write_svg=False, register_output_file_fn=None, progress_print=True, debug_print=False, **kwargs):
+    """ Lowest level figure write function. Writes a single matplotlib figure out to one or more files based on whether write_png, write_vector_format, and write_svg are specified AND registers the output using `register_output_file_fn` if one is provided. 
     
     History: `perform_write_to_file`
     
@@ -1364,7 +1761,7 @@ def write_to_file(a_fig, active_identifying_ctx: IdentifyingContext, final_fig_s
     period_replacement_char: str = '•'
     
     active_out_figure_paths = []
-    write_any_figs = write_vector_format or write_png
+    write_any_figs = write_vector_format or write_png or write_svg
     if not write_any_figs:
         return active_out_figure_paths # return empty list if no output formats are requested.
 
@@ -1432,6 +1829,37 @@ def write_to_file(a_fig, active_identifying_ctx: IdentifyingContext, final_fig_s
 
         except Exception as e:
             print(f'Error occured while writing vector format for fig. {e}. Skipping.')
+
+    # SVG: .svg versions (matplotlib PDF is handled by write_vector_format; plotly/pyqtgraph already write SVG there):
+    if write_svg:
+        try:
+            fig_svg_save_path = final_fig_save_basename_path.with_suffix('.svg')
+            already_wrote_svg = any(Path(p).resolve() == fig_svg_save_path.resolve() for p in active_out_figure_paths)
+            if not already_wrote_svg:
+                if is_matplotlib_figure:
+                    svg_savefig_kwargs = {k: v for k, v in kwargs.items() if k != 'format'}
+                    svg_savefig_kwargs.setdefault('transparent', True)
+                    with plt.rc_context({'svg.fonttype': 'none'}):
+                        a_fig.savefig(fig_svg_save_path, format='svg', **svg_savefig_kwargs)
+                    postprocess_matplotlib_svg_for_publication(fig_svg_save_path)
+                    additional_output_metadata = {'fig_format':'matplotlib'}
+                elif is_plotly_figure:
+                    a_fig.write_image(fig_svg_save_path)
+                    additional_output_metadata = {'fig_format':'plotly'}
+                elif is_pillow_image:
+                    raise NotImplementedError(f'Pillow Images cannot be saved out to a vector format!')
+                else:
+                    export_pyqtgraph_plot(a_fig, savepath=fig_svg_save_path, **kwargs)
+                    additional_output_metadata = {'fig_format':'pyqtgraph'}
+
+                if register_output_file_fn is not None:
+                    register_output_file_fn(output_path=fig_svg_save_path, output_metadata={'context': active_identifying_ctx, 'fig': (a_fig), **additional_output_metadata})
+                if progress_print:
+                    print(f'\t saved "{file_uri_from_path(fig_svg_save_path)}"')
+                active_out_figure_paths.append(fig_svg_save_path)
+
+        except Exception as e:
+            print(f'Error occured while writing .svg for fig. {e}. Skipping.')
 
     # PNG: .png versions:
     if write_png:

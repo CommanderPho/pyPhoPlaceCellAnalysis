@@ -339,13 +339,13 @@ class rank_order_shuffle_analysis_Parameters(HDF_SerializationMixin, AttrsBasedC
     """ Docstring for rank_order_shuffle_analysis_Parameters. 
     """
     num_shuffles: int = serialized_attribute_field(default=500)
-    minimum_inclusion_fr_Hz: float = serialized_attribute_field(default=5.0)
-    included_qclu_values: list = serialized_field(default=[1, 2, 4, 6, 7, 9])
+    minimum_inclusion_fr_Hz: float = serialized_attribute_field(default=2.0)
+    included_qclu_values: list = serialized_field(default=[1, 2, 4, 6, 7, 8, 9])
     skip_laps: bool = serialized_attribute_field(default=False)
     ## PARAMS - these are class properties
     num_shuffles_PARAM = param.Integer(default=500, doc='num_shuffles param', label='num_shuffles')
-    minimum_inclusion_fr_Hz_PARAM = param.Number(default=5.0, doc='minimum_inclusion_fr_Hz param', label='minimum_inclusion_fr_Hz')
-    included_qclu_values_PARAM = param.List(default=[1, 2, 4, 6, 7, 9], doc='included_qclu_values param', label='included_qclu_values')
+    minimum_inclusion_fr_Hz_PARAM = param.Number(default=2.0, doc='minimum_inclusion_fr_Hz param', label='minimum_inclusion_fr_Hz')
+    included_qclu_values_PARAM = param.List(default=[1, 2, 4, 6, 7, 8, 9], doc='included_qclu_values param', label='included_qclu_values')
     skip_laps_PARAM = param.Boolean(default=False, doc='skip_laps param', label='skip_laps')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
@@ -357,9 +357,11 @@ class directional_decoders_decode_continuous_Parameters(HDF_SerializationMixin, 
     """ Docstring for directional_decoders_decode_continuous_Parameters. 
     """
     time_bin_size: Optional[float] = serialized_attribute_field(default=None)
+    slideby: Optional[float] = serialized_attribute_field(default=None)
     should_disable_cache: bool = serialized_attribute_field(default=False)
     ## PARAMS - these are class properties
     time_bin_size_PARAM = param.Number(default=None, doc='time_bin_size param', label='time_bin_size')
+    slideby_PARAM = param.Number(default=None, doc='slideby param', label='slideby')
     should_disable_cache_PARAM = param.Boolean(default=False, doc='should_disable_cache param', label='should_disable_cache')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
@@ -371,8 +373,10 @@ class directional_decoders_evaluate_epochs_Parameters(HDF_SerializationMixin, At
     """ Docstring for directional_decoders_evaluate_epochs_Parameters. 
     """
     should_skip_radon_transform: bool = serialized_attribute_field(default=False)
+    n_jobs: int = serialized_attribute_field(default=6)
     ## PARAMS - these are class properties
     should_skip_radon_transform_PARAM = param.Boolean(default=False, doc='should_skip_radon_transform param', label='should_skip_radon_transform')
+    n_jobs_PARAM = param.Integer(default=6, doc='n_jobs for radon transform parallel computation', label='n_jobs')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
         """ Saves the object to key in the hdf5 file specified by file_path"""
@@ -398,13 +402,25 @@ class directional_decoders_epoch_heuristic_scoring_Parameters(HDF_SerializationM
 
 @define(slots=False, eq=False, repr=False)
 class directional_train_test_split_Parameters(HDF_SerializationMixin, AttrsBasedClassHelperMixin, BaseGlobalComputationParameters):
-    """ Docstring for directional_train_test_split_Parameters. 
+    """ Docstring for directional_train_test_split_Parameters.
+
+    Active-bin-first split (default): drop low-firing bins at ``laps_decoding_time_bin_size``, then hold out ``1 - training_data_portion`` of remaining active bins as test.
     """
-    training_data_portion: float = serialized_attribute_field(default=0.8333333333333334)
+    training_data_portion: float = serialized_attribute_field(default=0.9)
+    train_test_full_lap: bool = serialized_attribute_field(default=False)
     debug_output_hdf5_file_path: Optional[pathlib.Path] = serialized_attribute_field(default=None)
+    laps_decoding_time_bin_size: Optional[float] = serialized_attribute_field(default=None)
+    should_filter_inactive_bins_before_split: bool = serialized_attribute_field(default=True)
+    min_num_spikes_per_bin_to_be_considered_active: int = serialized_attribute_field(default=1)
+    min_num_unique_active_neurons_per_time_bin: int = serialized_attribute_field(default=1)
     ## PARAMS - these are class properties
-    training_data_portion_PARAM = param.Number(default=0.8333333333333334, doc='training_data_portion param', label='training_data_portion')
+    training_data_portion_PARAM = param.Number(default=0.9, doc='training_data_portion param', label='training_data_portion')
+    train_test_full_lap_PARAM = param.Boolean(default=False, doc='hold out whole laps as test (vs active-bin fraction within each lap)', label='train_test_full_lap')
     debug_output_hdf5_file_path_PARAM = param.Path(default=None, doc='debug_output_hdf5_file_path param', label='debug_output_hdf5_file_path')
+    laps_decoding_time_bin_size_PARAM = param.Number(default=None, doc='decoding time bin size used to build active-bin mask before split (None -> DirectionalMergedDecoders / 0.025)', label='laps_decoding_time_bin_size')
+    should_filter_inactive_bins_before_split_PARAM = param.Boolean(default=True, doc='drop low-firing bins before train/test division so test uses non-NaN active bins only', label='should_filter_inactive_bins_before_split')
+    min_num_spikes_per_bin_to_be_considered_active_PARAM = param.Integer(default=1, doc='min spikes per aclu per bin to count as active', label='min_num_spikes_per_bin_to_be_considered_active')
+    min_num_unique_active_neurons_per_time_bin_PARAM = param.Integer(default=1, doc='min unique active aclus per bin to keep bin for train/test split', label='min_num_unique_active_neurons_per_time_bin')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
         """ Saves the object to key in the hdf5 file specified by file_path"""
@@ -464,35 +480,75 @@ class wcorr_shuffle_analysis_Parameters(HDF_SerializationMixin, AttrsBasedClassH
     """
     num_shuffles: int = serialized_attribute_field(default=1024)
     drop_previous_result_and_compute_fresh: bool = serialized_attribute_field(default=False)
+    enable_heuristic_shuffle_scoring: bool = serialized_attribute_field(default=True)
+    enable_radon_shuffle_scoring: bool = serialized_attribute_field(default=True)
     ## PARAMS - these are class properties
     num_shuffles_PARAM = param.Integer(default=1024, doc='num_shuffles param', label='num_shuffles')
+    drop_previous_result_and_compute_fresh_PARAM = param.Boolean(default=False, doc='drop_previous_result_and_compute_fresh param', label='drop_previous_result_and_compute_fresh')
+    enable_heuristic_shuffle_scoring_PARAM = param.Boolean(default=True, doc='enable_heuristic_shuffle_scoring param', label='enable_heuristic_shuffle_scoring')
+    enable_radon_shuffle_scoring_PARAM = param.Boolean(default=True, doc='enable_radon_shuffle_scoring param', label='enable_radon_shuffle_scoring')
+    # HDFMixin Conformances ______________________________________________________________________________________________ #
+    def to_hdf(self, file_path, key: str, **kwargs):
+        """ Saves the object to key in the hdf5 file specified by file_path"""
+        super().to_hdf(file_path, key=key, **kwargs)
+
+epoch_score_shuffle_analysis_Parameters = wcorr_shuffle_analysis_Parameters
+
+@define(slots=False, eq=False, repr=False)
+class pbe_flickering_analysis_Parameters(HDF_SerializationMixin, AttrsBasedClassHelperMixin, BaseGlobalComputationParameters):
+    """ Parameters for within-PBE Long/Short context flickering analysis (Dragoi 2024 + pause/resume). """
+    decoding_time_bin_size: float = serialized_attribute_field(default=0.025)
+    conf_thresh: float = serialized_attribute_field(default=0.65)
+    strict_conf_thresh: float = serialized_attribute_field(default=0.75)
+    min_num_unique_active_neurons_per_time_bin: int = serialized_attribute_field(default=2)
+    min_num_spikes_per_bin: int = serialized_attribute_field(default=1)
+    min_valid_bins: int = serialized_attribute_field(default=4)
+    num_within_shuffles: int = serialized_attribute_field(default=500)
+    num_pool_shuffles: int = serialized_attribute_field(default=500)
+    num_neuron_id_shuffles: int = serialized_attribute_field(default=0)
+    include_laps_control: bool = serialized_attribute_field(default=True)
+    drop_previous_result_and_compute_fresh: bool = serialized_attribute_field(default=False)
+    ## PARAMS - these are class properties
+    decoding_time_bin_size_PARAM = param.Number(default=0.025, doc='decoding_time_bin_size param', label='decoding_time_bin_size')
+    conf_thresh_PARAM = param.Number(default=0.65, doc='conf_thresh param', label='conf_thresh')
+    strict_conf_thresh_PARAM = param.Number(default=0.75, doc='strict_conf_thresh param', label='strict_conf_thresh')
+    min_num_unique_active_neurons_per_time_bin_PARAM = param.Integer(default=2, doc='min_num_unique_active_neurons_per_time_bin param', label='min_num_unique_active_neurons_per_time_bin')
+    min_num_spikes_per_bin_PARAM = param.Integer(default=1, doc='min_num_spikes_per_bin param', label='min_num_spikes_per_bin')
+    min_valid_bins_PARAM = param.Integer(default=4, doc='min_valid_bins param', label='min_valid_bins')
+    num_within_shuffles_PARAM = param.Integer(default=500, doc='num_within_shuffles param', label='num_within_shuffles')
+    num_pool_shuffles_PARAM = param.Integer(default=500, doc='num_pool_shuffles param', label='num_pool_shuffles')
+    num_neuron_id_shuffles_PARAM = param.Integer(default=0, doc='num_neuron_id_shuffles param', label='num_neuron_id_shuffles')
+    include_laps_control_PARAM = param.Boolean(default=True, doc='include_laps_control param', label='include_laps_control')
     drop_previous_result_and_compute_fresh_PARAM = param.Boolean(default=False, doc='drop_previous_result_and_compute_fresh param', label='drop_previous_result_and_compute_fresh')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
         """ Saves the object to key in the hdf5 file specified by file_path"""
         super().to_hdf(file_path, key=key, **kwargs)
 
+
 @define(slots=False, eq=False, repr=False)
 class non_PBE_epochs_results_Parameters(HDF_SerializationMixin, AttrsBasedClassHelperMixin, BaseGlobalComputationParameters):
     """ Docstring for non_PBE_epochs_results_Parameters. 
     """
-    training_data_portion: float = serialized_attribute_field(default=0.8333333333333334)
-    epochs_decoding_time_bin_size: float = serialized_attribute_field(default=0.025)
+    training_data_portion: float = serialized_attribute_field(default=0.9)
+    epochs_decoding_time_bin_size: float = serialized_attribute_field(default=0.05)
     frame_divide_bin_size: float = serialized_attribute_field(default=10.0)
     compute_1D: bool = serialized_attribute_field(default=True)
     compute_2D: bool = serialized_attribute_field(default=True)
     drop_previous_result_and_compute_fresh: bool = serialized_attribute_field(default=False)
     skip_training_test_split: bool = serialized_attribute_field(default=True)
     debug_print_memory_breakdown: bool = serialized_attribute_field(default=False)
+    IGNORE_MEMORY_ERROR_FOR_DEBUGGING: bool = serialized_attribute_field(default=False)
     ## PARAMS - these are class properties
-    training_data_portion_PARAM = param.Number(default=0.8333333333333334, doc='training_data_portion param', label='training_data_portion')
-    epochs_decoding_time_bin_size_PARAM = param.Number(default=0.025, doc='epochs_decoding_time_bin_size param', label='epochs_decoding_time_bin_size')
+    training_data_portion_PARAM = param.Number(default=0.9, doc='training_data_portion param', label='training_data_portion')
+    epochs_decoding_time_bin_size_PARAM = param.Number(default=0.05, doc='epochs_decoding_time_bin_size param', label='epochs_decoding_time_bin_size')
     frame_divide_bin_size_PARAM = param.Number(default=10.0, doc='frame_divide_bin_size param', label='frame_divide_bin_size')
     compute_1D_PARAM = param.Boolean(default=True, doc='compute_1D param', label='compute_1D')
     compute_2D_PARAM = param.Boolean(default=True, doc='compute_2D param', label='compute_2D')
     drop_previous_result_and_compute_fresh_PARAM = param.Boolean(default=False, doc='drop_previous_result_and_compute_fresh param', label='drop_previous_result_and_compute_fresh')
     skip_training_test_split_PARAM = param.Boolean(default=True, doc='skip_training_test_split param', label='skip_training_test_split')
     debug_print_memory_breakdown_PARAM = param.Boolean(default=False, doc='debug_print_memory_breakdown param', label='debug_print_memory_breakdown')
+    IGNORE_MEMORY_ERROR_FOR_DEBUGGING_PARAM = param.Boolean(default=False, doc='IGNORE_MEMORY_ERROR_FOR_DEBUGGING param', label='IGNORE_MEMORY_ERROR_FOR_DEBUGGING')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
         """ Saves the object to key in the hdf5 file specified by file_path"""
@@ -518,10 +574,12 @@ class perform_specific_epochs_decoding_Parameters(HDF_SerializationMixin, AttrsB
     decoder_ndim: int = serialized_attribute_field(default=2)
     filter_epochs: str = serialized_attribute_field(default='ripple')
     decoding_time_bin_size: Optional[float] = serialized_attribute_field(default=0.02)
+    force_recompute: bool = serialized_attribute_field(default=False)
     ## PARAMS - these are class properties
     decoder_ndim_PARAM = param.Integer(default=2, doc='decoder_ndim param', label='decoder_ndim')
     filter_epochs_PARAM = param.String(default='ripple', doc='filter_epochs param', label='filter_epochs')
     decoding_time_bin_size_PARAM = param.Number(default=0.02, doc='decoding_time_bin_size param', label='decoding_time_bin_size')
+    force_recompute_PARAM = param.Boolean(default=False, doc='force_recompute param', label='force_recompute')
     # HDFMixin Conformances ______________________________________________________________________________________________ #
     def to_hdf(self, file_path, key: str, **kwargs):
         """ Saves the object to key in the hdf5 file specified by file_path"""
@@ -602,6 +660,7 @@ class ComputationKWargParameters(BaseContainerAttrsParameterizedParametersToDict
     long_short_rate_remapping: long_short_rate_remapping_Parameters = serialized_field(default=Factory(long_short_rate_remapping_Parameters))	
     long_short_inst_spike_rate_groups: long_short_inst_spike_rate_groups_Parameters = serialized_field(default=Factory(long_short_inst_spike_rate_groups_Parameters))	
     wcorr_shuffle_analysis: wcorr_shuffle_analysis_Parameters = serialized_field(default=Factory(wcorr_shuffle_analysis_Parameters))	
+    pbe_flickering_analysis: pbe_flickering_analysis_Parameters = serialized_field(default=Factory(pbe_flickering_analysis_Parameters))
     non_pbe_epochs_results: non_PBE_epochs_results_Parameters = serialized_field(default=Factory(non_PBE_epochs_results_Parameters))    
     position_decoding: position_decoding_Parameters = serialized_field(default=Factory(position_decoding_Parameters))	
     perform_specific_epochs_decoding: perform_specific_epochs_decoding_Parameters = serialized_field(default=Factory(perform_specific_epochs_decoding_Parameters))	
@@ -673,6 +732,8 @@ class ComputationKWargParameters(BaseContainerAttrsParameterizedParametersToDict
             canonical_key: str = MERGED_FN_SHORT_NAME_TO_PARAM_FIELD.get(final_key, final_key)
             try:
                 a_type = params_class_type_dict[canonical_key]
+                ## Signature defaults of None must not override the parameter-class defaults (e.g. rank_order num_shuffles=500).
+                v_dict = {kk: vv for kk, vv in v_dict.items() if vv is not None}
                 _out_param_typed_parameters_dict[canonical_key] = a_type(**v_dict)
             
             except Exception as e:

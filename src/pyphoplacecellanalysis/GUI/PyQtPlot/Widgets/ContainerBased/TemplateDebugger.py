@@ -56,6 +56,8 @@ from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionD
 
 __all__ = ['TemplateDebugger']
 
+PF1D_HEATMAP_AXIS_ORDER = 'row-major'  # (n_cells, n_bins) data: bins map to x-axis, cells to y-axis
+
 
 # ==================================================================================================================== #
 # Helper functions                                                                                                     #
@@ -78,7 +80,7 @@ def build_pf1D_heatmap_with_labels_and_peaks(pf1D_decoder, visible_aclus, plot_i
 
     enable_cell_colored_heatmap_rows: bool = (a_decoder_aclu_to_color_map is not None)
     
-    curr_img = pg.ImageItem()
+    curr_img = pg.ImageItem(axisOrder=PF1D_HEATMAP_AXIS_ORDER)
     plot_item.addItem(curr_img)
 
     n_visible_cells = len(visible_aclus)
@@ -217,15 +219,24 @@ class BaseTemplateDebuggingMixin:
         dummy_decoder_name_key: str = 'only'
         dummy_decoders_dict = {dummy_decoder_name_key: decoder}
         included_any_context_neuron_ids_dict_dict = {dummy_decoder_name_key: included_any_context_neuron_ids}
-        # sortable_values_list_dict = {k:deepcopy(np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1)) for k, a_decoder in dummy_decoders_dict.items()} # tuning_curve peak location
-        sortable_values_list_dict = {k:deepcopy(a_decoder.pf.peak_tuning_curve_center_of_masses) for k, a_decoder in dummy_decoders_dict.items()} # tuning_curve CoM location
+        pf_sort_mode: str = getattr(_out_data, 'pf_sort_mode', 'CoM')
+        if pf_sort_mode == 'peaks':
+            sortable_values_list_dict = {k: deepcopy(np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1).astype(float)) for k, a_decoder in dummy_decoders_dict.items()} # tuning_curve peak bin index
+        else:
+            sortable_values_list_dict = {k: deepcopy(a_decoder.pf.peak_tuning_curve_center_of_masses) for k, a_decoder in dummy_decoders_dict.items()} # tuning_curve CoM location
+        ## END if pf_sort_mode == 'peaks'...
         # sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts, (unsorted_original_neuron_IDs_lists, unsorted_neuron_IDs_lists, unsorted_sortable_values_lists, unsorted_unit_colors_map) = paired_separately_sort_neurons(dummy_decoders_dict, included_any_context_neuron_ids_dict_dict=included_any_context_neuron_ids, sortable_values_list_dict=sortable_values_list_dict)
         sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts, (unsorted_original_neuron_IDs_lists, unsorted_neuron_IDs_lists, unsorted_sortable_values_lists, unsorted_unit_colors_map) = paired_separately_sort_neurons(dummy_decoders_dict, included_any_context_neuron_ids_dict_dict=included_any_context_neuron_ids_dict_dict, sortable_values_list_dict=sortable_values_list_dict)
         
         ## dict-based way
         sorted_pf_tuning_curves = [a_decoder.pf.ratemap.pdf_normalized_tuning_curves[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values())), :] for a_decoder, a_sort_helper_neuron_id_to_IDX_dict in zip(dummy_decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts)]
-        # Get the peak locations for the tuning curves:
-        sorted_pf_peak_location_list = [a_decoder.pf.ratemap.peak_tuning_curve_center_of_masses[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values()))] for a_decoder, a_sort_helper_neuron_id_to_IDX_dict in zip(dummy_decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts)]
+        # Get the peak / CoM locations for indicator lines (in position space):
+        if pf_sort_mode == 'peaks':
+            unsorted_peak_location_list = [a_decoder.pf.ratemap.xbin_centers[np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1)] for a_decoder in dummy_decoders_dict.values()]
+        else:
+            unsorted_peak_location_list = [a_decoder.pf.ratemap.peak_tuning_curve_center_of_masses for a_decoder in dummy_decoders_dict.values()]
+        ## END if pf_sort_mode == 'peaks'...
+        sorted_pf_peak_location_list = [unsorted_peak_locs[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values()))] for unsorted_peak_locs, a_sort_helper_neuron_id_to_IDX_dict in zip(unsorted_peak_location_list, sort_helper_neuron_id_to_sort_IDX_dicts)]
         img_extents_dict = {a_decoder_name:[a_decoder.pf.ratemap.xbin[0], 0, (a_decoder.pf.ratemap.xbin[-1]-a_decoder.pf.ratemap.xbin[0]), (float(len(sorted_neuron_IDs_lists[i]))-0.0)] for i, (a_decoder_name, a_decoder) in enumerate(dummy_decoders_dict.items()) } # these extents are  (x, y, w, h)
         sorted_neuron_IDs = sorted_neuron_IDs_lists[0]
         
@@ -265,7 +276,7 @@ class BaseTemplateDebuggingMixin:
         extant_win = _out_ui.get('win', None)
         # extant_plot_item = _out_ui.get('plot_item', None)
         
-        _out_plots.pf1D_heatmap = visualize_heatmap_pyqtgraph(curr_curves, title=title_str, show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=extant_win, defer_show=True)
+        _out_plots.pf1D_heatmap = visualize_heatmap_pyqtgraph(curr_curves, title=title_str, show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=extant_win, defer_show=True, axisOrder=PF1D_HEATMAP_AXIS_ORDER)
 
         curr_win, curr_img = _out_plots.pf1D_heatmap
         if _out_params.debug_draw:
@@ -470,6 +481,8 @@ class BaseTemplateDebuggingMixin:
 
         if ((win is None) and (plot_item is None)):
             # build the window with the dock widget in it:
+            # NOTE: do NOT set ui.win to the DockArea — visualize_heatmap_pyqtgraph needs a PlotWidget (addItem).
+            # Leave win=None so a PlotWidget is created, then dock it into root_dockAreaWindow below.
             root_dockAreaWindow, app = DockAreaWrapper.build_default_dockAreaWindow(title=f'Pho BaseTemplateDebuggingMixin Debugger: {figure_name}', defer_show=False)
             icon = try_get_icon(icon_path=":/Icons/Icons/visualizations/template_1D_debugger.ico")
             if icon is not None:
@@ -477,7 +490,7 @@ class BaseTemplateDebuggingMixin:
             # icon_path=":/Icons/Icons/visualizations/template_1D_debugger.ico"
             # root_dockAreaWindow.setWindowIcon(pg.QtGui.QIcon(icon_path))
             root_dockAreaWindow.resize(900, 700)
-            _out_ui = PhoUIContainer(name=figure_name, app=app, root_dockAreaWindow=root_dockAreaWindow, win=root_dockAreaWindow, plot_item=None, text_items_dict=None, order_location_lines_dict=None, dock_widgets=None, dock_configs=None, on_update_callback=None)
+            _out_ui = PhoUIContainer(name=figure_name, app=app, root_dockAreaWindow=root_dockAreaWindow, win=None, plot_item=None, text_items_dict=None, order_location_lines_dict=None, dock_widgets=None, dock_configs=None, on_update_callback=None)
 
         else:
             # extant plot item already
@@ -489,6 +502,12 @@ class BaseTemplateDebuggingMixin:
         _obj = cls(plots=_out_plots, plots_data=_out_data, ui=_out_ui, params=_out_params)
 
         _obj.buildUI_base_decoder_debugger_data()
+        curr_win, _curr_img = _obj.plots.pf1D_heatmap
+        _obj.ui.win = curr_win
+        if _obj.ui.root_dockAreaWindow is not None:
+            dock_identifier: str = title_str or 'decoder'
+            _obj.ui.dock_configs = {dock_identifier: CustomDockDisplayConfig(showCloseButton=False)}
+            _obj.ui.dock_widgets = {dock_identifier: _obj.ui.root_dockAreaWindow.add_display_dock(identifier=dock_identifier, widget=curr_win, dockSize=(900, 700), dockAddLocationOpts=['left'], display_config=_obj.ui.dock_configs[dock_identifier])}
         update_callback_fn = (lambda included_neuron_ids, **kwargs: _obj.update_base_decoder_debugger_data(included_neuron_ids, solo_emphasized_aclus=None, **kwargs))
         _obj.ui.on_update_callback = update_callback_fn
         return _obj
@@ -646,7 +665,7 @@ class TemplateDebugger:
     
     @function_attributes(short_name=None, tags=['init', 'buildUI'], input_requires=[], output_provides=[], uses=['buildUI_directional_template_debugger_data'], used_by=[], creation_date='2024-10-21 19:22', related_items=[])
     @classmethod
-    def init_templates_debugger(cls, track_templates: TrackTemplates, included_any_context_neuron_ids=None, use_incremental_sorting:bool=False, enable_pf_peak_indicator_lines:bool=True, prepare_for_publication: bool=False, **kwargs):
+    def init_templates_debugger(cls, track_templates: TrackTemplates, included_any_context_neuron_ids=None, use_incremental_sorting:bool=False, enable_pf_peak_indicator_lines:bool=True, prepare_for_publication: bool=False, enable_track_boundary_lines: bool=True, pf_sort_mode: str = 'CoM', **kwargs):
         """
         long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
         global_spikes_df = deepcopy(curr_active_pipeline.computation_results[global_epoch_name]['computed_data'].pf1D.spikes_df)
@@ -666,7 +685,10 @@ class TemplateDebugger:
         else:
             track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values) # non-shared-only
 
+        pf_sort_mode: str - 'CoM' (default) sorts by tuning-curve center-of-mass; 'peaks' sorts by peak firing-location bin.
         """
+        from pyphoplacecellanalysis.Pho2D.track_shape_drawing import resolve_1D_track_boundary_x_positions
+
         fignum = kwargs.pop('fignum', None)
         if fignum is not None:
             print(f'WARNING: fignum will be ignored but it was specified as fignum="{fignum}"!')
@@ -677,22 +699,45 @@ class TemplateDebugger:
 
         enable_cell_colored_heatmap_rows: bool = kwargs.pop('enable_cell_colored_heatmap_rows', True)
         use_shared_aclus_only_templates: bool = kwargs.pop('use_shared_aclus_only_templates', False)
+        pf_sort_mode = kwargs.pop('pf_sort_mode', pf_sort_mode)
+        assert pf_sort_mode in ('CoM', 'peaks'), f"pf_sort_mode must be 'CoM' or 'peaks', got {pf_sort_mode!r}"
+
+        # Optional track-bound position sources (prefer sess_config / loaded_track_limits; fall back to decoder grid_bin_bounds)
+        sess_config = kwargs.pop('sess_config', None)
+        loaded_track_limits = kwargs.pop('loaded_track_limits', None)
+        long_notable_x_platform_positions = kwargs.pop('long_notable_x_platform_positions', None)
+        short_notable_x_platform_positions = kwargs.pop('short_notable_x_platform_positions', None)
 
         if enable_pf_peak_indicator_lines:
             print(f'WARN: 2023-12-11 - enable_pf_peak_indicator_lines is not yet implemented and the lines are not correctly aligned.')  
                   
 
         figure_name: str = kwargs.pop('figure_name', 'directional_laps_overview_figure')
-        _out_data = RenderPlotsData(name=figure_name, track_templates=deepcopy(track_templates), out_colors_heatmap_image_matrix_dicts={}, sorted_neuron_IDs_lists=None, sort_helper_neuron_id_to_neuron_colors_dicts=None, sort_helper_neuron_id_to_sort_IDX_dicts=None, sorted_pf_tuning_curves=None, sorted_pf_peak_location_list=None, active_pfs_img_extents_dict=None, unsorted_included_any_context_neuron_ids=None, ref_decoder_name=None)
+        _out_data = RenderPlotsData(name=figure_name, track_templates=deepcopy(track_templates), out_colors_heatmap_image_matrix_dicts={}, sorted_neuron_IDs_lists=None, sort_helper_neuron_id_to_neuron_colors_dicts=None, sort_helper_neuron_id_to_sort_IDX_dicts=None, sorted_pf_tuning_curves=None, sorted_pf_peak_location_list=None, active_pfs_img_extents_dict=None, unsorted_included_any_context_neuron_ids=None, ref_decoder_name=None, pf_sort_mode=pf_sort_mode)
         _out_plots = RenderPlots(name=figure_name, pf1D_heatmaps=None)
         _out_params = VisualizationParameters(name=figure_name, enable_cell_colored_heatmap_rows=enable_cell_colored_heatmap_rows, use_shared_aclus_only_templates=use_shared_aclus_only_templates,
                                              debug_print=debug_print, debug_draw=debug_draw, use_incremental_sorting=use_incremental_sorting, enable_pf_peak_indicator_lines=enable_pf_peak_indicator_lines, included_any_context_neuron_ids=included_any_context_neuron_ids,
                                              solo_emphasized_aclus=None, prepare_for_publication=prepare_for_publication, enable_cell_text_labels=True,
+                                             enable_track_boundary_lines=enable_track_boundary_lines, pf_sort_mode=pf_sort_mode,
                                              publication_titles = dict(zip(('long_LR', 'long_RL', 'short_LR', 'short_RL'), [html.escape(v) for v in ('Long <', 'Long >', 'Short <', 'Short >')])), 
                                              **kwargs)
 
         ## #TODO 2025-07-22 08:33: - [ ] Currently disable cell labels for publication because they'll be too small when scaled down:
         _out_params.enable_cell_text_labels = (not prepare_for_publication)
+
+        ## Resolve 1D track boundary x positions once (static geometry)
+        if enable_track_boundary_lines and ((long_notable_x_platform_positions is None) or (short_notable_x_platform_positions is None)):
+            grid_bin_bounds = None
+            try:
+                _first_decoder = list(track_templates.get_decoders_dict().values())[0]
+                grid_bin_bounds = deepcopy(_first_decoder.pf.config.grid_bin_bounds)
+            except Exception:
+                grid_bin_bounds = None
+            long_notable_x_platform_positions, short_notable_x_platform_positions = resolve_1D_track_boundary_x_positions(sess_config=sess_config, loaded_track_limits=loaded_track_limits, grid_bin_bounds=grid_bin_bounds)
+        _out_params.long_notable_x_platform_positions = long_notable_x_platform_positions
+        _out_params.short_notable_x_platform_positions = short_notable_x_platform_positions
+        _out_data.long_notable_x_platform_positions = long_notable_x_platform_positions
+        _out_data.short_notable_x_platform_positions = short_notable_x_platform_positions
         
         # build the window with the dock widget in it:
         root_dockAreaWindow, app = DockAreaWrapper.build_default_dockAreaWindow(title=f'Pho Directional Template Debugger: {figure_name}', defer_show=False)
@@ -702,7 +747,7 @@ class TemplateDebugger:
         # icon_path=":/Icons/Icons/visualizations/template_1D_debugger.ico"
         # root_dockAreaWindow.setWindowIcon(pg.QtGui.QIcon(icon_path))
 
-        _out_ui = PhoUIContainer(name=figure_name, app=app, root_dockAreaWindow=root_dockAreaWindow, text_items_dict=None, order_location_lines_dict=None, dock_widgets=None, dock_configs=None, on_update_callback=None)
+        _out_ui = PhoUIContainer(name=figure_name, app=app, root_dockAreaWindow=root_dockAreaWindow, text_items_dict=None, order_location_lines_dict=None, track_boundary_lines_dict=None, dock_widgets=None, dock_configs=None, on_update_callback=None)
         
         if prepare_for_publication:
             root_dockAreaWindow.resize(1800, 700)
@@ -740,14 +785,26 @@ class TemplateDebugger:
     # Saving/Exporting to file ___________________________________________________________________________________________ #
     #TODO 2023-11-16 22:16: - [ ] Figure out how to save
 
-    def save_figure(self, shared_output_file_prefix = f'output/2025-07-21', export_format: str='.svg', export_merged:bool=True) -> Dict[str, Path]: # export_file_base_path: Path = Path(f'output').resolve()
+    def save_figure(self, shared_output_file_prefix = f'output/2025-07-21', export_format: str='.svg', export_merged:bool=True, export_dimensions_px: Optional[Tuple[float, float]]=None, export_content_only: bool=False) -> Dict[str, Path]: # export_file_base_path: Path = Path(f'output').resolve()
         """ Exports the four decoder's pf1D heatmaps and a horizontally merged version if desired.
+
+        export_content_only=True exports each panel's ViewBox (black heatmap + overlays; no title/frame).
+        When export_content_only and export_dimensions_px are both set, (w, h) is the ViewBox content size
+        (widget is inflated by measured title/axis chrome so the ViewBox lands at that size).
                 
         export_dict, _merged_svg_output_path = template_debugger.save_figure(shared_output_file_prefix = f'output/2025-07-22')
+        export_dict, _merged_svg_output_path = template_debugger.save_figure(shared_output_file_prefix = f'output/2025-07-23', export_dimensions_px=(114.6818, 156.474), export_content_only=True)
         
         """
         if not export_format.startswith('.'):
             export_format = f'.{export_format}'
+
+        export_size_kwargs = {}
+        content_w_px = content_h_px = None
+        if export_dimensions_px is not None:
+            assert len(export_dimensions_px) == 2, f"export_dimensions_px must be (width, height); got {export_dimensions_px}"
+            content_w_px, content_h_px = float(export_dimensions_px[0]), float(export_dimensions_px[1])
+            export_size_kwargs = dict(width=content_w_px, height=content_h_px)
 
         export_dict = {}    
         _out_pf1D_heatmaps = self.plots.pf1D_heatmaps
@@ -758,14 +815,40 @@ class TemplateDebugger:
             print(f'a_win: {type(a_win)}')
             # save to file
             export_file_path = Path(f'{shared_output_file_prefix}_test_{a_decoder_name}_heatmap').with_suffix(export_format).resolve() # '.svg' # .resolve()
+            export_item = a_win.getViewBox() if export_content_only else a_win.plotItem
+            old_size = None
+            did_resize = False
             try:
-                export_pyqtgraph_plot(a_win.plotItem, savepath=export_file_path) # works
+                if (content_w_px is not None) and (content_h_px is not None):
+                    old_size = a_win.size()
+                    tw, th = int(round(content_w_px)), int(round(content_h_px))
+                    if export_content_only:
+                        # Measure title/axis chrome so (tw, th) applies to the ViewBox, not the whole PlotWidget
+                        pg.QtWidgets.QApplication.processEvents()
+                        vb = a_win.getViewBox()
+                        vb_rect = vb.sceneBoundingRect()
+                        chrome_w = max(0, int(round(a_win.width() - vb_rect.width())))
+                        chrome_h = max(0, int(round(a_win.height() - vb_rect.height())))
+                        a_win.setFixedSize(tw + chrome_w, th + chrome_h)
+                    else:
+                        a_win.setFixedSize(tw, th)
+                    pg.QtWidgets.QApplication.processEvents()
+                    did_resize = True
+                export_pyqtgraph_plot(export_item, savepath=export_file_path, **export_size_kwargs) # works
                 export_dict[a_decoder_name] = export_file_path
             except Exception as e:
                 raise
+            finally:
+                if did_resize and (old_size is not None):
+                    a_win.setMinimumSize(0, 0)
+                    a_win.setMaximumSize(16777215, 16777215)  # QWIDGETSIZE_MAX
+                    a_win.resize(old_size)
+                    pg.QtWidgets.QApplication.processEvents()
             
             print(f'exporting to {export_file_path}')
             # .scene()
+        ## END for a_decoder_name, a_decoder_heatmap_tuple in _out_pf1D_heatmaps.items()...
+
         if export_merged:
             from pyphocorehelpers.plotting.media_output_helpers import SVGHelpers
 
@@ -870,6 +953,8 @@ class TemplateDebugger:
 
         """
 
+        pf_sort_mode: str = getattr(_out_data, 'pf_sort_mode', 'CoM')
+
         if use_incremental_sorting:
             # INCRIMENTAL SORTING:
             ref_decoder_name: Optional[str] = list(decoders_dict.keys())[0] # name of the reference coder. Should be 'long_LR'
@@ -877,14 +962,23 @@ class TemplateDebugger:
         else:
             # INDIVIDUAL SORTING:
             ref_decoder_name: Optional[str] = None
-            # sortable_values_list_dict = {k:deepcopy(np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1)) for k, a_decoder in decoders_dict.items()} # tuning_curve peak location
-            sortable_values_list_dict = {k:deepcopy(a_decoder.pf.peak_tuning_curve_center_of_masses) for k, a_decoder in decoders_dict.items()} # tuning_curve CoM location
+            if pf_sort_mode == 'peaks':
+                sortable_values_list_dict = {k: deepcopy(np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1).astype(float)) for k, a_decoder in decoders_dict.items()} # tuning_curve peak bin index
+            else:
+                sortable_values_list_dict = {k: deepcopy(a_decoder.pf.peak_tuning_curve_center_of_masses) for k, a_decoder in decoders_dict.items()} # tuning_curve CoM location
+            ## END if pf_sort_mode == 'peaks'...
             sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts, (unsorted_original_neuron_IDs_lists, unsorted_neuron_IDs_lists, unsorted_sortable_values_lists, unsorted_unit_colors_map) = paired_separately_sort_neurons(decoders_dict, included_any_context_neuron_ids, sortable_values_list_dict=sortable_values_list_dict)
+        ## END if use_incremental_sorting...
 
         sorted_pf_tuning_curves = [a_decoder.pf.ratemap.pdf_normalized_tuning_curves[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values())), :] for a_decoder, a_sort_helper_neuron_id_to_IDX_dict in zip(decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts)]
         # sorted_pf_tuning_curves_dict = {a_decoder_name:a_decoder.pf.ratemap.pdf_normalized_tuning_curves[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values())), :] for a_decoder, a_decoder_name, a_sort_helper_neuron_id_to_IDX_dict in zip(decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts.keys(), sort_helper_neuron_id_to_sort_IDX_dicts.values())}
-        # Get the peak locations for the tuning curves:
-        sorted_pf_peak_location_list = [a_decoder.pf.ratemap.peak_tuning_curve_center_of_masses[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values()))] for a_decoder, a_sort_helper_neuron_id_to_IDX_dict in zip(decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts)]
+        # Get the peak / CoM locations for indicator lines (in position space):
+        if pf_sort_mode == 'peaks':
+            unsorted_peak_location_list = [a_decoder.pf.ratemap.xbin_centers[np.argmax(a_decoder.pf.ratemap.normalized_tuning_curves, axis=1)] for a_decoder in decoders_dict.values()]
+        else:
+            unsorted_peak_location_list = [a_decoder.pf.ratemap.peak_tuning_curve_center_of_masses for a_decoder in decoders_dict.values()]
+        ## END if pf_sort_mode == 'peaks'...
+        sorted_pf_peak_location_list = [unsorted_peak_locs[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values()))] for unsorted_peak_locs, a_sort_helper_neuron_id_to_IDX_dict in zip(unsorted_peak_location_list, sort_helper_neuron_id_to_sort_IDX_dicts)]
         # track_templates.decoder_peak_location_list
 
         # sorted_pf_image_bounds_list = [pyqtplot_build_image_bounds_extent(a_decoder.pf.ratemap.xbins, a_decoder.pf.ratemap.ybins, margin=0.0, debug_print=False) for a_decoder in decoders_dict.values()]
@@ -911,10 +1005,12 @@ class TemplateDebugger:
 
 
     # 2023-11-28 - New Sorting using `paired_incremental_sort_neurons` via `paired_incremental_sorting`
-    @function_attributes(short_name=None, tags=['buildUI'], input_requires=[], output_provides=[], uses=['visualize_heatmap_pyqtgraph', 'cls._subfn_rebuild_sort_idxs'], used_by=[], creation_date='2024-10-21 19:20', related_items=[])
+    @function_attributes(short_name=None, tags=['buildUI'], input_requires=[], output_provides=[], uses=['visualize_heatmap_pyqtgraph', 'cls._subfn_rebuild_sort_idxs', 'perform_add_pyqtgraph_1D_track_bounds_lines'], used_by=[], creation_date='2024-10-21 19:20', related_items=[])
     @classmethod
     def _subfn_buildUI_directional_template_debugger_data(cls, included_any_context_neuron_ids, use_incremental_sorting: bool, debug_print: bool, enable_cell_colored_heatmap_rows: bool, _out_data: RenderPlotsData, _out_plots: RenderPlots, _out_ui: PhoUIContainer, _out_params: VisualizationParameters, decoders_dict: Dict, line_height: float = 1.0):
         """ Builds UI """
+        from pyphoplacecellanalysis.Pho2D.track_shape_drawing import perform_add_pyqtgraph_1D_track_bounds_lines
+
         print(f'._subfn_buildUI_directional_template_debugger_data(...)')
         _out_data = cls._subfn_rebuild_sort_idxs(decoders_dict, _out_data, use_incremental_sorting=use_incremental_sorting, included_any_context_neuron_ids=included_any_context_neuron_ids)
         # Unpack the updated _out_data:
@@ -926,6 +1022,11 @@ class TemplateDebugger:
         _out_plots.pf1D_heatmaps = {}
         _out_ui.text_items_dict = {}
         _out_ui.order_location_lines_dict = {}
+        _out_ui.track_boundary_lines_dict = {}
+
+        enable_track_boundary_lines: bool = getattr(_out_params, 'enable_track_boundary_lines', True)
+        long_notable_x_platform_positions = getattr(_out_params, 'long_notable_x_platform_positions', None)
+        short_notable_x_platform_positions = getattr(_out_params, 'short_notable_x_platform_positions', None)
         
         for i, (a_decoder_name, a_decoder) in enumerate(decoders_dict.items()):
             if _out_params.prepare_for_publication:
@@ -948,7 +1049,7 @@ class TemplateDebugger:
             curr_pf_peak_locations = sorted_pf_peak_location_list[i]
             curr_xbins = deepcopy(a_decoder.pf.ratemap.xbin)
             
-            _out_plots.pf1D_heatmaps[a_decoder_name] = visualize_heatmap_pyqtgraph(curr_curves, title=title_str, show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=None, defer_show=True) # Sort to match first decoder (long_LR)
+            _out_plots.pf1D_heatmaps[a_decoder_name] = visualize_heatmap_pyqtgraph(curr_curves, title=title_str, show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=None, defer_show=True, axisOrder=PF1D_HEATMAP_AXIS_ORDER) # Sort to match first decoder (long_LR)
             # Adds aclu text labels with appropriate colors to y-axis: uses `sorted_shared_sort_neuron_IDs`:
             curr_win, curr_img = _out_plots.pf1D_heatmaps[a_decoder_name] # win, img
             # curr_win.setObjectName(a_decoder_name)
@@ -1024,6 +1125,14 @@ class TemplateDebugger:
 
             # Set the extent to map pixels to x-locations
             curr_img.setRect(_out_data.active_pfs_img_extents_dict[a_decoder_name])
+
+            ## 1D track platform boundary lines (finite PlotDataItems for SVG export; static geometry, not recreated on update)
+            if enable_track_boundary_lines and (int(a_decoder.ndim) < 2) and ((long_notable_x_platform_positions is not None) or (short_notable_x_platform_positions is not None)):
+                _ext = _out_data.active_pfs_img_extents_dict[a_decoder_name]  # [x, y, w, h]
+                y_range = (float(_ext[1]), float(_ext[1] + _ext[3]))  # typically (0, n_cells)
+                _out_ui.track_boundary_lines_dict[a_decoder_name] = perform_add_pyqtgraph_1D_track_bounds_lines(curr_win, long_notable_x_platform_positions=long_notable_x_platform_positions, short_notable_x_platform_positions=short_notable_x_platform_positions, include_long=True, include_short=True, y_range=y_range)
+            else:
+                _out_ui.track_boundary_lines_dict[a_decoder_name] = {'long': [], 'short': []}
     
         # end `for i, (a_decoder_name, a_decoder)`
 

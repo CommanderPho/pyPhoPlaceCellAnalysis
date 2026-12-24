@@ -5,10 +5,14 @@
 """
 from copy import deepcopy
 from itertools import islice # for Pagination class
+from typing import Optional, Tuple, Any, Dict
 import numpy as np
+import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.collections import LineCollection, BrokenBarHCollection
 from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.figure import Figure
+from matplotlib.axes import Axes
 import pyvista as pv
 import pyvistaqt as pvqt
 
@@ -173,7 +177,7 @@ def _build_included_mask(mask_shape, crossing_beginings, crossing_endings):
         included_mask[aRange] = True
     return included_mask, included_index_ranges
 
-def _plot_helper_render_laps(pos_t_rel_seconds, pos_value, crossing_beginings, crossing_midpoints, crossing_endings, color='y', include_highlight=False, ax=None, zorder:int=-5):
+def _plot_helper_render_laps(pos_t_rel_seconds, pos_value, crossing_beginings, crossing_midpoints, crossing_endings, color='y', include_highlight=False, include_edge_lines: bool=True, ax=None, zorder:int=-5):
     """ renders a set of estimated laps with the provided settings
     Usage:
         fig, out_axes_list = plot_position_curves_figure(position_obj, include_velocity=False, include_accel=False)
@@ -196,11 +200,12 @@ def _plot_helper_render_laps(pos_t_rel_seconds, pos_value, crossing_beginings, c
         ax.scatter(pos_t_rel_seconds[crossing_midpoints], pos_value[crossing_midpoints], s=15, c=color, label='lap_crossing_midpoints', zorder=(zorder+1))
     
     # Plots the concrete vertical lines denoting the start/end of each lap
-    ax.vlines(pos_t_rel_seconds[crossing_beginings], 0, 1, transform=ax.get_xaxis_transform(), colors=color, label='lap_crossing_beginings', zorder=(zorder)) # index 57100 is out of bounds for axis 0 with size 51455 -> pos_t_rel_seconds has size 51455, and crossing_beginings is too long!
-    ax.vlines(pos_t_rel_seconds[crossing_endings], 0, 1, transform=ax.get_xaxis_transform(), colors=color, label='lap_crossing_endings', zorder=(zorder))
+    if include_edge_lines:
+        ax.vlines(pos_t_rel_seconds[crossing_beginings], 0, 1, transform=ax.get_xaxis_transform(), colors=color, label='lap_crossing_beginings', zorder=(zorder)) # index 57100 is out of bounds for axis 0 with size 51455 -> pos_t_rel_seconds has size 51455, and crossing_beginings is too long!
+        ax.vlines(pos_t_rel_seconds[crossing_endings], 0, 1, transform=ax.get_xaxis_transform(), colors=color, label='lap_crossing_endings', zorder=(zorder))
     # Plot the ranges for the ascending and descending laps:
     curr_included_mask, curr_included_index_ranges = _build_included_mask(np.shape(pos_value), crossing_beginings, crossing_endings)
-    collection = BrokenBarHCollection.span_where(pos_t_rel_seconds, ymin=0, ymax=1, transform=ax.get_xaxis_transform(), where=curr_included_mask, facecolor=color, alpha=0.35, label='lap_span_where', zorder=(zorder-1))
+    collection = BrokenBarHCollection.span_where(pos_t_rel_seconds, ymin=0, ymax=1, transform=ax.get_xaxis_transform(), where=curr_included_mask, facecolor=color, edgecolor='none', alpha=0.35, label='lap_span_where', zorder=(zorder-1))
     ax.add_collection(collection)
     
      # Add highlight/overlay
@@ -239,6 +244,14 @@ def plot_laps_2d(sess, legacy_plotting_mode=True, **kwargs):
     pos_df = position_obj.to_dataframe()
     
     curr_laps_df = sess.laps.to_dataframe()
+    # Non-legacy mode indexes into pos arrays via start/end_position_index; recompute if missing (e.g. after filter/trim).
+    if (not legacy_plotting_mode) and (('start_position_index' not in curr_laps_df.columns) or ('end_position_index' not in curr_laps_df.columns)):
+        from neuropy.analyses.laps import _subfn_perform_compute_laps_pos_indicies
+        pos_df_for_idx = pos_df.reset_index(drop=True) # indices must match .to_numpy() positions used by _plot_helper_render_laps
+        curr_laps_df = _subfn_perform_compute_laps_pos_indicies(curr_laps_df.reset_index(drop=True), pos_df=pos_df_for_idx)
+        pos_df = pos_df_for_idx
+    ## END if missing start/end_position_index...
+
     fig, out_axes_list = plot_position_curves_figure(position_obj, **(override_dict(dict(include_velocity=True, include_accel=False, figsize=(24, 10), axes_list=None), kwargs))) #include_velocity=True, include_accel=True, figsize=(24, 10))
 
     ## Draw on top of the existing position curves with the lap colors:
@@ -272,6 +285,7 @@ def plot_laps_2d(sess, legacy_plotting_mode=True, **kwargs):
                                     curr_laps_df.loc[(curr_laps_df.lap_dir == 1), 'start_position_index'].to_numpy(),
                                     None, 
                                     curr_laps_df.loc[(curr_laps_df.lap_dir == 1),'end_position_index'].to_numpy(), **(default_odd_lap_kwargs | kwargs.get('odd_lap_kwargs', {})), ax=an_axis)
+    ## END for an_axis in out_axes_list...
             
     
     # _plot_helper_render_lap(pos_df['t'].to_numpy(), pos_df['x'].to_numpy(), desc_crossing_beginings, None, desc_crossing_endings, color='r', ax=out_axes_list[0])
@@ -281,6 +295,68 @@ def plot_laps_2d(sess, legacy_plotting_mode=True, **kwargs):
     fig.canvas.manager.set_window_title('Laps')
     # fig.suptitle('Laps', fontsize=22)
     return fig, out_axes_list
+
+
+@function_attributes(short_name=None, tags=['matplotlib', 'position', '2D', 'trajectory', 'time-gradient', 'batch'], input_requires=[], output_provides=[], uses=['DecodedTrajectoryMatplotlibPlotter._helper_add_gradient_line'], used_by=['figures_export_2d_position_over_time_completion_function'], creation_date='2026-11-23 20:15', related_items=['plot_laps_2d', 'plot_lap_trajectories_2d'])
+def plot_2d_xy_position_over_time(position_or_df, *, ax=None, figsize=(10, 8), cmap: str = 'viridis', max_points: Optional[int] = 50000, add_colorbar: bool = True, title: Optional[str] = None, line_start_lw: float = 0.4, line_end_lw: float = 1.2) -> Tuple[Figure, Axes, Dict[str, Any]]:
+    """Plot measured maze-plane trajectory (x vs y) with time encoded as line color.
+
+    from pyphoplacecellanalysis.PhoPositionalData.plotting.laps import plot_2d_xy_position_over_time
+    fig, ax, artists = plot_2d_xy_position_over_time(sess.position)
+    """
+    from pyphoplacecellanalysis.PhoPositionalData.plotting.mixins.decoder_plotting_mixins import DecodedTrajectoryMatplotlibPlotter
+
+    def _subfn_extract_txy(_position_or_df) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if isinstance(_position_or_df, pd.DataFrame):
+            _df = _position_or_df
+            if 't' in _df.columns:
+                _t = _df['t'].to_numpy()
+            else:
+                _t = np.asarray(_df.index.to_numpy(), dtype=float)
+            _x = _df['x'].to_numpy()
+            _y = _df['y'].to_numpy()
+            return _t, _x, _y
+        if hasattr(_position_or_df, 'to_dataframe'):
+            return _subfn_extract_txy(_position_or_df.to_dataframe())
+        _t = np.asarray(_position_or_df.time, dtype=float)
+        _x = np.asarray(_position_or_df.x, dtype=float)
+        _y = np.asarray(_position_or_df.y, dtype=float)
+        return _t, _x, _y
+
+
+    t, x, y = _subfn_extract_txy(position_or_df)
+    n_points: int = int(len(t))
+    assert n_points >= 2, f'Need at least 2 position samples; got n_points={n_points}'
+    assert len(x) == n_points and len(y) == n_points, f't/x/y length mismatch: {len(t)}, {len(x)}, {len(y)}'
+
+    if (max_points is not None) and (n_points > int(max_points)):
+        stride: int = int(np.ceil(n_points / float(max_points)))
+        t = t[::stride]
+        x = x[::stride]
+        y = y[::stride]
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize, clear=True)
+    else:
+        fig = ax.figure
+
+    line, markers = DecodedTrajectoryMatplotlibPlotter._helper_add_gradient_line(ax=ax, t=t, x=x, y=y, add_markers=False, cmap=cmap, line_start_lw=line_start_lw, line_end_lw=line_end_lw)
+    ax.autoscale()
+    ax.set_aspect('equal', adjustable='box')
+    ax.set_xlabel('x')
+    ax.set_ylabel('y')
+    if title is not None:
+        ax.set_title(title)
+    else:
+        ax.set_title('2D (x, y) position over time')
+
+    artists: Dict[str, Any] = {'line': line, 'markers': markers, 'colorbar': None, 'n_points_plotted': int(len(t)), 'n_points_source': n_points}
+    if add_colorbar:
+        cbar = fig.colorbar(line, ax=ax)
+        cbar.set_label('t')
+        artists['colorbar'] = cbar
+
+    return fig, ax, artists
 
 
 #TODO 2026-02-05 18:13: - [ ] Note that there are general trajectory (not lap specific) versions at `plot_decoded_trajectories_2d`

@@ -877,6 +877,53 @@ class LinearTrackInstance:
         return pd.DataFrame({'x': deepcopy(x_arr), 'is_endcap': is_pos_bin_endcap, 'is_on_maze': is_pos_bin_on_maze})
 
 
+    @function_attributes(short_name=None, tags=['track_body', 'endcap', 'smart'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-11-04 14:03', related_items=[])
+    @classmethod
+    def add_is_track_body_long_smart(cls, a_df: pd.DataFrame) -> pd.DataFrame:
+        """ ## Adds the correct/intellegent a_df['is_track_body'] column:
+
+            Build whether it's long or not:
+
+            a_df['is_most_likely_decoder_Long']
+            ## If it's long, 
+            a_df['is_track_body'] should be True IFF a_df['is_decoded_pos_long_track_body']
+            ## Else, it's short, so 
+            a_df['is_track_body'] should be True IFF a_df['is_decoded_pos_short_track_body']
+            # a_df['is_track_body']
+
+            
+        Usage:
+            print(f'Adding "most_likely_positions_1D" related track body/endcap columns...')
+            for track_length_name, a_track_inst in track_inst_dict.items():
+                print(f'\t\ttrack_length_name: "{track_length_name}":')
+                # track_length_name: str = 'long'
+                _a_most_likely_positions_from_most_likely_decoder_classification_df: pd.DataFrame = a_track_inst.build_x_position_classification_df(x_arr=a_decoded_marginal_posterior_df['most_likely_positions_1D']) ## TODO: this is using long/short
+                a_decoded_marginal_posterior_df[f'is_decoded_pos_{track_length_name}_track_body'] = np.logical_and(np.logical_not(_a_most_likely_positions_from_most_likely_decoder_classification_df['is_endcap']), _a_most_likely_positions_from_most_likely_decoder_classification_df['is_on_maze'])
+                
+            a_decoded_marginal_posterior_df = LinearTrackInstance.add_is_track_body_long_smart(a_df=a_decoded_marginal_posterior_df)
+
+        """
+        assert 'P_Short' in a_df.columns
+        assert 'is_decoded_pos_long_track_body' in a_df.columns
+        assert 'is_decoded_pos_short_track_body' in a_df.columns
+        ## Adds 'is_decoded_pos_EITHER_track_body' to `all_sessions_ripple_time_bin_df`
+        decoded_pos_track_body_column_names = ['is_decoded_pos_long_track_body', 'is_decoded_pos_short_track_body']
+
+        a_df['is_most_likely_decoder_Long'] = a_df['P_Short'].apply(lambda x: (x < 0.5))
+
+        # Choose the correct "track body" column depending on long/short
+        a_df['is_track_body'] = np.where(
+            a_df['is_most_likely_decoder_Long'],
+            a_df['is_decoded_pos_long_track_body'],
+            a_df['is_decoded_pos_short_track_body']
+        )
+
+        ## true if it at least decodes to one track body:
+        a_df['is_decoded_pos_either_track_body'] = np.logical_or(*[a_df[k] for k in decoded_pos_track_body_column_names])
+
+        return a_df
+
+
     def plot_rects(self, plot_item, matplotlib_rect_kwargs_override=None, rotate_to_vertical:bool=False):
         """ main function to plot 
 
@@ -1012,7 +1059,7 @@ def test_LinearTrackDimensions_2D_Matplotlib(long_track_dims=None, short_track_d
 # ==================================================================================================================== #
 
 @function_attributes(short_name=None, tags=['matplotlib', 'grid_bin_bounds'], input_requires=[], output_provides=[], uses=['perform_add_1D_track_bounds_lines'], used_by=['perform_add_1D_track_bounds_lines'], creation_date='2025-01-20 08:06', related_items=[])
-def perform_add_vertical_track_bounds_lines(long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, ax=None, include_long:bool=True, include_short:bool=True):
+def perform_add_vertical_track_bounds_lines(long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, ax=None, include_long:bool=True, include_short:bool=True, include_labels: bool=True):
     """ Plots eight vertical lines across ax representing the (start, stop) of each platform (long_left, short_left, short_right, long_right)
     
     Usage:
@@ -1021,11 +1068,12 @@ def perform_add_vertical_track_bounds_lines(long_notable_x_platform_positions=No
         long_track_line_collection, short_track_line_collection = perform_add_vertical_track_bounds_lines(grid_bin_bounds=grid_bin_bounds, ax=None)
 
     """
-    return perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=long_notable_x_platform_positions, short_notable_x_platform_positions=short_notable_x_platform_positions, ax=ax, include_long=include_long, include_short=include_short, is_vertical=True)
+    return perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=long_notable_x_platform_positions, short_notable_x_platform_positions=short_notable_x_platform_positions, ax=ax, include_long=include_long, include_short=include_short, is_vertical=True, include_labels=include_labels)
 
 
 @function_attributes(short_name=None, tags=['grid_bin_bounds', 'matplotlib'], input_requires=[], output_provides=[], uses=[], used_by=['perform_add_vertical_track_bounds_lines'], creation_date='2025-01-20 07:50', related_items=[])
-def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, ax=None, include_long:bool=True, include_short:bool=True, is_vertical:bool=True, long_and_short_labels_opposite_side: bool=True):
+def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, ax=None, include_long:bool=True, include_short:bool=True, is_vertical:bool=True, long_and_short_labels_opposite_side: bool=True, include_labels: bool=True, 
+        long_override_kwargs: Optional[Dict]=None, short_override_kwargs: Optional[Dict]=None, **kwargs):
     """ Plots eight vertical lines across ax representing the (start, stop) of each platform (long_left, short_left, short_right, long_right)
         2025-02-11 - also now plots small labels next to each of the lines with their appropriate text name
         
@@ -1069,6 +1117,9 @@ def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, sh
     if (include_long and (long_notable_x_platform_positions is not None)):
         long_epoch_matplotlib_config = long_short_display_config_manager.long_epoch_config.as_matplotlib_kwargs()
         long_kwargs = deepcopy(long_epoch_matplotlib_config)
+        if long_override_kwargs is not None:
+            long_kwargs = overriding_dict_with(lhs_dict=long_kwargs, **long_override_kwargs)
+
         assert len(long_notable_x_platform_label_names) == len(long_notable_x_platform_positions)
         long_const_alt_ax_pos: float = alt_axis_pos_list[0]
         
@@ -1076,16 +1127,20 @@ def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, sh
             # long_track_line_collection: matplotlib.collections.LineCollection = plt.vlines(long_notable_x_platform_positions, label='long_track_x_pos_lines', ymin=ax.get_ybound()[0], ymax=ax.get_ybound()[1], colors=long_kwargs.get('edgecolor', '#0000FFAA'), linewidths=long_kwargs.get('linewidth', 1.0), linestyles='dashed', zorder=-98) # matplotlib.collections.LineCollection
             long_track_line_collection: matplotlib.collections.LineCollection = ax.vlines(long_notable_x_platform_positions, label='long_track_x_pos_lines', **common_ax_bound_kwargs, colors=long_kwargs.get('edgecolor', '#0000FFAA'), linewidths=long_kwargs.get('linewidth', 1.0), linestyles='dashed', zorder=-98) # matplotlib.collections.LineCollection
             # Iterate through the vlines in the LineCollection and add labels
-            for pos, a_txt_label in zip(long_notable_x_platform_positions, long_notable_x_platform_label_names):
-                # ax.text(pos, ax.get_ylim()[1], a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)
-                ax.text(pos, long_const_alt_ax_pos, a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)
+            if include_labels:
+                for pos, a_txt_label in zip(long_notable_x_platform_positions, long_notable_x_platform_label_names):
+                    # ax.text(pos, ax.get_ylim()[1], a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)
+                    ax.text(pos, long_const_alt_ax_pos, a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)
+                ## END for pos, a_txt_label in zip(long_notable_x_platform_positions, long_notable_x_platform_label_names)...
         else:
             ## Horizontal lines - normal plotting with position along the x-axis:
             long_track_line_collection: matplotlib.collections.LineCollection = ax.hlines(long_notable_x_platform_positions, label='long_track_x_pos_lines', **common_ax_bound_kwargs, colors=long_kwargs.get('edgecolor', '#0000FFAA'), linewidths=long_kwargs.get('linewidth', 1.0), linestyles='dashed', zorder=-98) # matplotlib.collections.LineCollection
             # Iterate through the hlines in the LineCollection and add labels
-            for pos, a_txt_label in zip(long_notable_x_platform_positions, long_notable_x_platform_label_names):
-                # ax.text(ax.get_xbound()[1], (pos + const_line_text_label_y_offset), a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98) # could also use `color=long_kwargs.get('edgecolor', '#0000FFAA')`
-                ax.text(long_const_alt_ax_pos, (pos + const_line_text_label_y_offset), a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98) # could also use `color=long_kwargs.get('edgecolor', '#0000FFAA')`
+            if include_labels:
+                for pos, a_txt_label in zip(long_notable_x_platform_positions, long_notable_x_platform_label_names):
+                    # ax.text(ax.get_xbound()[1], (pos + const_line_text_label_y_offset), a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98) # could also use `color=long_kwargs.get('edgecolor', '#0000FFAA')`
+                    ax.text(long_const_alt_ax_pos, (pos + const_line_text_label_y_offset), a_txt_label, color=long_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98) # could also use `color=long_kwargs.get('edgecolor', '#0000FFAA')`
+                ## END for pos, a_txt_label in zip(long_notable_x_platform_positions, long_notable_x_platform_label_names)...
                 
     else:
         long_track_line_collection = None
@@ -1094,31 +1149,137 @@ def perform_add_1D_track_bounds_lines(long_notable_x_platform_positions=None, sh
     if (include_short and (short_notable_x_platform_positions is not None)):
         short_epoch_matplotlib_config = long_short_display_config_manager.short_epoch_config.as_matplotlib_kwargs()
         short_kwargs = deepcopy(short_epoch_matplotlib_config)
+        if short_override_kwargs is not None:
+            short_kwargs = overriding_dict_with(lhs_dict=short_kwargs, **short_override_kwargs)
+
+        
+
         assert len(short_notable_x_platform_label_names) == len(short_notable_x_platform_positions)
         short_const_alt_ax_pos: float = alt_axis_pos_list[1]
         
         if is_vertical:
             short_track_line_collection: matplotlib.collections.LineCollection = ax.vlines(short_notable_x_platform_positions, label='short_track_x_pos_lines', **common_ax_bound_kwargs, colors=short_kwargs.get('edgecolor', '#FF0000AA'), linewidths=short_kwargs.get('linewidth', 1.0), linestyles='dashed', zorder=-98) # matplotlib.collections.LineCollection
             # Iterate through the vlines in the LineCollection and add labels
-            assert len(short_notable_x_platform_label_names) == len(short_notable_x_platform_positions)
-            for pos, a_txt_label in zip(short_notable_x_platform_positions, short_notable_x_platform_label_names):
-                # ax.text(pos, ax.get_ylim()[1], a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)            
-                ax.text(pos, short_const_alt_ax_pos, a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)            
+            if include_labels:
+                assert len(short_notable_x_platform_label_names) == len(short_notable_x_platform_positions)
+                for pos, a_txt_label in zip(short_notable_x_platform_positions, short_notable_x_platform_label_names):
+                    # ax.text(pos, ax.get_ylim()[1], a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)            
+                    ax.text(pos, short_const_alt_ax_pos, a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='center', va='bottom', zorder=-98)            
+                ## END for pos, a_txt_label in zip(short_notable_x_platform_positions, short_notable_x_platform_label_names)...
 
         else:
             # Horizontal lines - normal plotting with position along the x-axis:
             short_track_line_collection: matplotlib.collections.LineCollection = ax.hlines(short_notable_x_platform_positions, label='short_track_x_pos_lines', **common_ax_bound_kwargs, colors=short_kwargs.get('edgecolor', '#FF0000AA'), linewidths=short_kwargs.get('linewidth', 1.0), linestyles='dashed', zorder=-98) # matplotlib.collections.
             # Iterate through the hlines in the LineCollection and add labels
-            assert len(short_notable_x_platform_label_names) == len(short_notable_x_platform_positions)
-            for pos, a_txt_label in zip(short_notable_x_platform_positions, short_notable_x_platform_label_names):
-                # ax.text(ax.get_xbound()[1], (pos + const_line_text_label_y_offset), a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98)
-                ax.text(short_const_alt_ax_pos, (pos + const_line_text_label_y_offset), a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98)
+            if include_labels:
+                assert len(short_notable_x_platform_label_names) == len(short_notable_x_platform_positions)
+                for pos, a_txt_label in zip(short_notable_x_platform_positions, short_notable_x_platform_label_names):
+                    # ax.text(ax.get_xbound()[1], (pos + const_line_text_label_y_offset), a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98)
+                    ax.text(short_const_alt_ax_pos, (pos + const_line_text_label_y_offset), a_txt_label, color=short_track_line_collection.get_colors(), fontsize=9, ha='right', va='bottom', zorder=-98)
+                ## END for pos, a_txt_label in zip(short_notable_x_platform_positions, short_notable_x_platform_label_names)...
 
     else:
         short_track_line_collection = None
 
     return long_track_line_collection, short_track_line_collection
 
+
+@function_attributes(short_name=None, tags=['pyqtgraph', 'grid_bin_bounds', 'track_bounds'], input_requires=[], output_provides=[], uses=['pg.PlotDataItem', 'LongShortDisplayConfigManager'], used_by=['TemplateDebugger'], creation_date='2026-09-29 09:50', related_items=['perform_add_1D_track_bounds_lines'])
+def perform_add_pyqtgraph_1D_track_bounds_lines(plot_item, long_notable_x_platform_positions=None, short_notable_x_platform_positions=None, include_long: bool=True, include_short: bool=True, long_pen=None, short_pen=None, y_range: Tuple[float, float]=(0.0, 1.0)) -> Dict[str, List]:
+    """ Plots eight full-height vertical dashed lines on a pyqtgraph PlotItem/PlotWidget for long/short platform bounds.
+
+    Uses finite `pg.PlotDataItem([x,x],[y0,y1])` (not InfiniteLine) so SVGExporter includes them.
+
+    Usage:
+        from pyphoplacecellanalysis.Pho2D.track_shape_drawing import perform_add_pyqtgraph_1D_track_bounds_lines, resolve_1D_track_boundary_x_positions
+
+        long_xs, short_xs = resolve_1D_track_boundary_x_positions(sess_config=curr_active_pipeline.sess.config)
+        track_lines = perform_add_pyqtgraph_1D_track_bounds_lines(curr_win, long_notable_x_platform_positions=long_xs, short_notable_x_platform_positions=short_xs, y_range=(0.0, float(n_cells)))
+
+    Returns:
+        Dict[str, List]: {'long': [...], 'short': [...]} of PlotDataItem (empty lists when a track set is omitted)
+    """
+    from pyphoplacecellanalysis.External.pyqtgraph.Qt import QtCore
+
+    if hasattr(plot_item, 'plotItem') and (not isinstance(plot_item, PlotItem)):
+        # CustomPlotWidget / PlotWidget — add to the underlying PlotItem
+        target = plot_item.plotItem
+    else:
+        target = plot_item
+
+    y0, y1 = float(y_range[0]), float(y_range[1])
+    long_short_display_config_manager = LongShortDisplayConfigManager()
+    if long_pen is None:
+        # Prefer brush color (visible on black) over near-black pen '#0b0049'
+        long_pg_kwargs = long_short_display_config_manager.long_epoch_config.as_pyqtgraph_kwargs()
+        long_pen = pg.mkPen(long_pg_kwargs['brush'].color(), width=1.0, style=QtCore.Qt.DashLine)
+    if short_pen is None:
+        short_pg_kwargs = long_short_display_config_manager.short_epoch_config.as_pyqtgraph_kwargs()
+        short_pen = pg.mkPen(short_pg_kwargs['brush'].color(), width=1.0, style=QtCore.Qt.DashLine)
+
+    out_lines: Dict[str, List] = {'long': [], 'short': []}
+
+    if include_long and (long_notable_x_platform_positions is not None):
+        for x in long_notable_x_platform_positions:
+            line = pg.PlotDataItem([float(x), float(x)], [y0, y1], pen=long_pen)
+            target.addItem(line)
+            out_lines['long'].append(line)
+        ## END for x in long_notable_x_platform_positions...
+
+    if include_short and (short_notable_x_platform_positions is not None):
+        for x in short_notable_x_platform_positions:
+            line = pg.PlotDataItem([float(x), float(x)], [y0, y1], pen=short_pen)
+            target.addItem(line)
+            out_lines['short'].append(line)
+        ## END for x in short_notable_x_platform_positions...
+
+    return out_lines
+
+
+@function_attributes(short_name=None, tags=['track_bounds', 'positions'], input_requires=[], output_provides=[], uses=['NotableTrackPositions', 'LinearTrackDimensions'], used_by=['TemplateDebugger', 'perform_add_pyqtgraph_1D_track_bounds_lines'], creation_date='2026-09-29 09:50', related_items=['add_vertical_track_bounds_lines'])
+def resolve_1D_track_boundary_x_positions(sess_config=None, loaded_track_limits: Optional[Dict]=None, grid_bin_bounds=None, platform_side_length: float=22.0) -> Tuple[Optional[Tuple[float, float, float, float]], Optional[Tuple[float, float, float, float]]]:
+    """ Resolve long/short notable platform x positions for 1D track boundary lines.
+
+    Preference order:
+      1. `sess_config` / `loaded_track_limits` via NotableTrackPositions
+      2. Idealized LinearTrackDimensions geometry from `grid_bin_bounds`
+      3. (None, None) if neither is available
+
+    Returns:
+        (long_notable_x_platform_positions, short_notable_x_platform_positions) each a 4-tuple or None
+    """
+    if sess_config is not None:
+        try:
+            (long_notable_x, short_notable_x), _ = NotableTrackPositions.init_notable_track_points_from_session_config(sess_config, platform_side_length=platform_side_length)
+            return tuple(long_notable_x), tuple(short_notable_x)
+        except Exception:
+            pass
+
+    if loaded_track_limits is not None:
+        try:
+            long_xlim = loaded_track_limits['long_xlim']
+            short_xlim = loaded_track_limits['short_xlim']
+            long_ylim = loaded_track_limits.get('long_ylim', (0.0, 0.0))
+            short_ylim = loaded_track_limits.get('short_ylim', (0.0, 0.0))
+            (long_notable_x, short_notable_x), _ = NotableTrackPositions.init_x_and_y_notable_positions(long_xlim=long_xlim, long_ylim=long_ylim, short_xlim=short_xlim, short_ylim=short_ylim, platform_side_length=platform_side_length)
+            return tuple(long_notable_x), tuple(short_notable_x)
+        except Exception:
+            pass
+
+    if grid_bin_bounds is not None:
+        try:
+            long_track_dims = LinearTrackDimensions(track_length=170.0)
+            short_track_dims = LinearTrackDimensions(track_length=100.0)
+            x_midpoint, y_midpoint = (point_tuple_mid_point(grid_bin_bounds[0]), point_tuple_mid_point(grid_bin_bounds[1]))
+            long_notable_x_positions, _ = long_track_dims._build_component_notable_positions(offset_point=(x_midpoint, y_midpoint))
+            short_notable_x_positions, _ = short_track_dims._build_component_notable_positions(offset_point=(x_midpoint, y_midpoint))
+            long_notable_x_platform_positions = tuple(float(v) for v in long_notable_x_positions[[0, 1, 3, 4]])
+            short_notable_x_platform_positions = tuple(float(v) for v in short_notable_x_positions[[0, 1, 3, 4]])
+            return long_notable_x_platform_positions, short_notable_x_platform_positions
+        except Exception:
+            pass
+
+    return None, None
 
 
 def add_vertical_track_bounds_lines(grid_bin_bounds, ax=None, include_long:bool=True, include_short:bool=True):
@@ -1301,6 +1462,25 @@ def _build_track_1D_verticies(platform_length: float = 22.0, track_length: float
 
     return path
 
+
+def _build_track_1D_endcap_separator_line_segments(platform_length: float, track_length: float, platform_1D_height: float, track_center_midpoint_x: float, transformation) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """ Returns two vertical line segments marking inner endcap/body boundaries, in transformed coordinates. """
+    total_track_length: float = platform_length + track_length + platform_length
+    track_center_offset_x: float = track_center_midpoint_x - total_track_length / 2.0
+    left_inner_x: float = platform_length + track_center_offset_x
+    right_inner_x: float = platform_length + track_length + track_center_offset_x
+    local_segments = [
+        ((left_inner_x, platform_1D_height), (left_inner_x, 0.0)),
+        ((right_inner_x, platform_1D_height), (right_inner_x, 0.0)),
+    ]
+    transformed_segments: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for (x0, y0), (x1, y1) in local_segments:
+        pt0 = transformation.transform((x0, y0))
+        pt1 = transformation.transform((x1, y1))
+        transformed_segments.append(((float(pt0[0]), float(pt0[1])), (float(pt1[0]), float(pt1[1]))))
+    ## END for (x0, y0), (x1, y1) in local_segments...
+
+    return transformed_segments
 
 
 @function_attributes(short_name=None, tags=['matplotlib', 'track_plotting', '2D', 'ax'], input_requires=[], output_provides=[], uses=[], used_by=['DecodedTrajectoryMatplotlibPlotter'], creation_date='2024-04-16 16:51', related_items=[])
@@ -1764,8 +1944,13 @@ class TrackRemappingDiagramFigure:
         # Draw the long/short track shapes: __________________________________________________________________________________ #
         long_patch = patches.PathPatch(long_path, **long_track_color, alpha=0.5, lw=2)
         short_patch = patches.PathPatch(short_path, **short_track_color, alpha=0.5, lw=2)
+
+        platform_length: float = 22.0
+        long_platform_1D_height: float = (track_1D_height * long_height_multiplier) + base_platform_additive_height
+        long_endcap_separator_lines = _build_track_1D_endcap_separator_line_segments(platform_length=platform_length, track_length=long_track_dims.track_length, platform_1D_height=long_platform_1D_height, track_center_midpoint_x=long_track.grid_bin_bounds.center_point[0], transformation=long_transformation)
+        short_endcap_separator_lines = _build_track_1D_endcap_separator_line_segments(platform_length=platform_length, track_length=short_track_dims.track_length, platform_1D_height=platform_1D_height, track_center_midpoint_x=short_track.grid_bin_bounds.center_point[0], transformation=short_transformation)
         
-        return (long_patch, long_path), (short_patch, short_path)
+        return (long_patch, long_path, long_endcap_separator_lines), (short_patch, short_path, short_endcap_separator_lines)
 
 
     @function_attributes(short_name=None, tags=['matplotlib', 'track', 'remapping', 'good', 'working'], input_requires=[], output_provides=[], uses=['_plot_helper_add_track_shapes'], used_by=['plot_bidirectional_track_remapping_diagram'], creation_date='2024-02-22 11:12', related_items=[])
@@ -1997,7 +2182,7 @@ class TrackRemappingDiagramFigure:
         # if did_create_new_figure:
         extant_long_patch = extant_plot_container.plots.get('long_patch', None)
         if extant_long_patch is None:
-            (long_patch, long_path), (short_patch, short_path) = cls._plot_helper_add_track_shapes(grid_bin_bounds=grid_bin_bounds, is_dark_mode=is_dark_mode, **track_shapes_kwargs, debug_print=debug_print)
+            (long_patch, long_path, long_endcap_separator_lines), (short_patch, short_path, short_endcap_separator_lines) = cls._plot_helper_add_track_shapes(grid_bin_bounds=grid_bin_bounds, is_dark_mode=is_dark_mode, **track_shapes_kwargs, debug_print=debug_print)
             if long_patch is not None:
                 extant_plot_container.plots.long_patch = long_patch
             if long_path is not None:
@@ -2011,6 +2196,11 @@ class TrackRemappingDiagramFigure:
             if ax is not None:
                 ax.add_patch(long_patch)
                 ax.add_patch(short_patch)
+                endcap_separator_line_color = long_patch.get_edgecolor()
+                endcap_separator_line_linewidth = long_patch.get_linewidth()
+                for (x0, y0), (x1, y1) in long_endcap_separator_lines + short_endcap_separator_lines:
+                    ax.plot([x0, x1], [y0, y1], color=endcap_separator_line_color, linewidth=endcap_separator_line_linewidth, zorder=2, solid_capstyle='butt')
+                ## END for (x0, y0), (x1, y1) in long_endcap_separator_lines + short_endcap_separator_lines...
                 ax.autoscale()
         else:
             print(f'\twarn: already had track extant_long_patch. Skipping duplicate plotting.')

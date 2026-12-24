@@ -380,7 +380,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
 
 
     # @function_attributes(short_name=None, tags=['adding', 'pseudo2D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-03-11 14:24', related_items=[])
-    def adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(self, directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, masked_bin_fill_mode = 'nan_filled', debug_print: bool=True) -> "GenericDecoderDictDecodedEpochsDictResult":
+    def adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(self, directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, masked_bin_fill_mode = 'nan_filled', debug_print: bool=True, global_measured_position_df: Optional[pd.DataFrame]=None) -> "GenericDecoderDictDecodedEpochsDictResult":
         """ Takes the previously computed results and produces versions with each time bin masked by a required number of spike counts/participation.
         Updates in-places, creating new entries, but also returns self
 
@@ -389,6 +389,8 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
             a_new_fully_generic_result = a_new_fully_generic_result.adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(directional_merged_decoders_result=directional_merged_decoders_result)
 
         """
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _helper_add_interpolated_position_columns_to_decoded_result_df
+
         if debug_print:
             print(f'.adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(...):')
         filtered_epochs_df = None ## parameter just to allow an override I think
@@ -526,6 +528,15 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
                         print(f'2025-08-13 19:18 Adding "most_likely_positions_1D" column to `a_dropping_masked_decoded_marginal_posterior_df`.')
                     except (AssertionError, ValueError, AttributeError) as e:
                         print(f'2025-08-13 19:18 ERROR: Adding "most_likely_positions_1D" column to `a_dropping_masked_decoded_marginal_posterior_df` failed with error: {e}.')  # AssertionError: len(time_bin_extracted_most_likely_positions_1D_column): 9578, len(a_dropping_masked_decoded_marginal_posterior_df): 84
+                    except Exception as e:
+                        raise e
+
+                if (a_known_data_grain == 'per_time_bin') and (global_measured_position_df is not None):
+                    try:
+                        a_dropping_masked_decoded_marginal_posterior_df = _helper_add_interpolated_position_columns_to_decoded_result_df(a_result=a_dropping_masked_pseudo2D_continuous_specific_decoded_result, a_decoder=all_directional_pf1D_Decoder, a_decoded_marginal_posterior_df=a_dropping_masked_decoded_marginal_posterior_df, global_measured_position_df=global_measured_position_df)
+                        print(f'2026-10-15 Adding measured position columns (x_meas/y_meas/binned_x_meas) to `a_dropping_masked_decoded_marginal_posterior_df` for per_time_bin.')
+                    except (AssertionError, ValueError, AttributeError) as e:
+                        print(f'2026-10-15 ERROR: Adding measured position columns to `a_dropping_masked_decoded_marginal_posterior_df` failed with error: {e}.')
                     except Exception as e:
                         raise e
                     
@@ -1098,11 +1109,22 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
 
     @function_attributes(short_name=None, tags=['batch', 'compute'], input_requires=[], output_provides=[], uses=[], used_by=['generalized_decode_epochs_dict_and_export_results_completion_function'], creation_date='2025-03-21 00:00', related_items=[])
     @classmethod
-    def batch_user_compute_fn(cls, curr_active_pipeline, force_recompute:bool=True, time_bin_size: float = 0.025, debug_print:bool=True) -> 'GenericDecoderDictDecodedEpochsDictResult':
+    def batch_user_compute_fn(cls, curr_active_pipeline, force_recompute: bool = True, time_bin_size: float = 0.025, debug_print: bool = True, computation_functions_name_includelist: Optional[List[str]] = None, computation_kwargs_dict: Optional[Dict[str, Dict]] = None) -> 'GenericDecoderDictDecodedEpochsDictResult':
         """ Uses the context to extract proper values from the pipeline, and performs a fresh computation
         
         Usage:
             a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = GenericDecoderDictDecodedEpochsDictResult.batch_user_compute_fn(curr_active_pipeline=curr_active_pipeline, force_recompute=force_recompute, debug_print=debug_print)
+
+            # skip heuristic scoring:
+            a_new_fully_generic_result = GenericDecoderDictDecodedEpochsDictResult.batch_user_compute_fn(
+                curr_active_pipeline=curr_active_pipeline, force_recompute=force_recompute, time_bin_size=time_bin_size,
+                computation_functions_name_includelist=['merged_directional_placefields', 'directional_decoders_decode_continuous',
+                                                        'directional_decoders_evaluate_epochs', 'non_PBE_epochs_results'])
+
+            # enable 2D non-PBE:
+            a_new_fully_generic_result = GenericDecoderDictDecodedEpochsDictResult.batch_user_compute_fn(
+                curr_active_pipeline=curr_active_pipeline, force_recompute=force_recompute, time_bin_size=time_bin_size,
+                computation_kwargs_dict={'non_PBE_epochs_results': {'compute_2D': True}})
             
         History:
             from `generalized_decode_epochs_dict_and_export_results_completion_function`
@@ -1136,14 +1158,25 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         else:
             _perform_comp_kwargs = dict(fail_on_exception=True)
 
+        ## Default computation plan (includelist + per-name kwargs); callers may override via computation_functions_name_includelist / computation_kwargs_dict
+        default_includelist: List[str] = ['merged_directional_placefields', 'directional_decoders_decode_continuous', 'directional_decoders_evaluate_epochs', 'directional_decoders_epoch_heuristic_scoring', 'non_PBE_epochs_results']
+        default_kwargs: Dict[str, Dict] = {
+            'merged_directional_placefields': {'ripple_decoding_time_bin_size': time_bin_size, 'laps_decoding_time_bin_size': time_bin_size},
+            'directional_decoders_decode_continuous': {'time_bin_size': time_bin_size},
+            'directional_decoders_evaluate_epochs': {'should_skip_radon_transform': True},
+            'directional_decoders_epoch_heuristic_scoring': {'same_thresh_fraction_of_track': 0.05, 'max_ignore_bins': 2, 'use_bin_units_instead_of_realworld': False, 'max_jump_distance_cm': 60.0},
+            # 'non_PBE_epochs_results': dict(epochs_decoding_time_bin_size=time_bin_size, frame_divide_bin_size=10.0, compute_1D=True, compute_2D=True, drop_previous_result_and_compute_fresh=force_recompute, skip_training_test_split=True, debug_print_memory_breakdown=False),
+            'non_PBE_epochs_results': dict(epochs_decoding_time_bin_size=time_bin_size, frame_divide_bin_size=10.0, compute_1D=True, compute_2D=True, drop_previous_result_and_compute_fresh=force_recompute, skip_training_test_split=True, debug_print_memory_breakdown=False),
+        }
+        includelist: List[str] = computation_functions_name_includelist or default_includelist
+        user_kwargs_dict: Dict[str, Dict] = computation_kwargs_dict or {}
+        merged_kwargs: Dict[str, Dict] = {name: {**default_kwargs.get(name, {}), **user_kwargs_dict.get(name, {})} for name in includelist}
+        computation_kwargs_list: List[Dict] = [merged_kwargs.get(name, {}) for name in includelist]
+
         ## perform the computation either way:
         # curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['non_PBE_epochs_results'], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
-        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['merged_directional_placefields', 'directional_decoders_decode_continuous', 'directional_decoders_evaluate_epochs', 'directional_decoders_epoch_heuristic_scoring', 'non_PBE_epochs_results'],
-                                                        computation_kwargs_list=[{'ripple_decoding_time_bin_size': time_bin_size, 'laps_decoding_time_bin_size': time_bin_size}, {'time_bin_size': time_bin_size}, {'should_skip_radon_transform': True},
-                                                                                    {'same_thresh_fraction_of_track': 0.05, 'max_ignore_bins': 2, 'use_bin_units_instead_of_realworld': False, 'max_jump_distance_cm': 60.0},
-                                                                                     dict(epochs_decoding_time_bin_size=time_bin_size, frame_divide_bin_size=10.0, compute_1D=True, compute_2D=True, drop_previous_result_and_compute_fresh=force_recompute, skip_training_test_split=True, debug_print_memory_breakdown=False),
-                                                                                ], ## END KWARGS LIST
-                                                                                enabled_filter_names=None, debug_print=False, **_perform_comp_kwargs)
+        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=includelist, computation_kwargs_list=computation_kwargs_list,
+                                                        enabled_filter_names=None, debug_print=False, **_perform_comp_kwargs)
         curr_active_pipeline.batch_extended_computations(include_includelist=['non_PBE_epochs_results'], include_global_functions=True, included_computation_filter_names=None, fail_on_exception=True, debug_print=False) ## just checking
 
 
@@ -1210,7 +1243,9 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         if 'DirectionalMergedDecoders' in curr_active_pipeline.global_computation_results.computed_data:
             # DirectionalMergedDecoders: Get the result after computation:
             directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalMergedDecoders']
-            a_new_fully_generic_result = a_new_fully_generic_result.adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(directional_merged_decoders_result=directional_merged_decoders_result) # , spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
+            global_measured_position_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
+            a_new_fully_generic_result.pos_df = deepcopy(global_measured_position_df)
+            a_new_fully_generic_result = a_new_fully_generic_result.adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(directional_merged_decoders_result=directional_merged_decoders_result, global_measured_position_df=global_measured_position_df) # , spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
         else:
             print('WARN: missing "DirectionalMergedDecoders" global result. Skipping.')
         
@@ -1252,7 +1287,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         for k in list(a_new_fully_generic_result.filter_epochs_decoded_track_marginal_posterior_df_dict.keys()):
             a_df = a_new_fully_generic_result.filter_epochs_decoded_track_marginal_posterior_df_dict[k]
             ## note in per-epoch mode we use the start of the epoch (because for example laps are long and we want to see as soon as it starts) but for time bins we use the center time.
-            time_column_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(a_df, col_connonical_name='t', required_columns_synonym_dict={"t":{'t_bin_center', 'lap_start_t', 'ripple_start_t', 'epoch_start_t'}}, should_raise_exception_on_fail=True)
+            time_column_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(a_df, col_connonical_name='t', required_columns_synonym_dict={"t":['t_bin_center', 'lap_start_t', 'ripple_start_t', 'epoch_start_t']}, should_raise_exception_on_fail=True)
             assert time_column_name in a_df
             if (t_delta is not None):
                 a_df['delta_aligned_start_t'] = a_df[time_column_name] - t_delta ## subtract off t_delta
@@ -1308,7 +1343,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         for k in list(a_new_fully_generic_result.filter_epochs_decoded_track_marginal_posterior_df_dict.keys()):
             a_df = a_new_fully_generic_result.filter_epochs_decoded_track_marginal_posterior_df_dict[k]
             ## note in per-epoch mode we use the start of the epoch (because for example laps are long and we want to see as soon as it starts) but for time bins we use the center time.
-            time_column_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(a_df, col_connonical_name='t', required_columns_synonym_dict={"t":{'t_bin_center', 'lap_start_t', 'ripple_start_t', 'epoch_start_t'}}, should_raise_exception_on_fail=True)
+            time_column_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(a_df, col_connonical_name='t', required_columns_synonym_dict={"t":['t_bin_center', 'lap_start_t', 'ripple_start_t', 'epoch_start_t']}, should_raise_exception_on_fail=True)
             assert time_column_name in a_df
             if (t_delta is not None):
                 a_df['delta_aligned_start_t'] = a_df[time_column_name] - t_delta ## subtract off t_delta
@@ -1329,7 +1364,21 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         _newly_updated_values_tuple = a_new_fully_generic_result.compute_all_per_epoch_aggregations_from_per_time_bin_results(flat_decoded_marginal_posterior_df_context_dict=flat_decoded_marginal_posterior_df_context_dict)
         # per_time_bin_to_per_epoch_context_map_dict, flat_decoded_marginal_posterior_df_per_epoch_marginals_df_context_dict, flat_decoded_marginal_posterior_df_per_time_bin_marginals_df_context_dict = _newly_updated_values_tuple
 
-
+        # ==================================================================================================================== #
+        # Phase 5.5 - Attach heuristic score columns onto per_epoch FAT DFs (laps + pbe)                                       #
+        # ==================================================================================================================== #
+        try:
+            directional_decoders_epochs_decode_result = None
+            if hasattr(curr_active_pipeline, 'global_computation_results') and (curr_active_pipeline.global_computation_results is not None):
+                _computed_data = getattr(curr_active_pipeline.global_computation_results, 'computed_data', None)
+                if _computed_data is not None:
+                    directional_decoders_epochs_decode_result = _computed_data.get('DirectionalDecodersEpochsEvaluations', None)
+            if directional_decoders_epochs_decode_result is None:
+                print('WARN: missing "DirectionalDecodersEpochsEvaluations" global result. Skipping heuristic per_epoch enrichment.')
+            else:
+                a_new_fully_generic_result = a_new_fully_generic_result.adding_heuristic_score_columns_to_per_epoch_marginals(directional_decoders_epochs_decode_result=directional_decoders_epochs_decode_result)
+        except Exception as e:
+            print(f'2026-10-15 ERROR: Phase 5.5 heuristic per_epoch enrichment failed with error: {e}. Continuing without heuristic columns.')
 
 
         # ==================================================================================================================== #
@@ -2104,8 +2153,11 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
                         
                     if any_good_selected_epoch_indicies is not None:
                         print(f'\t succeded at getting {len(any_good_selected_epoch_indicies)} selected indicies (of {num_valid_epoch_times} user selections) for {a_df_identifier}. got {len(any_good_selected_epoch_indicies)} indicies!')
-                        export_df['is_user_annotated_epoch'] = False
-                        export_df['is_user_annotated_epoch'].iloc[any_good_selected_epoch_indicies] = True
+                        try:
+                            DecoderDecodedEpochsResult._assign_boolean_column_from_loc_indicies(export_df, column_name='is_user_annotated_epoch', loc_indicies=any_good_selected_epoch_indicies)
+                        except Exception as e:
+                            print(f'WARNING: trying to set is_user_annotated_epoch FAILED: {e}, leaving all False')
+                            export_df['is_user_annotated_epoch'] = False
                     else:
                         print(f'\t failed all methods for annotations')
 
@@ -2129,12 +2181,8 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
                         
                     if any_good_selected_epoch_indicies is not None:
                         print(f'\t succeded at getting {len(any_good_selected_epoch_indicies)} selected indicies (of {num_valid_epoch_times} valid filter epoch times) for {a_df_identifier}. got {len(any_good_selected_epoch_indicies)} indicies!')
-                        export_df['is_valid_epoch'] = False
-
                         try:
-                            export_df['is_valid_epoch'].iloc[any_good_selected_epoch_indicies] = True
-                            # a_df['is_valid_epoch'].loc[any_good_selected_epoch_indicies] = True
-
+                            DecoderDecodedEpochsResult._assign_boolean_column_from_loc_indicies(export_df, column_name='is_valid_epoch', loc_indicies=any_good_selected_epoch_indicies)
                         except Exception as e:
                             print(f'WARNING: trying to get whether the epochs are valid FAILED probably, 2024-06-28 custom computed epochs thing: {e}, just setting all to True')
                             export_df['is_valid_epoch'] = True
@@ -2542,4 +2590,130 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         per_epoch_flat_context_list, per_epoch_flat_result_context_dict, per_epoch_flat_decoder_context_dict, per_epoch_flat_decoded_marginal_posterior_df_context_dict = self.get_results_matching_contexts(context_query=IdentifyingContext(trained_compute_epochs='laps', decoder_identifier='pseudo2D', known_named_decoding_epochs_type=['pbe', 'laps'], data_grain= 'per_epoch'))        
         per_epoch_keys = list(per_epoch_flat_decoded_marginal_posterior_df_context_dict.keys())
         return (len(per_time_bin_keys) == len(per_epoch_keys))
+
+
+    @classmethod
+    def _helper_merge_heuristic_columns_onto_per_epoch_df(cls, per_epoch_df: pd.DataFrame, decoder_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult]) -> pd.DataFrame:
+        """ Left-merge decoder-suffixed HeuristicReplayScoring columns onto a per_epoch marginal DF by epoch start time.
+
+        Returns the original DF unchanged when heuristic columns are missing/empty.
+        Prefer `parent_epoch_start_t` for Phase-5 aggregated per_epoch DFs (equals filter_epochs start);
+        fall back to epoch/lap/ripple start cols, then bin `start` last (bin start may not match epoch start).
+        """
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _build_merged_score_metric_df
+
+        if per_epoch_df is None or len(per_epoch_df) == 0:
+            return per_epoch_df
+        if decoder_filter_epochs_decoder_result_dict is None or len(decoder_filter_epochs_decoder_result_dict) == 0:
+            return per_epoch_df
+
+        left_join_col: Optional[str] = None
+        for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'lap_start_t', 'ripple_start_t', 'start'):
+            if a_candidate_col in per_epoch_df.columns:
+                left_join_col = a_candidate_col
+                break
+        ## END for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'lap_start_t', 'ripple_start_t', 'start')...
+
+        if left_join_col is None:
+            raise KeyError(f'per_epoch_df missing epoch-start join column; columns: {list(per_epoch_df.columns)}')
+
+        extracted_filter_epochs_dfs_dict = {k: ensure_dataframe(a_result.filter_epochs) for k, a_result in decoder_filter_epochs_decoder_result_dict.items() if (a_result is not None) and (getattr(a_result, 'filter_epochs', None) is not None)}
+        if len(extracted_filter_epochs_dfs_dict) == 0:
+            print(f'2026-10-15 WARN: _helper_merge_heuristic_columns_onto_per_epoch_df: no usable filter_epochs in decoder result dict; skipping.')
+            return per_epoch_df
+
+        _ref_df: pd.DataFrame = deepcopy(tuple(extracted_filter_epochs_dfs_dict.values())[0])
+        if 'start' not in _ref_df.columns:
+            raise KeyError(f'filter_epochs missing "start" column; columns: {list(_ref_df.columns)}')
+
+        heuristic_score_col_names: List[str] = HeuristicReplayScoring.get_all_score_computation_col_names()
+        ## Require columns present on all decoder filter_epochs (same intersection _build_merged_score_metric_df uses):
+        present_heuristic_col_names: List[str] = [c for c in heuristic_score_col_names if all((c in a_df.columns) for a_df in extracted_filter_epochs_dfs_dict.values())]
+        if len(present_heuristic_col_names) == 0:
+            print(f'2026-10-15 WARN: _helper_merge_heuristic_columns_onto_per_epoch_df: no heuristic columns present on all filter_epochs; skipping.')
+            return per_epoch_df
+
+        extracted_merged_scores_df: pd.DataFrame = _build_merged_score_metric_df(extracted_filter_epochs_dfs_dict, columns=present_heuristic_col_names, best_decoder_index_column_name=None)
+        if extracted_merged_scores_df is None or len(extracted_merged_scores_df) == 0:
+            print(f'2026-10-15 WARN: _helper_merge_heuristic_columns_onto_per_epoch_df: merged heuristic scores DF empty; skipping.')
+            return per_epoch_df
+        if len(extracted_merged_scores_df) != len(_ref_df):
+            raise ValueError(f'merged heuristic scores row count ({len(extracted_merged_scores_df)}) != filter_epochs row count ({len(_ref_df)})')
+
+        right_df: pd.DataFrame = deepcopy(extracted_merged_scores_df)
+        right_df['_heuristic_join_start'] = np.asarray(_ref_df['start'])
+        right_df = right_df.drop_duplicates(subset=['_heuristic_join_start'], keep='first')
+
+        ## Do not overwrite columns already present on the left DF:
+        cols_to_add: List[str] = [c for c in right_df.columns if (c != '_heuristic_join_start') and (c not in per_epoch_df.columns)]
+        if len(cols_to_add) == 0:
+            print(f'2026-10-15 WARN: _helper_merge_heuristic_columns_onto_per_epoch_df: all heuristic columns already present; skipping.')
+            return per_epoch_df
+
+        n_rows_before: int = len(per_epoch_df)
+        right_df = right_df[['_heuristic_join_start'] + cols_to_add]
+        enriched_df: pd.DataFrame = deepcopy(per_epoch_df).merge(right_df, how='left', left_on=left_join_col, right_on='_heuristic_join_start')
+        if '_heuristic_join_start' in enriched_df.columns:
+            enriched_df = enriched_df.drop(columns=['_heuristic_join_start'])
+        if len(enriched_df) != n_rows_before:
+            raise ValueError(f'heuristic left-merge changed row count ({n_rows_before} -> {len(enriched_df)}); refusing to apply')
+        n_matched = int(enriched_df[cols_to_add[0]].notna().sum()) if len(cols_to_add) > 0 else 0
+        if n_matched == 0:
+            print(f'2026-10-15 WARN: _helper_merge_heuristic_columns_onto_per_epoch_df: left-merge on "{left_join_col}" matched 0/{n_rows_before} rows; keeping original DF.')
+            return per_epoch_df
+        return enriched_df
+
+
+    def adding_heuristic_score_columns_to_per_epoch_marginals(self, directional_decoders_epochs_decode_result: Optional[DecoderDecodedEpochsResult]=None, debug_print: bool=True) -> "GenericDecoderDictDecodedEpochsDictResult":
+        """ Merge HeuristicReplayScoring columns onto all laps/pbe `data_grain=='per_epoch'` marginal DFs.
+
+        Fault-tolerant: logs and continues on missing data / merge failures so FAT export is not aborted.
+        Intended to run after Phase 5 per_epoch aggregations.
+
+        Usage:
+            directional_decoders_epochs_decode_result = curr_active_pipeline.global_computation_results.computed_data.get('DirectionalDecodersEpochsEvaluations', None)
+            a_new_fully_generic_result = a_new_fully_generic_result.adding_heuristic_score_columns_to_per_epoch_marginals(directional_decoders_epochs_decode_result=directional_decoders_epochs_decode_result)
+        """
+        try:
+            if directional_decoders_epochs_decode_result is None:
+                print(f'2026-10-15 WARN: adding_heuristic_score_columns_to_per_epoch_marginals(...): directional_decoders_epochs_decode_result is None. Skipping.')
+                return self
+
+            epochs_type_to_decoder_result_dict = {
+                'laps': getattr(directional_decoders_epochs_decode_result, 'decoder_laps_filter_epochs_decoder_result_dict', None),
+                'pbe': getattr(directional_decoders_epochs_decode_result, 'decoder_ripple_filter_epochs_decoder_result_dict', None),
+            }
+
+            flat_context_list, flat_result_context_dict, flat_decoder_context_dict, flat_decoded_marginal_posterior_df_context_dict = self.get_results_matching_contexts(context_query=IdentifyingContext(known_named_decoding_epochs_type=['laps', 'pbe'], data_grain='per_epoch'))
+            if (flat_decoded_marginal_posterior_df_context_dict is None) or (len(flat_decoded_marginal_posterior_df_context_dict) == 0):
+                print(f'2026-10-15 WARN: adding_heuristic_score_columns_to_per_epoch_marginals(...): no matching per_epoch contexts. Skipping.')
+                return self
+
+            for a_ctxt, a_per_epoch_df in flat_decoded_marginal_posterior_df_context_dict.items():
+                try:
+                    a_known_epochs_type = a_ctxt.get('known_named_decoding_epochs_type', None) if hasattr(a_ctxt, 'get') else a_ctxt['known_named_decoding_epochs_type']
+                    a_decoder_result_dict = epochs_type_to_decoder_result_dict.get(a_known_epochs_type, None)
+                    if a_decoder_result_dict is None:
+                        print(f'2026-10-15 WARN: adding_heuristic_score_columns_to_per_epoch_marginals(...): missing decoder filter_epochs dict for known_named_decoding_epochs_type="{a_known_epochs_type}" (context={a_ctxt}). Skipping this context.')
+                        continue
+                    a_enriched_df = self._helper_merge_heuristic_columns_onto_per_epoch_df(per_epoch_df=a_per_epoch_df, decoder_filter_epochs_decoder_result_dict=a_decoder_result_dict)
+                    self.filter_epochs_decoded_track_marginal_posterior_df_dict[a_ctxt] = a_enriched_df
+                    if debug_print:
+                        print(f'2026-10-15 Adding heuristic score columns to per_epoch marginal DF for context: {a_ctxt}')
+                except (AssertionError, ValueError, AttributeError, KeyError, TypeError) as e:
+                    print(f'2026-10-15 ERROR: adding_heuristic_score_columns_to_per_epoch_marginals(...): failed for context {a_ctxt} with error: {e}. Continuing.')
+                    continue
+                except Exception as e:
+                    print(f'2026-10-15 ERROR: adding_heuristic_score_columns_to_per_epoch_marginals(...): unexpected error for context {a_ctxt}: {e}. Continuing.')
+                    continue
+            ## END for a_ctxt, a_per_epoch_df in flat_decoded_marginal_posterior_df_context_dict.items()...
+
+        except (AssertionError, ValueError, AttributeError, KeyError, TypeError) as e:
+            print(f'2026-10-15 ERROR: adding_heuristic_score_columns_to_per_epoch_marginals(...): failed with error: {e}. Skipping heuristic enrichment.')
+        except Exception as e:
+            print(f'2026-10-15 ERROR: adding_heuristic_score_columns_to_per_epoch_marginals(...): unexpected error: {e}. Skipping heuristic enrichment.')
+
+        return self
+
         

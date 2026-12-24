@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 import shutil # for _backup_extant_file(...)
 
-from typing import Callable, List, Optional, Dict, Tuple
+from typing import Callable, List, Optional, Dict, Tuple, Union, Any
+import re
 import inspect # used for filter_sessions(...)'s inspect.getsource to compare filters:
 
 import numpy as np
@@ -47,6 +48,7 @@ from pyphoplacecellanalysis.General.Pipeline.Stages.Filtering import FilteredPip
 from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import PipelineWithInputStage, PipelineWithLoadableStage, loadData, saveData
 from pyphoplacecellanalysis.General.Pipeline.Stages.BaseNeuropyPipelineStage import PipelineStage
 from pyphoplacecellanalysis.General.Mixins.ExportHelpers import OutputsSpecifier
+from pyphoplacecellanalysis.General.Pipeline.decoding_time_bin_filename import build_decoding_time_bin_size_filename_suffix, parse_decoding_time_bin_size_str
 
 ## For serialization:
 from neuropy.utils.mixins.AttrsClassHelpers import custom_define, AttrsBasedClassHelperMixin, serialized_field, serialized_attribute_field, non_serialized_field
@@ -176,14 +178,26 @@ def helper_perform_pickle_pipeline(a_curr_active_pipeline, custom_save_filenames
         if enable_save_global_computations_pkl:
             custom_save_filepaths_dict['global_computation_pkl'] = a_curr_active_pipeline.save_global_computation_results(override_global_pickle_filename=custom_save_filenames['global_computation_pkl'])
 
-        if enable_save_h5:
-            custom_save_filepaths_dict['pipeline_h5'], _HDF5_err = a_curr_active_pipeline.export_pipeline_to_h5(override_filename=custom_save_filenames['pipeline_h5'])
-        
-        print(f'custom_save_filepaths: {custom_save_filepaths_dict}')
-
     except Exception as e:
         print(f'failed pickling in `helper_perform_pickle_pipeline(...)` with error: {e}')
         pass
+
+    # H5 export isolated from pickle saves so a failed H5 does not look like a failed pickle, and so a pre-seeded filename string is not left as a false-success Path.
+    if enable_save_h5:
+        try:
+            _pipeline_h5_path, _HDF5_err = a_curr_active_pipeline.export_pipeline_to_h5(override_filename=custom_save_filenames['pipeline_h5'])
+            if (_HDF5_err is None) and isinstance(_pipeline_h5_path, Path):
+                custom_save_filepaths_dict['pipeline_h5'] = _pipeline_h5_path
+            else:
+                custom_save_filepaths_dict.pop('pipeline_h5', None)
+                if _HDF5_err is not None:
+                    print(f'failed HDF5 export in `helper_perform_pickle_pipeline(...)` with error: {_HDF5_err}')
+        except Exception as e:
+            custom_save_filepaths_dict.pop('pipeline_h5', None)
+            print(f'failed HDF5 export in `helper_perform_pickle_pipeline(...)` with error: {e}')
+            pass
+
+    print(f'custom_save_filepaths: {custom_save_filepaths_dict}')
     
     return custom_save_filepaths_dict
 
@@ -245,8 +259,23 @@ def _get_custom_suffix_for_filename_from_computation_metadata(*extras_strings, p
         
     return custom_suffix
 
-@function_attributes(short_name=None, tags=['NEEDS_REFACTOR', 'dataframe', 'filename', 'metadata'], input_requires=[], output_provides=[], uses=['_get_custom_suffix_for_filename_from_computation_metadata'], used_by=['save_custom_parameters_pipeline', 'get_custom_pipeline_filenames_from_parameters'], creation_date='2024-10-28 12:40', related_items=[])
-def _get_custom_filenames_from_computation_metadata(epochs_source: str='normal_computed', included_qclu_values=None, minimum_inclusion_fr_Hz=None, parts_separator:str='-') -> Dict[str, str]:
+
+def try_get_decoding_time_bin_sizes_from_parameters(all_params_dict: Optional[Dict[str, Any]] = None, computation_config: Optional[Any] = None) -> Tuple[Optional[float], Optional[float]]:
+    """ Extract (laps, ripple) decoding time_bin_size from get_all_parameters() dict or computation_config. """
+    md = None
+    if computation_config is not None:
+        md = getattr(computation_config, 'merged_directional_placefields', None)
+    if (md is None) and (all_params_dict is not None):
+        md = all_params_dict.get('merged_directional_placefields', None)
+    if md is None:
+        return None, None
+    if isinstance(md, dict):
+        return md.get('laps_decoding_time_bin_size', None), md.get('ripple_decoding_time_bin_size', None)
+    return getattr(md, 'laps_decoding_time_bin_size', None), getattr(md, 'ripple_decoding_time_bin_size', None)
+
+
+@function_attributes(short_name=None, tags=['NEEDS_REFACTOR', 'dataframe', 'filename', 'metadata'], input_requires=[], output_provides=[], uses=['_get_custom_suffix_for_filename_from_computation_metadata', 'build_decoding_time_bin_size_filename_suffix'], used_by=['save_custom_parameters_pipeline', 'get_custom_pipeline_filenames_from_parameters'], creation_date='2024-10-28 12:40', related_items=[])
+def _get_custom_filenames_from_computation_metadata(epochs_source: str='normal_computed', included_qclu_values=None, minimum_inclusion_fr_Hz=None, parts_separator:str='-', laps_decoding_time_bin_size: Optional[float] = None, ripple_decoding_time_bin_size: Optional[float] = None) -> Dict[str, str]:
     """ Uses parameters stored in the pipeline to determine an appropriate filename
     
     
@@ -257,6 +286,28 @@ def _get_custom_filenames_from_computation_metadata(epochs_source: str='normal_c
     print(f'custom_suffix: "{custom_suffix}"')
 
     """
+    def _append_tbin_to_global_and_h5(custom_save_filenames: Dict[str, str], custom_save_filepaths: Dict[str, Any]) -> Tuple[Dict[str, str], Dict[str, Any]]:
+        """ Append `-tbin_25ms` to global pickle and pipeline h5 names only (not local pipeline_pkl). """
+        tbin_suffix: str = build_decoding_time_bin_size_filename_suffix(laps_decoding_time_bin_size=laps_decoding_time_bin_size, ripple_decoding_time_bin_size=ripple_decoding_time_bin_size)
+        if not tbin_suffix:
+            return custom_save_filenames, custom_save_filepaths
+        for k in ('global_computation_pkl', 'pipeline_h5'):
+            if k in custom_save_filenames:
+                p = Path(custom_save_filenames[k])
+                if '-tbin_' not in p.stem: # never double-append
+                    custom_save_filenames[k] = f"{p.stem}{tbin_suffix}{p.suffix}"
+            if k in custom_save_filepaths:
+                v = custom_save_filepaths[k]
+                if isinstance(v, str):
+                    p = Path(v)
+                    if '-tbin_' not in p.stem:
+                        custom_save_filepaths[k] = f"{p.stem}{tbin_suffix}{p.suffix}"
+                elif isinstance(v, Path):
+                    if '-tbin_' not in v.stem:
+                        custom_save_filepaths[k] = v.with_name(f"{v.stem}{tbin_suffix}{v.suffix}")
+        ## END for k in ('global_computation_pkl', 'pipeline_h5')...
+        return custom_save_filenames, custom_save_filepaths
+
     valid_epochs_source_values = ['compute_diba_quiescent_style_replay_events', 'diba_evt_file', 'initial_loaded', 'normal_computed']
     assert epochs_source in valid_epochs_source_values, f"epochs_source: '{epochs_source}' is not in valid_epochs_source_values: {valid_epochs_source_values}"
     to_filename_conversion_dict = {'compute_diba_quiescent_style_replay_events':'_withNewComputedReplays', 'diba_evt_file':'_withNewKamranExportedReplays', 'initial_loaded': '_withOldestImportedReplays', 'normal_computed': '_withNormalComputedReplays'}
@@ -270,11 +321,14 @@ def _get_custom_filenames_from_computation_metadata(epochs_source: str='normal_c
     }
     # print(f'custom_save_filenames: {custom_save_filenames}')
     custom_save_filepaths = {k:v for k, v in custom_save_filenames.items()}
+    custom_save_filenames, custom_save_filepaths = _append_tbin_to_global_and_h5(custom_save_filenames, custom_save_filepaths)
     return custom_save_filepaths, custom_save_filenames, custom_suffix
 
 
 @function_attributes(short_name=None, tags=['NEEDS_REFACTOR', 'save', 'save_custom'], input_requires=[], output_provides=[], uses=['_get_custom_suffix_for_filename_from_computation_metadata', 'helper_perform_pickle_pipeline'], used_by=[], creation_date='2024-10-28 14:08', related_items=[])
-def save_custom_parameters_pipeline(a_curr_active_pipeline, epochs_source: str='normal_computed', minimum_inclusion_fr_Hz=None, included_qclu_values=None, enable_save_pipeline_pkl: bool=True, enable_save_global_computations_pkl: bool=False, enable_save_h5: bool = False, saving_mode=PipelineSavingScheme.TEMP_THEN_OVERWRITE, parts_separator:str='-') -> Tuple[Dict[str, Path], str]:
+def save_custom_parameters_pipeline(a_curr_active_pipeline, epochs_source: str='normal_computed', minimum_inclusion_fr_Hz=None, included_qclu_values=None,
+                                    enable_save_pipeline_pkl: bool=True, enable_save_global_computations_pkl: bool=False, enable_save_h5: bool = False, saving_mode=PipelineSavingScheme.TEMP_THEN_OVERWRITE,
+                                    parts_separator:str='-', extra_suffix_parts: Optional[List[str]]=None, laps_decoding_time_bin_size: Optional[float] = None, ripple_decoding_time_bin_size: Optional[float] = None) -> Tuple[Dict[str, Path], str]:
     """ Saves a pipeline with custom parameters
 
     Usage:   
@@ -282,7 +336,14 @@ def save_custom_parameters_pipeline(a_curr_active_pipeline, epochs_source: str='
         custom_save_filepaths
 
     """	
-    custom_save_filepaths, custom_save_filenames, custom_suffix = _get_custom_filenames_from_computation_metadata(epochs_source=epochs_source, included_qclu_values=included_qclu_values, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, parts_separator=parts_separator)
+    custom_save_filepaths, custom_save_filenames, custom_suffix = _get_custom_filenames_from_computation_metadata(epochs_source=epochs_source, included_qclu_values=included_qclu_values, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, parts_separator=parts_separator, laps_decoding_time_bin_size=laps_decoding_time_bin_size, ripple_decoding_time_bin_size=ripple_decoding_time_bin_size)
+    ## Optionally append extra export filename suffix parts (e.g. ['variant_trackBodyPeakOnly']) to disambiguate variant outputs:
+    extra_suffix_parts = extra_suffix_parts or []
+    if len(extra_suffix_parts) > 0:
+        _old_custom_suffix: str = custom_suffix
+        custom_suffix = parts_separator.join([custom_suffix, *extra_suffix_parts])
+        custom_save_filenames = {k:v.replace(_old_custom_suffix, custom_suffix) for k, v in custom_save_filenames.items()}
+        custom_save_filepaths = {k:(v.replace(_old_custom_suffix, custom_suffix) if isinstance(v, str) else v) for k, v in custom_save_filepaths.items()}
     print(f'custom_save_filenames: {custom_save_filenames}')
     ## Pickle again after recomputing:
     custom_save_filepaths_dict = helper_perform_pickle_pipeline(a_curr_active_pipeline=a_curr_active_pipeline, custom_save_filenames=custom_save_filenames, custom_save_filepaths_dict=custom_save_filepaths,
@@ -414,6 +475,19 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
                 if (a_sess.basepath != Path(basedir)):
                     did_add_property = True
                     a_sess.config.basepath = Path(basedir)
+                ## filePrefix drives raw-file-adjacent saves (e.g. `<session>.non_pbe.npy`); keep it under the (possibly relocated) basedir even if the pickled parent still exists elsewhere (e.g. read-only Turbo)
+                a_file_prefix = getattr(a_sess, 'filePrefix', None)
+                if active_data_mode_name in {'dandi_nwb', 'dandi_nwb_001754', 'dandi_nwb_001695'}:
+                    ## NWB caches live in a separate `export/` tree, not beside the source file
+                    an_nwb_format_class = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()[active_data_mode_name]
+                    desired_file_prefix = an_nwb_format_class._build_file_prefix(a_sess)
+                    if (a_file_prefix is None) or (Path(a_file_prefix) != Path(desired_file_prefix)):
+                        did_add_property = True
+                        a_sess.filePrefix = desired_file_prefix
+                        a_sess.filePrefix.parent.mkdir(parents=True, exist_ok=True)
+                elif (a_file_prefix is not None) and (Path(a_file_prefix).parent != Path(basedir)):
+                    did_add_property = True
+                    a_sess.filePrefix = Path(basedir).joinpath(Path(a_file_prefix).name)
                 if desired_time_variable_name != a_sess.spikes_df.spikes.time_variable_name:
                     if debug_print:
                         print(f'a_sess.spikes_df.spikes.time_variable_name: {a_sess.spikes_df.spikes.time_variable_name}')
@@ -430,12 +504,22 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
                 from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass
                 did_add_property = NWBDataSessionFormatRegisteredClass._ensure_standard_paradigm_epoch_labels(curr_active_pipeline.sess, save_if_changed=True) or did_add_property
                 did_add_property = NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(curr_active_pipeline.sess) or did_add_property
+            if active_data_mode_name == 'dandi_nwb_001754':
+                from neuropy.core.session.Formats.Specific.DANDI001754NWBDataSessionFormat import DANDI001754NWBDataSessionFormatRegisteredClass
+                did_add_property = DANDI001754NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(curr_active_pipeline.sess) or did_add_property
+            if active_data_mode_name == 'dandi_nwb_001695':
+                from neuropy.core.session.Formats.Specific.DANDI001695NWBDataSessionFormat import DANDI001695NWBDataSessionFormatRegisteredClass
+                did_add_property = DANDI001695NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(curr_active_pipeline.sess) or did_add_property
             ## Apply to all of the pipeline's filtered sessions:
             if hasattr(curr_active_pipeline, 'filtered_sessions'):
                 for a_sess in curr_active_pipeline.filtered_sessions.values():
                     did_add_property = did_add_property or _ensure_unpickled_session_up_to_date(a_sess, active_data_mode_name=active_data_mode_name, basedir=basedir, desired_time_variable_name=desired_time_variable_name, debug_print=debug_print)
                     if active_data_mode_name == 'dandi_nwb':
                         did_add_property = NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(a_sess) or did_add_property
+                    if active_data_mode_name == 'dandi_nwb_001754':
+                        did_add_property = DANDI001754NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(a_sess) or did_add_property
+                    if active_data_mode_name == 'dandi_nwb_001695':
+                        did_add_property = DANDI001695NWBDataSessionFormatRegisteredClass.ensure_preprocessing_epoch_estimation_parameters(a_sess) or did_add_property
             return did_add_property
 
         ## BEGIN FUNCTION BODY
@@ -449,8 +533,8 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
         else:
             post_load_functions = known_type_properties.post_load_functions
         
-        ## Build Pickle Path:
-        finalized_loaded_sess_pickle_path = Path(basepath).joinpath(active_pickle_filename).resolve()
+        ## Build Pickle Path. An absolute `active_pickle_filename` is the file itself; a bare name is joined onto basepath.
+        finalized_loaded_sess_pickle_path = cls.resolve_pipeline_pickle_path(basepath, active_pickle_filename)
 
         if not force_reload:
             if debug_print:
@@ -500,18 +584,15 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
             desired_time_variable_name = active_data_mode_registered_class._time_variable_name # Requires desired_time_variable_name
             pipeline_needs_resave = _ensure_unpickled_pipeline_up_to_date(curr_active_pipeline, active_data_mode_name=type_name, basedir=Path(basepath), desired_time_variable_name=desired_time_variable_name, debug_print=debug_print)
 
-            if hasattr(curr_active_pipeline, 'pipeline_compare_dict'):
-                pipeline_compare_dict = curr_active_pipeline.pipeline_compare_dict
-            else:
-                pipeline_compare_dict = cls.build_pipeline_compare_dict(curr_active_pipeline)
             # 
             # AttributeError: 'NeuropyPipeline' object has no attribute 'last_completed_stage'
                 # self.stage.identity
             # type(curr_active_pipeline.stage).get_stage_identity()
-            curr_active_pipeline._persistance_state = LoadedObjectPersistanceState(finalized_loaded_sess_pickle_path, compare_state_on_load=pipeline_compare_dict)
+            ## `__setstate__` clears `_persistance_state`, so the loaded file has to be recorded after unpickling.
+            curr_active_pipeline.set_persistance_state(pickle_path=finalized_loaded_sess_pickle_path)
             ## Save out the changes to the pipeline after computation to the pickle file for easy loading in the future
             if pipeline_needs_resave:
-                if (not skip_save_on_initial_load) or (type_name == 'dandi_nwb'):
+                if (not skip_save_on_initial_load) or (type_name in {'dandi_nwb', 'dandi_nwb_001754', 'dandi_nwb_001695'}):
                     curr_active_pipeline.save_pipeline(active_pickle_filename=active_pickle_filename)
                 else:
                     if progress_print:
@@ -696,6 +777,30 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
             return True # No previous known file (indicating it's never been saved), so return True.
         return self.persistance_state.needs_save(curr_object=self)
 
+
+    @staticmethod
+    def resolve_pipeline_pickle_path(basepath, active_pickle_filename) -> Path:
+        """ Absolute `active_pickle_filename` is the pickle file. A relative name is joined onto `basepath`. """
+        active_pickle_filename = Path(active_pickle_filename)
+        if active_pickle_filename.is_absolute():
+            return active_pickle_filename.resolve()
+        return Path(basepath).joinpath(active_pickle_filename).resolve()
+
+
+    def set_persistance_state(self, pickle_path: Path) -> Path:
+        """ Replaces `_persistance_state` with a record of `pickle_path` and the pipeline's current compare snapshot.
+
+        `pickle_path` is `persistance_state.file_path`. `__setstate__` clears `_persistance_state` because it is not pickled, so callers must set this after unpickling.
+        """
+        pickle_path = Path(pickle_path).resolve()
+        if hasattr(self, 'pipeline_compare_dict'):
+            compare_state_on_load = self.pipeline_compare_dict
+        else:
+            compare_state_on_load = NeuropyPipeline.build_pipeline_compare_dict(self)
+        self._persistance_state = LoadedObjectPersistanceState(pickle_path, compare_state_on_load=compare_state_on_load)
+        return pickle_path
+
+
     # Logging ____________________________________________________________________________________________________________ #
     @property
     def logger(self):
@@ -876,8 +981,8 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
                         active_pickle_filename = self.pickle_path.name
                         finalized_loaded_sess_pickle_path = Path(override_pickle_path).joinpath(active_pickle_filename).resolve()                     
                 else:
-                    # use `self.sess.basepath`
-                    finalized_loaded_sess_pickle_path = Path(self.sess.basepath).joinpath(active_pickle_filename).resolve() # Uses the './loadedSessPickle.pkl' path
+                    # use `self.sess.basepath` unless `active_pickle_filename` is already an absolute path
+                    finalized_loaded_sess_pickle_path = self.resolve_pipeline_pickle_path(self.sess.basepath, active_pickle_filename) # Uses the './loadedSessPickle.pkl' path
 
                 # finalized_loaded_sess_pickle_path = self.get_output_path().joinpath(active_pickle_filename).resolve() # Changed to use the 'output/loadedSessPickle.pkl' directory 
                 used_existing_pickle_path = (finalized_loaded_sess_pickle_path == self.pickle_path) # used the existing path if they're the same
@@ -936,7 +1041,7 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
 
             if not used_existing_pickle_path:
                 # the pickle path changed, so set it on the pipeline:
-                self._persistance_state = LoadedObjectPersistanceState(finalized_loaded_sess_pickle_path, compare_state_on_load=self.pipeline_compare_dict)
+                self.set_persistance_state(pickle_path=finalized_loaded_sess_pickle_path)
             
             self.logger.info(f'\t save complete.')
             return finalized_loaded_sess_pickle_path
@@ -1008,10 +1113,23 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
         except BaseException:
             raise
 
-        if not isinstance(expected_v_observed_result, ExpectedVsObservedResult):
-            expected_v_observed_result = ExpectedVsObservedResult(**expected_v_observed_result.to_dict())
-        
-        expected_v_observed_result.to_hdf(file_path=file_path, key=f'{a_global_computations_group_key}/expected_v_observed_result', active_context=session_context) # 'output/test_ExpectedVsObservedResult.h5', '/expected_v_observed_result')
+        # ExpectedVsObservedResult ___________________________________________________________________________________________ #
+        # Local rebind only for HDF write — do not assign back into global_computation_results (pickle safety).
+        try:
+            from neuropy.utils.mixins.indexing_helpers import get_dict_subset
+            if not isinstance(expected_v_observed_result, ExpectedVsObservedResult):
+                expected_v_observed_result = ExpectedVsObservedResult(**get_dict_subset(expected_v_observed_result.to_dict(), subset_excludelist=['_VersionedResultMixin_version']))
+
+            expected_v_observed_result.to_hdf(file_path=file_path, key=f'{a_global_computations_group_key}/expected_v_observed_result', active_context=session_context) # 'output/test_ExpectedVsObservedResult.h5', '/expected_v_observed_result')
+        except (KeyError, AttributeError) as e:
+            print(f'expected_v_observed_result is missing and will be skipped. Error: {e}')
+        except NotImplementedError as e:
+            print(f'expected_v_observed_result failed to save to HDF5 due to NotImplementedError issues and will be skipped. Error {e}')
+        except TypeError as e:
+            # TypeError: Object dtype dtype('O') has no native HDF5 equivalent; also unexpected kwargs from to_dict reconstruction
+            print(f'expected_v_observed_result failed to save to HDF5 due to type issues and will be skipped. Error {e}')
+        except BaseException:
+            raise
 
 
         ##TODO: remainder of global_computations
@@ -1052,8 +1170,11 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
 
             a_results = self.computation_results[an_epoch_name]
             a_computed_data = a_results['computed_data']
-            a_computed_data.pf1D.to_hdf(file_path=file_path, key=f"{filter_context_key}/pf1D") # damn this will be called with the `tb` still having the thingy open
-            a_computed_data.pf2D.to_hdf(file_path=file_path, key=f"{filter_context_key}/pf2D")
+            if a_computed_data.get('pf3D', None) is not None:
+                a_computed_data.pf3D.to_hdf(file_path=file_path, key=f"{filter_context_key}/pf3D")
+            else:
+                a_computed_data.pf1D.to_hdf(file_path=file_path, key=f"{filter_context_key}/pf1D") # damn this will be called with the `tb` still having the thingy open
+                a_computed_data.pf2D.to_hdf(file_path=file_path, key=f"{filter_context_key}/pf2D")
             ## TODO: encode the rest of the computed_data
 
             try:
@@ -1176,8 +1297,10 @@ class NeuropyPipeline(PipelineWithInputStage, PipelineWithLoadableStage, Filtere
         active_replay_epoch_parameters = deepcopy(self.sess.config.preprocessing_parameters.epoch_estimation_parameters.replays)
         epochs_source: str = active_replay_epoch_parameters.get('epochs_source', 'normal_computed')
 
+        extra_suffix_parts = getattr(self, '_export_filename_extra_suffix_parts', None) or [] # e.g. ['variant_trackBodyPeakOnly'] -- set transiently (e.g. by batch completion handlers) to disambiguate variant outputs
+        laps_decoding_time_bin_size, ripple_decoding_time_bin_size = try_get_decoding_time_bin_sizes_from_parameters(all_params_dict=all_params_dict, computation_config=getattr(getattr(self, 'global_computation_results', None), 'computation_config', None))
         custom_save_filepaths_dict, custom_suffix = save_custom_parameters_pipeline(self, epochs_source=epochs_source, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, 
-                                                                saving_mode=saving_mode, enable_save_pipeline_pkl=enable_save_pipeline_pkl, enable_save_global_computations_pkl=enable_save_global_computations_pkl, enable_save_h5=enable_save_h5)
+                                                                saving_mode=saving_mode, enable_save_pipeline_pkl=enable_save_pipeline_pkl, enable_save_global_computations_pkl=enable_save_global_computations_pkl, enable_save_h5=enable_save_h5, extra_suffix_parts=extra_suffix_parts, laps_decoding_time_bin_size=laps_decoding_time_bin_size, ripple_decoding_time_bin_size=ripple_decoding_time_bin_size)
         return custom_save_filepaths_dict, custom_suffix
 
 

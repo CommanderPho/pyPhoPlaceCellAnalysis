@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 from pyphocorehelpers.gui.Jupyter.JupyterButtonRowWidget import build_fn_bound_buttons, JupyterButtonRowWidget, JupyterButtonColumnWidget
 from pyphocorehelpers.Filesystem.open_in_system_file_manager import reveal_in_system_file_manager
-from pyphocorehelpers.Filesystem.path_helpers import open_file_with_system_default
+from pyphocorehelpers.Filesystem.path_helpers import open_file_with_system_default, parse_unique_file_name
 from pyphocorehelpers.assertion_helpers import Assert
 
 
@@ -32,7 +32,7 @@ from pyphocorehelpers.gui.Jupyter.simple_widgets import fullwidth_path_widget, c
 
 
 from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import PipelineSavingScheme # used in perform_pipeline_save
-from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import _get_custom_filenames_from_computation_metadata
+from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import _get_custom_filenames_from_computation_metadata, parse_decoding_time_bin_size_str
 
 # AbstractDataFileDialog
 
@@ -136,7 +136,7 @@ class CustomProcessingPhases(OrderedEnum):
             continued_run = dict(saving_mode=PipelineSavingScheme.SKIP_SAVING, should_force_reload_all=False, should_freeze_pipeline_updates=False)
             _out_run_config = continued_run
         elif self.value == CustomProcessingPhases.final_run.value:
-            final_run = dict(saving_mode=PipelineSavingScheme.SKIP_SAVING, should_force_reload_all=False, should_freeze_pipeline_updates=False) # use export_session_h5_file_completion_function instead of enable_hdf5_output=True
+            final_run = dict(saving_mode=PipelineSavingScheme.SKIP_SAVING, should_force_reload_all=False, should_freeze_pipeline_updates=False) # use save_custom_session_files_completion_function (enable_save_h5 / should_write_posterior_h5) instead of enable_hdf5_output=True
             _out_run_config = final_run
         else: 
             raise NotImplementedError
@@ -164,7 +164,7 @@ class CustomProcessingPhases(OrderedEnum):
             'directional_decoders_evaluate_epochs':CustomProcessingPhases.continued_run,
             'directional_decoders_epoch_heuristic_scoring':CustomProcessingPhases.continued_run,
             'extended_pf_peak_information':CustomProcessingPhases.final_run,
-            'perform_wcorr_shuffle_analysis':CustomProcessingPhases.final_run,
+            'epoch_score_shuffle_analysis':CustomProcessingPhases.final_run,
             'non_PBE_epochs_results':CustomProcessingPhases.continued_run, # #TODO 2025-02-18 20:15: - [ ] Added to compute the new non_PBE results
             'generalized_specific_epochs_decoding':CustomProcessingPhases.continued_run, # 2025-04-15 00:25 added
         }
@@ -624,6 +624,16 @@ class PipelinePickleFileSelectorWidget:
 
 
     @property
+    def current_override_parameters_flat_keypaths_dict(self) -> Dict:
+        """Map widget short names to ComputationKWargParameters keypaths for update_parameters."""
+        short_values = self.current_parameter_values
+        return {
+            'rank_order_shuffle_analysis.minimum_inclusion_fr_Hz': short_values['minimum_inclusion_fr_Hz'],
+            'rank_order_shuffle_analysis.included_qclu_values': short_values['included_qclu_values'],
+        }
+
+
+    @property
     def are_current_parameter_values_modified(self) -> bool:
         """Get the current parameter values from the widgets"""
         if self.on_get_global_variable_callback:
@@ -862,7 +872,7 @@ class PipelinePickleFileSelectorWidget:
                                                     update_global_variable_fn=self.on_update_global_variable_callback) # , active_pickle_filename = 'loadedSessPickle_withParameters.pkl'
 
         ## Post Compute Validate 2023-05-16:
-        was_updated = BatchSessionCompletionHandler.post_compute_validate(curr_active_pipeline) ## TODO: need to potentially re-save if was_updated. This will fail because constained versions not ran yet.
+        was_updated, needs_global_recompute = BatchSessionCompletionHandler.post_compute_validate(curr_active_pipeline) ## TODO: need to potentially re-save if was_updated. This will fail because constained versions not ran yet.
         if was_updated:
             print(f'was_updated: {was_updated}')
             try:
@@ -875,6 +885,11 @@ class PipelinePickleFileSelectorWidget:
                 exception_info = sys.exc_info()
                 e = CapturedException(e, exception_info)
                 print(f'ERROR RE-SAVING PIPELINE after update. error: {e}')
+
+        if curr_active_pipeline.pickle_path is None:
+            raise FileNotFoundError(f"Selected pickle exists at '{proposed_load_pkl_path}' but the pipeline was not loaded from it (pickle_path is None). Refusing to continue with a rebuilt pipeline.")
+        ## `__setstate__` clears the path. Re-stamp the file the widget actually opened so Save knows where to write.
+        curr_active_pipeline.set_persistance_state(proposed_load_pkl_path)
 
         print(f'Pipeline loaded from custom pickle!!')
         ## OUTPUT: curr_active_pipeline
@@ -935,23 +950,26 @@ class PipelinePickleFileSelectorWidget:
 
         # Try Unpickling Global Computations to update pipeline ______________________________________________________________ #
         if (not force_reload) and (not skip_global_load): # not just force_reload, needs to recompute whenever the computation fails.
+            print(f'Attempting Loading Global Pickle File:\n\toverride_global_computation_results_pickle_path: "{override_global_computation_results_pickle_path}"...')
             try:
                 # INPUTS: override_global_computation_results_pickle_path
                 with set_posix_windows():
+                    print(f'\tloading using `curr_active_pipeline.load_pickled_global_computation_results(override_global_computation_results_pickle_path="{override_global_computation_results_pickle_path}", allow_overwrite_existing=True, ...)`...')
                     sucessfully_updated_keys, successfully_loaded_keys = curr_active_pipeline.load_pickled_global_computation_results(override_global_computation_results_pickle_path=override_global_computation_results_pickle_path,
                                                                                                     allow_overwrite_existing=True, allow_overwrite_existing_allow_keys=extended_computations_include_includelist, ) # is new
-                    print(f'sucessfully_updated_keys: {sucessfully_updated_keys}\nsuccessfully_loaded_keys: {successfully_loaded_keys}')
+                    print(f'\tsucessfully_updated_keys: {sucessfully_updated_keys}\nsuccessfully_loaded_keys: {successfully_loaded_keys}')
                     did_any_paths_change: bool = curr_active_pipeline.post_load_fixup_sess_basedirs(updated_session_basepath=deepcopy(basedir)) ## use INPUT: basedir
 
             except FileNotFoundError as e:
                 exception_info = sys.exc_info()
                 e = CapturedException(e, exception_info)
-                print(f'cannot load global results because pickle file does not exist! Maybe it has never been created? {e}')
+                print(f'\tERROR: cannot load global results because pickle file does not exist! Maybe it has never been created? {e}')
             except Exception as e:
                 exception_info = sys.exc_info()
                 e = CapturedException(e, exception_info)
-                print(f'Unhandled exception: cannot load global results: {e}')
+                print(f'\tERROR: Unhandled exception: cannot load global results: {e}')
                 raise
+        print(f'done with loading phase.\n')
 
         # Post-Load __________________________________________________________________________________________________________ #
         force_recompute_global = force_reload
@@ -1011,7 +1029,8 @@ class PipelinePickleFileSelectorWidget:
 
 
     def _build_load_save_callbacks(self, global_data_root_parent_path: Path, active_data_mode_name: str, basedir: Path, saving_mode, force_reload: bool,
-                                extended_computations_include_includelist: List[str], force_recompute_override_computations_includelist: Optional[List[str]]=None):
+                                extended_computations_include_includelist: List[str], force_recompute_override_computations_includelist: Optional[List[str]]=None,
+                                computation_functions_name_includelist: Optional[List[str]]=None, epoch_name_includelist=None):
         """ Called to provide the widget with everything needed to actually load the pipeline, which is required before the "Load" button is enabled.
         
         
@@ -1019,10 +1038,29 @@ class PipelinePickleFileSelectorWidget:
 															 extended_computations_include_includelist=extended_computations_include_includelist, force_recompute_override_computations_includelist=force_recompute_override_computations_includelist)
 
         """
-        from pyphoplacecellanalysis.General.Batch.NonInteractiveProcessing import batch_extended_computations, batch_evaluate_required_computations
+        from pyphoplacecellanalysis.General.Batch.NonInteractiveProcessing import batch_load_session, batch_extended_computations, batch_evaluate_required_computations
         from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder # for batch_load_session
         from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import NeuropyPipeline, PipelineSavingScheme # for batch_load_session
         from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import _get_custom_filenames_from_computation_metadata
+        from pyphoplacecellanalysis.General.Pipeline.Stages.Computation import ComputedPipelineStage
+
+        _default_computation_functions_name_includelist: List[str] = computation_functions_name_includelist or ['lap_direction_determination', 'pf_computation', 'firing_rate_trends', 'position_decoding']
+
+        def _subfn_pipeline_needs_local_batch_load(curr_active_pipeline: NeuropyPipeline) -> bool:
+            if curr_active_pipeline is None:
+                return True
+            if not isinstance(curr_active_pipeline.stage, ComputedPipelineStage):
+                return True
+            filtered_sessions = curr_active_pipeline.stage.filtered_sessions
+            return (filtered_sessions is None) or (len(filtered_sessions) == 0)
+
+        def _subfn_run_batch_local_pipeline_load(active_pickle_filename: str, override_parameters_flat_keypaths_dict: Optional[dict], *, skip_save_on_initial_load: bool) -> NeuropyPipeline:
+            update_global_variable_fn = self.on_update_global_variable_callback
+            return batch_load_session(global_data_root_parent_path, active_data_mode_name, basedir, epoch_name_includelist=epoch_name_includelist,
+                                      computation_functions_name_includelist=_default_computation_functions_name_includelist,
+                                      saving_mode=saving_mode, force_reload=force_reload, skip_extended_batch_computations=True, skip_save_on_initial_load=skip_save_on_initial_load,
+                                      active_pickle_filename=active_pickle_filename, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict,
+                                      update_global_variable_fn=update_global_variable_fn, fail_on_exception=True, debug_print=False)
 
         def _subfn_load():
             """ captures: everything in calling context!
@@ -1051,10 +1089,19 @@ class PipelinePickleFileSelectorWidget:
             assert get_global_variable_fn is not None
             # Get the pipeline
             curr_active_pipeline = get_global_variable_fn('curr_active_pipeline')
-            assert curr_active_pipeline.pickle_path is not None, f"curr_active_pipeline.pickle_path is None! Must be set before knowing where to save to!"
-            curr_active_pipeline.save_pipeline(saving_mode=PipelineSavingScheme.TEMP_THEN_OVERWRITE, override_pickle_path=curr_active_pipeline.pickle_path, active_pickle_filename=curr_active_pipeline.pickle_path.name) #active_pickle_filename=
-            assert curr_active_pipeline.global_computation_results_pickle_path is not None, f"curr_active_pipeline.global_computation_results_pickle_path is None! Must be set before knowing where to save to!"
-            curr_active_pipeline.save_global_computation_results(override_global_pickle_path=curr_active_pipeline.global_computation_results_pickle_path)
+            local_pkl_path = curr_active_pipeline.pickle_path or self.active_local_pkl
+            assert local_pkl_path is not None, f"curr_active_pipeline.pickle_path is None and no local pickle is selected! Must be set before knowing where to save to!"
+            local_pkl_path = Path(local_pkl_path).resolve()
+            if curr_active_pipeline.pickle_path is None:
+                ## Unpickle drops `_persistance_state`. The selected widget file is the save destination.
+                curr_active_pipeline.set_persistance_state(local_pkl_path)
+            curr_active_pipeline.save_pipeline(saving_mode=PipelineSavingScheme.TEMP_THEN_OVERWRITE, override_pickle_path=local_pkl_path, active_pickle_filename=local_pkl_path.name) #active_pickle_filename=
+            if self.active_global_pkl is not None:
+                global_pkl_path = Path(self.active_global_pkl).resolve()
+            else:
+                global_pkl_path = curr_active_pipeline.global_computation_results_pickle_path
+            assert global_pkl_path is not None, f"curr_active_pipeline.global_computation_results_pickle_path is None! Must be set before knowing where to save to!"
+            curr_active_pipeline.save_global_computation_results(override_global_pickle_path=global_pkl_path)
             
 
         def _subfn_compute():
@@ -1062,8 +1109,20 @@ class PipelinePickleFileSelectorWidget:
             Captures: active_data_mode_name
             """
             get_global_variable_fn = self.on_get_global_variable_callback
+            update_global_variable_fn = self.on_update_global_variable_callback
             assert get_global_variable_fn is not None
+            assert update_global_variable_fn is not None
             curr_active_pipeline = get_global_variable_fn('curr_active_pipeline')
+            if curr_active_pipeline is None:
+                raise RuntimeError('curr_active_pipeline is None. Run _subfn_compute_new() first to load or rebuild the session.')
+            if _subfn_pipeline_needs_local_batch_load(curr_active_pipeline):
+                print('_subfn_compute(): running batch_load_session(...) for local filtering/computations before extended batch computations...')
+                custom_suffix: str = self.build_custom_suffix_from_modified_widget_parameters()
+                active_pickle_filename: str = f'loadedSessPickle{custom_suffix}.pkl'
+                override_parameters_flat_keypaths_dict = deepcopy(self.current_override_parameters_flat_keypaths_dict)
+                skip_save_on_initial_load: bool = (PipelineSavingScheme.init(saving_mode).value == PipelineSavingScheme.SKIP_SAVING.value)
+                curr_active_pipeline = _subfn_run_batch_local_pipeline_load(active_pickle_filename, override_parameters_flat_keypaths_dict, skip_save_on_initial_load=skip_save_on_initial_load)
+                update_global_variable_fn('curr_active_pipeline', curr_active_pipeline)
             
             # Reload computation functions and perform computations
             curr_active_pipeline.reload_default_computation_functions()
@@ -1089,25 +1148,18 @@ class PipelinePickleFileSelectorWidget:
             update_global_variable_fn = self.on_update_global_variable_callback
             assert update_global_variable_fn is not None
             assert get_global_variable_fn is not None
-            override_parameters_flat_keypaths_dict = deepcopy(self.current_parameter_values)
+            override_parameters_flat_keypaths_dict = deepcopy(self.current_override_parameters_flat_keypaths_dict)
             print(f'_subfn_compute_new():\n\toverride_parameters_flat_keypaths_dict: {override_parameters_flat_keypaths_dict}\n')
             custom_suffix: str = self.build_custom_suffix_from_modified_widget_parameters()
             print(f'\tcustom_suffix: "{custom_suffix}"')
             active_pickle_filename: str = f'loadedSessPickle{custom_suffix}.pkl'
             
-            # From `General.Batch.NonInteractiveProcessing.known_data_session_type_properties_dict`
-            known_data_session_type_properties_dict = DataSessionFormatRegistryHolder.get_registry_known_data_session_type_dict(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict)
-            active_data_session_types_registered_classes_dict = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()
-
-            active_data_mode_registered_class = active_data_session_types_registered_classes_dict[active_data_mode_name]
-            active_data_mode_type_properties = known_data_session_type_properties_dict[active_data_mode_name]
             skip_save_on_initial_load: bool = True
             # skip_save_on_initial_load: bool = False
-            print(f'\tinitial loading...')
+            print(f'\tinitial loading (batch_load_session local computations)...')
             
-            ## Begin main run of the pipeline (load or execute):
-            curr_active_pipeline = NeuropyPipeline.try_init_from_saved_pickle_or_reload_if_needed(active_data_mode_name, active_data_mode_type_properties,
-                override_basepath=Path(basedir), force_reload=force_reload, active_pickle_filename=active_pickle_filename, skip_save_on_initial_load=skip_save_on_initial_load, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict)
+            ## Begin main run of the pipeline (load, filter, and run local computation functions):
+            curr_active_pipeline = _subfn_run_batch_local_pipeline_load(active_pickle_filename, override_parameters_flat_keypaths_dict, skip_save_on_initial_load=skip_save_on_initial_load)
             print(f'\tinitial load done.')
             curr_active_pipeline.update_parameters(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict) # should already be updated, but try it again anyway.
 
@@ -1156,58 +1208,117 @@ class PipelinePickleFileSelectorWidget:
     
 
 
-    @function_attributes(short_name=None, tags=['matching', 'pipeline', 'file'], input_requires=[], output_provides=[], uses=[], used_by=['try_select_first_valid_files'], creation_date='2025-02-11 02:40', related_items=[])
+    @staticmethod
+    def _pickle_basename_without_ext(file_name: str) -> str:
+        """ Basename without a trailing `.pkl`. Do not use Path.stem — `frateThresh_2.0.pkl` would lose the `.0`. """
+        name: str = Path(file_name).name
+        if name.lower().endswith('.pkl'):
+            return name[:-len('.pkl')]
+        return name
+
+
+    @staticmethod
+    def _has_required_qclu_frate_suffix(custom_suffix: str) -> bool:
+        """ Local batch pickles are `loadedSessPickle_withNormalComputedReplays-qclu_[...]-frateThresh_2.0.pkl` (no `-tbin_`). """
+        if not custom_suffix:
+            return False
+        if ('-tbin_' in custom_suffix) or ('_tbin_' in custom_suffix):
+            return False
+        return ('qclu_' in custom_suffix) and ('frateThresh_' in custom_suffix)
+
+
+    @staticmethod
+    def _is_decoding_time_bin_filename_remainder(remainder: str) -> bool:
+        """ True for `-tbin_25ms` / `_tbin_75ms` / `-tbin_laps25ms_ripple75ms`. """
+        if not remainder:
+            return False
+        if not (remainder.startswith('-tbin_') or remainder.startswith('_tbin_')):
+            return False
+        return parse_decoding_time_bin_size_str(remainder) is not None
+
+
+    @function_attributes(short_name=None, tags=['matching', 'pipeline', 'file', 'tbin'], input_requires=[], output_provides=[], uses=['parse_decoding_time_bin_size_str'], used_by=['try_select_first_valid_files'], creation_date='2025-02-11 02:40', related_items=[])
     def try_determine_matching_global_file(self, local_file_name: str) -> Tuple[str, Optional[int]]:
-        """ try to find corresponding global file: for the specified local_file_name 
+        """ Find the corresponding global pickle for `local_file_name`.
+
+        Requires the batch naming convention:
+        - local: `loadedSessPickle{qclu/frate suffix}.pkl` (no `-tbin_`)
+        - global: `global_computation_results{same suffix}-tbin_25ms.pkl` (time-bin suffix required)
+
+        Does not match unsuffixed `global_computation_results.pkl` or the leftover non-tbin twin.
+        If several tbin variants exist, the first in the browser list is used (newest-first).
         """
-        selected_context_suffix_only: str = local_file_name.removeprefix('loadedSessPickle') # '_withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_4.0'
-        ## try to find corresponding global file:
-        corresponding_global_file_name: str = f'global_computation_results{selected_context_suffix_only}.pkl'
+        local_basename: str = self._pickle_basename_without_ext(local_file_name)
+        selected_context_suffix_only: str = local_basename.removeprefix('loadedSessPickle') # '_withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0'
+        expected_global_prefix: str = f'global_computation_results{selected_context_suffix_only}'
+        corresponding_global_file_name: str = f'{expected_global_prefix}-tbin_*.pkl'
+        if not self._has_required_qclu_frate_suffix(selected_context_suffix_only):
+            return corresponding_global_file_name, None
+
         corresponding_global_section_index = None
-        try:
-            corresponding_global_section_index = self.active_global_file_names_list.index(corresponding_global_file_name)
-            if corresponding_global_section_index == -1:
-                corresponding_global_section_index = None
-            # else:
-            #     # return corresponding_global_section_index
-            #     pass
-        except ValueError as e:
-            # index not found
-            corresponding_global_section_index = None
-            # return None
-        except Exception as e:
-            raise e
-        # corresponding_global_section_indicies = [self.active_global_file_names_list.index(corresponding_global_file_name)]
+        for i, a_global_file_name in enumerate(self.active_global_file_names_list):
+            global_basename: str = self._pickle_basename_without_ext(a_global_file_name)
+            if not global_basename.startswith(expected_global_prefix):
+                continue
+            remainder: str = global_basename[len(expected_global_prefix):]
+            if not self._is_decoding_time_bin_filename_remainder(remainder):
+                continue
+            corresponding_global_file_name = a_global_file_name
+            corresponding_global_section_index = i
+            break
+        ## END for i, a_global_file_name in enumerate(self.active_global_file_names_list)...
+
         return corresponding_global_file_name, corresponding_global_section_index
-    
-    @function_attributes(short_name=None, tags=['select-first', 'startup', 'select', 'gui'], input_requires=[], output_provides=[], uses=['try_determine_matching_global_file'], used_by=[], creation_date='2025-02-11 02:40', related_items=[])
-    def try_select_first_valid_files(self, require_global_file: bool=False) -> bool:
+
+
+    @function_attributes(short_name=None, tags=['select-first', 'startup', 'select', 'gui', 'tbin'], input_requires=[], output_provides=[], uses=['try_determine_matching_global_file'], used_by=[], creation_date='2025-02-11 02:40', related_items=[])
+    def try_select_first_valid_files(self, require_global_file: bool=True) -> bool:
         """
-        try selecting the first
+        Select the newest canonical batch local pickle and its matching `-tbin_*` global pickle.
+
+        Skips:
+        - `TEMP_THEN_OVERWRITE` datetime-prefixed temps like `20260730150642-loadedSessPickle.pkl`
+        - unsuffixed `loadedSessPickle.pkl` / `global_computation_results.pkl`
+        - locals missing `qclu_` + `frateThresh_`
+        - globals that match the qclu/frate suffix but lack `-tbin_XXms`
         """
-        if len(self.active_local_file_names_list) < 1:
+        local_file_names_list = self.active_local_file_names_list
+        if len(local_file_names_list) < 1:
             print(f'have 0 local files, cannot select first.')
             return False
-        
-        ## otherwise it's safe to set the selection
-        self.local_file_browser_widget.selection = [0]
-        # self.global_file_browser_widget.selection = [0]
-        first_selected_local_path: Path = Path(self.selected_local_pkl_files[0])
-        selected_local_file_name: str = first_selected_local_path.stem # 'loadedSessPickle_withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_4.0'
-        ## try to find corresponding global file:
-        corresponding_global_file_name, corresponding_global_section_index = self.try_determine_matching_global_file(local_file_name=selected_local_file_name)
-        if corresponding_global_section_index is None:
-            # failed to find
-            self.global_file_browser_widget.selection = [] ## clear global selection
-            if require_global_file:
-                return False # failed
-            else:
-                return True # success without global file
-        else:
-            corresponding_global_section_indicies = [corresponding_global_section_index] # single list
 
-        ## set selection to corresponding
-        self.global_file_browser_widget.selection = corresponding_global_section_indicies
+        selected_local_section_index: Optional[int] = None
+        corresponding_global_file_name: Optional[str] = None
+        corresponding_global_section_index: Optional[int] = None
+        for i, a_local_file_name in enumerate(local_file_names_list):
+            if parse_unique_file_name(a_local_file_name) is not None:
+                # e.g. '20260730150642-loadedSessPickle.pkl' — skip potentially incomplete temp pickle
+                continue
+            local_basename: str = self._pickle_basename_without_ext(a_local_file_name)
+            custom_suffix: str = local_basename.removeprefix('loadedSessPickle')
+            if not self._has_required_qclu_frate_suffix(custom_suffix):
+                continue
+            corresponding_global_file_name, corresponding_global_section_index = self.try_determine_matching_global_file(local_file_name=a_local_file_name)
+            if (corresponding_global_section_index is None) and require_global_file:
+                continue
+            selected_local_section_index = i
+            break
+        ## END for i, a_local_file_name in enumerate(local_file_names_list)...
+
+        if selected_local_section_index is None:
+            print(f'have no canonical qclu/frate local pickles with a matching -tbin_ global pickle, cannot select first.')
+            return False
+
+        ## otherwise it's safe to set the selection
+        self.local_file_browser_widget.selection = [selected_local_section_index]
+        if corresponding_global_section_index is None:
+            self.global_file_browser_widget.selection = [] ## clear global selection
+            return (not require_global_file)
+
+        ## set selection to corresponding `-tbin_*` global
+        self.global_file_browser_widget.selection = [corresponding_global_section_index]
+        if self.debug_print:
+            print(f'selected local: {local_file_names_list[selected_local_section_index]!r}; global: {corresponding_global_file_name!r}')
         return True
 
 

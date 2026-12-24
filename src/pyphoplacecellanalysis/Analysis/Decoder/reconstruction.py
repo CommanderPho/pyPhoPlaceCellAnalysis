@@ -1,4 +1,3 @@
- 
 from __future__ import annotations # prevents having to specify types for typehinting as strings
 from typing import TYPE_CHECKING
 
@@ -22,7 +21,8 @@ from nptyping import NDArray # for DecodedFilterEpochsResult
 import numpy as np
 import pandas as pd
 # from scipy.stats import multivariate_normal
-from scipy.special import factorial, logsumexp
+from scipy.special import factorial, gammaln, logsumexp
+from scipy.sparse import csr_matrix
 
 # import neuropy
 from neuropy.utils.dynamic_container import DynamicContainer # for decode_specific_epochs
@@ -32,7 +32,7 @@ from neuropy.analyses.decoders import epochs_spkcount # for decode_specific_epoc
 from neuropy.utils.mixins.binning_helpers import BinningContainer # for epochs_spkcount getting the correct time bins
 from neuropy.analyses.placefields import PfND # for BasePositionDecoder
 from neuropy.utils.mixins.AttrsClassHelpers import keys_only_repr
-
+from neuropy.utils.misc import split_array
 
 from pyphocorehelpers.function_helpers import function_attributes
 from pyphocorehelpers.general_helpers import OrderedMeta
@@ -41,12 +41,18 @@ from neuropy.utils.mixins.binning_helpers import compute_spanning_bins, build_sp
 from pyphocorehelpers.print_helpers import WrappingMessagePrinter
 from pyphocorehelpers.indexing_helpers import safe_get_variable_shape
 from pyphocorehelpers.mixins.serialized import SerializedAttributesAllowBlockSpecifyingClass
+from pyphocorehelpers.assertion_helpers import Assert
 
 from pyphoplacecellanalysis.General.Mixins.CrossComputationComparisonHelpers import _compare_computation_results # for finding common neurons in `prune_to_shared_aclus_only`
 from neuropy.utils.mixins.AttrsClassHelpers import AttrsBasedClassHelperMixin, custom_define, serialized_field, serialized_attribute_field, non_serialized_field
 from neuropy.utils.mixins.HDF5_representable import HDF_DeserializationMixin, post_deserialize, HDF_SerializationMixin, HDFMixin
 from neuropy.utils.mixins.peak_location_representing import ContinuousPeakLocationRepresentingMixin, PeakLocationRepresentingMixin
-    
+from pyphoplacecellanalysis.Analysis.reliability import CellIndividualReliabilityComputingMixin, ReliabilityDecoderModifierMode, ReliabilityEstimationMode
+
+from typing import Literal
+# Define a type that can only be one of these specific strings
+MaskedTimeBinFillType = Literal['ignore', 'last_valid', 'nan_filled', 'dropped'] ## used in `DecodedFilterEpochsResult.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(...)` to specify how invalid bins (due to too few spikes) are treated.
+
 
 # cut_bins = np.linspace(59200, 60800, 9)
 # pd.cut(df['column_name'], bins=cut_bins)
@@ -285,11 +291,12 @@ class ZhangReconstructionImplementation:
 
     
     @staticmethod
-    def neuropy_bayesian_prob(tau, P_x, F, n, use_flat_computation_mode=True, debug_intermediates_mode=False, debug_print=False):
+    def neuropy_bayesian_prob(tau, P_x, F, n, use_flat_computation_mode=True, debug_intermediates_mode=False, debug_print=False, reliability_modifier_mode=None, drop_negative_contributing_terms_mode=False, minimum_rate_eps: float = 0.05):
         """ 
             n_i: the number of spikes fired by each cell during the time window of consideration
             use_flat_computation_mode: bool - if True, a more memory efficient accumulating computation is performed that avoids `MemoryError: Unable to allocate 65.4 GiB for an array with shape (3969, 21896, 101) and data type float64` caused by allocating the full `cell_prob` matrix
             debug_intermediates_mode: bool - if True, the intermediate computations are stored and returned for debugging purposes. MUCH slower.
+            minimum_rate_eps: float - per-bin firing-rate floor (Hz) applied after whole-cell zero→uniform fallback. Prevents a single out-of-field spike at an exact-0.0 ratemap bin from annihilating the entire spatial likelihood product. Set to 0 or None to disable. When enabled, zero-sum posterior columns caused by float64 product underflow are recomputed in max-shifted log-space.
 
         NOTES: Flat vs. Full computation modes:
         Originally 
@@ -316,6 +323,7 @@ class ZhangReconstructionImplementation:
         nFlatPositionBins = np.shape(P_x)[0]
 
         F = F.T # Transpose F so it's of the right form
+        F_eff = np.array(F, dtype=float, copy=True) # (nCells, nFlatPositionBins) — after whole-cell uniform + optional per-bin floor
 
         if debug_intermediates_mode:
             assert (not use_flat_computation_mode), "debug_intermediates_mode is only supported when use_flat_computation_mode is False"
@@ -339,14 +347,19 @@ class ZhangReconstructionImplementation:
                 cell_spkcnt: [n_{i} for i in range(nCells)]            
             """
             cell_spkcnt = n[cell, :][np.newaxis, :] # .shape: (1, nTimeBins)
-            cell_ratemap = F[cell, :][:, np.newaxis] # .shape: (nFlatPositionBins, 1)
+            cell_ratemap = F_eff[cell, :][:, np.newaxis] # .shape: (nFlatPositionBins, 1)
             coeff = 1.0 / (factorial(cell_spkcnt)) # 1/factorial(n_{i}) term # .shape: (1, nTimeBins)
 
             if np.sum(cell_ratemap) == 0:
                 ## zero ratemap for this cell encountered, replace with uniform
                 cell_ratemap[:, 0] = 1.0/float(nFlatPositionBins) # replace with uniform ratemap
+                F_eff[cell, :] = cell_ratemap[:, 0]
                 print(f'WARN: f"np.sum(cell_ratemap): {cell_ratemap} for cell: {cell}", replacing with uniform!')
                 # raise ValueError(f"np.sum(cell_ratemap): {cell_ratemap} for cell: {cell}")
+
+            if (minimum_rate_eps is not None) and (minimum_rate_eps > 0.0):
+                cell_ratemap = np.maximum(cell_ratemap, float(minimum_rate_eps))
+                F_eff[cell, :] = cell_ratemap[:, 0]
 
             if use_flat_computation_mode:
                 # Single-cell flat Version:
@@ -354,7 +367,11 @@ class ZhangReconstructionImplementation:
                 # _temp = (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap)) 
                 # cell_prob = cell_prob * _temp
 
-                cell_prob *= (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap)) # product equal using *= ## #TODO 2025-01-14 18:35: - [ ] numpy.core._exceptions._ArrayMemoryError: Unable to allocate 2.09 GiB for an array with shape (15124, 18557) and data type float64
+                if drop_negative_contributing_terms_mode:
+                    ## skip silence terms (n_i==0): multiply by product identity
+                    cell_prob *= np.where(cell_spkcnt > 0, (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap)), 1.0)
+                else:
+                    cell_prob *= (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap)) # product equal using *= ## #TODO 2025-01-14 18:35: - [ ] numpy.core._exceptions._ArrayMemoryError: Unable to allocate 2.09 GiB for an array with shape (15124, 18557) and data type float64
 
                 # cell_prob.shape (nFlatPositionBins, nTimeBins)
             else:
@@ -364,18 +381,57 @@ class ZhangReconstructionImplementation:
                     t0 = ((tau * cell_ratemap) ** cell_spkcnt)
                     t1 = coeff
                     t2 = (np.exp(-tau * cell_ratemap))
-                    cell_prob[:, :, cell] = (t0 * t1) * t2
+                    if drop_negative_contributing_terms_mode:
+                        ## skip silence terms (n_i==0): product identity (must be 1.0, not 0 — full mode starts from zeros)
+                        cell_prob[:, :, cell] = np.where(cell_spkcnt > 0, (t0 * t1) * t2, 1.0)
+                    else:
+                        cell_prob[:, :, cell] = (t0 * t1) * t2
                 else:
-                    cell_prob[:, :, cell] = (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap))
+                    if drop_negative_contributing_terms_mode:
+                        ## skip silence terms (n_i==0): product identity (must be 1.0, not 0 — full mode starts from zeros)
+                        cell_prob[:, :, cell] = np.where(cell_spkcnt > 0, (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap)), 1.0)
+                    else:
+                        cell_prob[:, :, cell] = (((tau * cell_ratemap) ** cell_spkcnt) * coeff) * (np.exp(-tau * cell_ratemap))
+
+        ## END for cell in range(nCells)...
+
 
         if use_flat_computation_mode:
             # Single-cell flat Version:
             posterior = cell_prob # The product has already been accumulating all along
-            posterior /= np.sum(posterior, axis=0) # C(tau, n) = np.sum(posterior, axis=0): normalization condition mentioned in eqn 36 to convert to P_x_given_n
         else:
             # Full Version:
             posterior = np.prod(cell_prob, axis=2) # note this product removes axis=2 (nCells)
-            posterior /= np.sum(posterior, axis=0) # C(tau, n) = np.sum(posterior, axis=0): normalization condition mentioned in eqn 36 to convert to P_x_given_n
+
+        col_sums = np.sum(posterior, axis=0)
+        underflow_mask = (col_sums == 0.0) | (~np.isfinite(col_sums))
+        if np.any(underflow_mask) and (minimum_rate_eps is not None) and (minimum_rate_eps > 0.0):
+            ## float64 product underflowed (or hard-zeroed) despite floor: recompute those columns in max-shifted log-space
+            underflow_t_idxs = np.flatnonzero(underflow_mask)
+            for t in underflow_t_idxs:
+                log_L = np.zeros(nFlatPositionBins, dtype=float)
+                for cell in range(nCells):
+                    n_ct = float(n[cell, t])
+                    if drop_negative_contributing_terms_mode and (n_ct == 0.0):
+                        continue
+                    f_x = F_eff[cell, :]
+                    log_L += (n_ct * np.log(tau * f_x)) - gammaln(n_ct + 1.0) - (tau * f_x)
+                ## END for cell in range(nCells)...
+                if not np.any(np.isfinite(log_L)):
+                    continue
+                log_L = log_L - np.nanmax(log_L)
+                post_t = np.exp(log_L)
+                post_t_sum = np.nansum(post_t)
+                if (post_t_sum > 0.0) and np.isfinite(post_t_sum):
+                    posterior[:, t] = post_t / post_t_sum
+                    col_sums[t] = 1.0
+            ## END for t in underflow_t_idxs...
+
+        ## Normalize remaining columns (underflow rescue already left rescued columns normalized to sum==1; dividing by 1.0 is a no-op).
+        ## For still-zero/NaN columns, leave as-is (caller MAP extraction will emit -1 / NaN sentinels).
+        needs_norm_mask = (col_sums > 0.0) & np.isfinite(col_sums)
+        with np.errstate(invalid='ignore', divide='ignore'):
+            posterior[:, needs_norm_mask] = posterior[:, needs_norm_mask] / col_sums[needs_norm_mask]
 
         return posterior
 
@@ -448,6 +504,8 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
 
     epoch_data_index: Optional[int] = non_serialized_field()
 
+    spkcount: Optional[NDArray] = non_serialized_field()
+
     # active_num_neighbors: int = serialized_attribute_field()
     # active_neighbors_arr: List = field()
 
@@ -465,6 +523,17 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
     def num_time_windows(self) -> int:
         """The num_time_windows property."""
         return (self.nbins - 1)
+
+
+    @property
+    def time_window_centers(self) -> List[NDArray]:
+        """ for compatibility """
+        return deepcopy(self.time_bin_container.centers)
+
+    @property
+    def flat_time_window_centers(self) -> NDArray:
+        """ for compatibility """
+        return self.time_window_centers ## a flat list of time_window_centers
 
 
     @property
@@ -557,8 +626,10 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
         img_data, multi_decoder_color_overlay = self._perform_build_multi_decoder_color_overlay_image_data(spikes_df=spikes_df, xbin=xbin, lower_bound_alpha=lower_bound_alpha, drop_below_threshold=drop_below_threshold, t_bin_size=t_bin_size)
         
         kwargs = {}
-        desired_height = 400
-        desired_width = None
+        if (desired_height is None):
+            desired_height = 400
+        if (desired_width is None):
+            desired_width = None
         skip_img_normalization = True
         _out_img = get_array_as_image(img_data, desired_height=desired_height, desired_width=desired_width, skip_img_normalization=skip_img_normalization, export_kind=HeatmapExportKind.RAW_RGBA, **kwargs) # Image.Image - NDArray[ND.Shape["IM_HEIGHT, IM_WIDTH, 4"], np.floating]
         
@@ -691,15 +762,16 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
             decoding_bins_epochs_df
 
         """
-        # single_continuous_result.nbins
-        # single_continuous_result.time_bin_container.edges
-        left_edges = self.time_bin_container.edges[:-1]
-        right_edges = self.time_bin_container.edges[1:]
+        left_edges = np.asarray(self.time_bin_container.left_edges)
+        right_edges = np.asarray(self.time_bin_container.right_edges)
         assert len(left_edges) == len(right_edges), f"len(right_edges): {len(right_edges)}, len(left_edges): {len(left_edges)}"
         assert len(left_edges) == self.time_bin_container.num_bins, f"self.time_bin_container.num_bins: {self.time_bin_container.num_bins}, len(left_edges): {len(left_edges)}"
         # decoding_bins_epochs_df: pd.DataFrame = pd.DataFrame({'start': self.time_bin_container.left_edges, 'stop': self.time_bin_container.right_edges})
         decoding_bins_epochs_df: pd.DataFrame = pd.DataFrame({'start': left_edges, 'stop': right_edges})
-        decoding_bins_epochs_df['stop'] = decoding_bins_epochs_df['stop'] - epoch_end_non_overlapping_difference # make non-overlapping by subtracting off 1-nano-second from the end of each
+        w = np.asarray(right_edges, dtype=np.float64) - np.asarray(left_edges, dtype=np.float64)
+        apply_shrink = bool(np.max(w) <= np.min(w) + 1e-12)
+        if apply_shrink:
+            decoding_bins_epochs_df['stop'] = decoding_bins_epochs_df['stop'] - epoch_end_non_overlapping_difference # make non-overlapping by subtracting off 1-nano-second from the end of each (contiguous bins only)
         decoding_bins_epochs_df['duration'] = decoding_bins_epochs_df['stop'] - decoding_bins_epochs_df['start']
         decoding_bins_epochs_df['label'] = decoding_bins_epochs_df.index.to_numpy().astype(int)
         assert len(decoding_bins_epochs_df) == self.nbins, f"len(decoding_bins_epochs_df): {len(decoding_bins_epochs_df)}, self.nbins: {self.nbins}"
@@ -717,35 +789,24 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
     #                 f.create_dataset(attribute, data=value)
     #             # ... handle other attribute types as needed ...    
 
-    def to_hdf(self, file_path, key: str, debug_print=False, enable_hdf_testing_mode:bool=False, required_zero_padding=None, leafs_include_epoch_idx:bool=False, **kwargs):
-        """ Saves the object to key in the hdf5 file specified by file_path
+    def to_hdf(self, file_path, key: str, debug_print=False, enable_hdf_testing_mode:bool=False, required_zero_padding=None, leafs_include_epoch_idx:bool=False, save_full_object: bool = True, **kwargs):
+        """ Saves the object to key in the hdf5 file specified by file_path.
+
         enable_hdf_testing_mode: bool - default False - if True, errors are not thrown for the first field that cannot be serialized, and instead all are attempted to see which ones work.
+        save_full_object: bool - default False - legacy export mode (PosteriorExporting-compatible): writes marginal_x `p_x_given_n` + grey image + common arrays.
+            When True, also writes round-trip fields (`p_x_given_n_full`, optional `spkcount`, `epoch_data_index`) so `read_hdf` can rebuild a valid `SingleEpochDecodedResult`.
 
-
-        Usage:
+        Usage (legacy / PosteriorExporting):
             import h5py
-            
-            _pfnd_obj: PfND = long_one_step_decoder_1D.pf
-            hdf5_output_path: Path = curr_active_pipeline.get_output_path().joinpath('test_data.h5')
-            with h5py.File(a_save_path, 'w') as f: ## open the path as a HDF5 file handle:
-                _pfnd_obj.to_hdf(f, key='test_pfnd')
-            
-                
-        More Error-tolerant usage:                
-            import h5py
-
-            a_decoder_name: str = 'long'
-            a_full_decoded_2D_posterior_result: SingleEpochDecodedResult = results2D.continuous_results[a_decoder_name].get_result_for_epoch(0)
-            a_save_path = Path('data/a_full_decoded_2D_posterior_result.pkl').resolve()
-            if not a_save_path.parent.exists():
-                print(f'creating "{a_save_path.parent}"...')
-                a_save_path.parent.mkdir(exist_ok=True)
-            
-            with h5py.File(a_save_path, 'w') as f: ## open the path as a HDF5 file handle:
+            with h5py.File(a_save_path, 'w') as f:
                 a_full_decoded_2D_posterior_result.to_hdf(f, 'a_full_decoded_2D_posterior_result')
-                print(f'\tsaved "{a_save_path}".')
-                
-    
+
+        Round-trip usage:
+            import h5py
+            with h5py.File(a_save_path, 'w') as f:
+                a_result.to_hdf(f, 'epoch_0', save_full_object=True)
+            restored = SingleEpochDecodedResult.read_hdf(a_save_path, key='epoch_0')
+
         """
         import h5py
         from pyphocorehelpers.plotting.media_output_helpers import img_data_to_greyscale, get_array_as_image
@@ -791,11 +852,16 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
         # Get current date and time
         current_time = datetime.now().isoformat()
 
+        # Ensure the group exists before writing datasets/attrs (create_dataset with nested paths also creates it, but attrs need an explicit group).
+        if key not in f:
+            f.create_group(key)
+
         # 'p_x_given_n':
         # epoch_id_identifier_str: str = f'{key}/p_x_given_n'
         # epoch_id_str = _subfn_get_key_str('p_x_given_n')
         
         # img_data = self.p_x_given_n.astype(float)  # .shape: (4, n_curr_epoch_time_bins) - (63, 4, 120)
+        # Legacy export: store x-marginal posterior under `p_x_given_n` for PosteriorExporting / image consumers.
         p_x_given_n = deepcopy(self.marginal_x.p_x_given_n)
 
         f.create_dataset(_subfn_get_key_str('p_x_given_n'), data=p_x_given_n.astype(float))
@@ -814,19 +880,29 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
                 # img_data = self.p_x_given_n.astype(float)  # .shape: (4, n_curr_epoch_time_bins) - (63, 4, 120)
                 f.create_dataset(_subfn_get_key_str(a_field_name), data=a_val) # TypeError: No conversion path for dtype: dtype('<U24')
                 # f.attrs['creation_date'] = current_time
+        ## END for a_field_name in dataset_type_fields...
 
         ## Custom derived:
         # 't_bin_centers':
         t_bin_centers = deepcopy(self.time_bin_container.centers)
         f.create_dataset(_subfn_get_key_str('t_bin_centers'), data=t_bin_centers)
         # f.attrs['creation_date'] = current_time
+
+        if save_full_object:
+            ## Round-trip / full-object fields (used by `read_hdf`):
+            f.create_dataset(_subfn_get_key_str('p_x_given_n_full'), data=np.asarray(self.p_x_given_n).astype(float))
+            if self.spkcount is not None:
+                f.create_dataset(_subfn_get_key_str('spkcount'), data=np.asarray(self.spkcount))
         
         ## Attributes:
         group = f[key]
         group.attrs['creation_date'] = current_time
         group.attrs['nbins'] = self.nbins
         group.attrs['n_xbins'] = self.n_xbins
+        group.attrs['save_full_object'] = bool(save_full_object)
         # group.attrs['ndim'] = self.ndim
+        if save_full_object and (self.epoch_data_index is not None):
+            group.attrs['epoch_data_index'] = int(self.epoch_data_index)
 
         epoch_info_tuple = deepcopy(self.epoch_info_tuple) # EpochTuple(Index=28, start=971.8437469999772, stop=983.9541530000279, label='28', duration=12.110406000050716, lap_id=29, lap_dir=1, score=0.36769430044232587, velocity=1.6140523749028528, intercept=1805.019565924132, speed=1.6140523749028528, wcorr=-0.9152062701244238, P_decoder=0.6562437078530542, pearsonr=-0.7228173157676305, travel=0.0324318935144031, coverage=0.19298245614035087, jump=0.0005841121495327102, sequential_correlation=16228.563177472019, monotonicity_score=16228.563177472019, laplacian_smoothness=16228.563177472019, longest_sequence_length=22, longest_sequence_length_ratio=0.4583333333333333, direction_change_bin_ratio=0.19148936170212766, congruent_dir_bins_ratio=0.574468085106383, total_congruent_direction_change=257.92556950947574, total_variation=326.1999849678664, integral_second_derivative=7423.7044320722935, stddev_of_diff=8.368982188902695)
         epoch_info_tuple_included_fields = [k for k in dir(epoch_info_tuple) if ((not k.startswith('_')) and (k not in ['index', 'count']))] # ['Index', 'P_decoder', 'congruent_dir_bins_ratio', 'count', 'coverage', 'direction_change_bin_ratio', 'duration', 'index', 'integral_second_derivative', 'intercept', 'jump', 'label', 'lap_dir', 'lap_id', 'laplacian_smoothness', 'longest_sequence_length', 'longest_sequence_length_ratio', 'monotonicity_score', 'pearsonr', 'score', 'sequential_correlation', 'speed', 'start', 'stddev_of_diff', 'stop', 'total_congruent_direction_change', 'total_variation', 'travel', 'velocity', 'wcorr']
@@ -836,18 +912,164 @@ class SingleEpochDecodedResult(HDF_SerializationMixin, AttrsBasedClassHelperMixi
             a_val = getattr(epoch_info_tuple, a_field_name)
             if (a_val is not None):
                 ## valid value
-                group.attrs[a_field_name] = a_val
+                try:
+                    group.attrs[a_field_name] = a_val
+                except TypeError:
+                    ## e.g. unicode/bool quirks — store string form
+                    group.attrs[a_field_name] = str(a_val)
+        ## END for a_field_name in epoch_info_tuple_included_fields...
 
 
     @classmethod
-    def read_hdf(cls, file_path, key: str, **kwargs) -> "PfND":
-        """ Reads the data from the key in the hdf5 file at file_path """
-        raise NotImplementedError("read_hdf not implemented")
+    def read_hdf(cls, file_path, key: str, **kwargs) -> "SingleEpochDecodedResult":
+        """ Reads a `SingleEpochDecodedResult` from the HDF5 group at `key`.
+
+        Prefer groups written with `to_hdf(..., save_full_object=True)` (has `p_x_given_n_full`).
+        Legacy groups (PosteriorExporting / `save_full_object=False`) still load, but for 2D the restored
+        `p_x_given_n` may be the x-marginal only (stored under dataset `p_x_given_n`).
+
+        Usage:
+            restored = SingleEpochDecodedResult.read_hdf(path_or_h5py_file, key='epoch_0')
+        """
+        import h5py
+        from collections import namedtuple
+
+        owns_file: bool = False
+        if isinstance(file_path, (str, Path)):
+            f = h5py.File(Path(file_path).resolve(), 'r')
+            owns_file = True
+        else:
+            ## already-open h5py.File (or File-like handle), matching `to_hdf`'s expectation
+            f = file_path
+
+        try:
+            assert key in f, f"HDF5 key '{key}' not found in file."
+            group = f[key]
+
+            def _subfn_load_dataset(name: str) -> Optional[NDArray]:
+                if name in group:
+                    return np.asarray(group[name])
+                return None
+            ## END def _subfn_load_dataset...
+
+            p_x_given_n_full = _subfn_load_dataset('p_x_given_n_full')
+            p_x_given_n_legacy = _subfn_load_dataset('p_x_given_n')
+            if p_x_given_n_full is not None:
+                p_x_given_n = p_x_given_n_full
+            else:
+                assert p_x_given_n_legacy is not None, f"Neither 'p_x_given_n_full' nor 'p_x_given_n' found under key '{key}'."
+                p_x_given_n = p_x_given_n_legacy
+
+            most_likely_positions = _subfn_load_dataset('most_likely_positions')
+            most_likely_position_indicies = _subfn_load_dataset('most_likely_position_indicies')
+            time_bin_edges = _subfn_load_dataset('time_bin_edges')
+            t_bin_centers = _subfn_load_dataset('t_bin_centers')
+            spkcount = _subfn_load_dataset('spkcount')
+
+            ## Attributes:
+            reserved_attr_names = {'creation_date', 'nbins', 'n_xbins', 'epoch_data_index', 'save_full_object'}
+            nbins_attr = group.attrs.get('nbins', None)
+            epoch_data_index = group.attrs.get('epoch_data_index', None)
+            if epoch_data_index is not None:
+                try:
+                    epoch_data_index = int(epoch_data_index)
+                except (TypeError, ValueError):
+                    epoch_data_index = None
+
+            if nbins_attr is not None:
+                nbins = int(nbins_attr)
+            elif most_likely_positions is not None:
+                nbins = int(np.shape(most_likely_positions)[0]) if np.ndim(most_likely_positions) >= 1 else 1
+            else:
+                nbins = int(np.shape(p_x_given_n)[-1])
+
+            ## Rebuild epoch_info_tuple from remaining attrs:
+            epoch_info_field_names = []
+            epoch_info_values = []
+            for attr_name in group.attrs.keys():
+                if attr_name in reserved_attr_names:
+                    continue
+                a_val = group.attrs[attr_name]
+                if isinstance(a_val, bytes):
+                    a_val = a_val.decode('utf-8')
+                if isinstance(a_val, str) and (a_val == 'None'):
+                    a_val = None
+                ## h5py may return numpy scalars — leave as-is / cast lightly
+                if isinstance(a_val, np.generic):
+                    a_val = a_val.item()
+                epoch_info_field_names.append(str(attr_name))
+                epoch_info_values.append(a_val)
+            ## END for attr_name in group.attrs.keys()...
+
+            if len(epoch_info_field_names) > 0:
+                EpochTuple = namedtuple('EpochTuple', epoch_info_field_names)
+                epoch_info_tuple = EpochTuple(*epoch_info_values)
+            else:
+                EpochTuple = namedtuple('EpochTuple', [])
+                epoch_info_tuple = EpochTuple()
+
+            ## Rebuild time_bin_container from edges / centers:
+            time_bin_container = None
+            if time_bin_edges is not None:
+                edges_arr = np.asarray(time_bin_edges)
+                centers_arr = np.asarray(t_bin_centers) if t_bin_centers is not None else None
+                if (edges_arr.ndim == 2) and (edges_arr.shape[-1] == 2):
+                    ## overlapping sliding windows stored as (n_bins, 2) [start, stop]
+                    window_start_edges = edges_arr[:, 0]
+                    window_stop_edges = edges_arr[:, 1]
+                    if centers_arr is None:
+                        centers_arr = (window_start_edges + window_stop_edges) / 2.0
+                    window_widths = window_stop_edges - window_start_edges
+                    window_width = float(np.nanmedian(window_widths)) if len(window_widths) > 0 else 0.0
+                    if (centers_arr is not None) and (len(centers_arr) > 1):
+                        hop = float(np.nanmedian(np.diff(centers_arr)))
+                    else:
+                        hop = window_width
+                    epoch_variable_extents = (float(window_start_edges[0]), float(window_stop_edges[-1]))
+                    time_bin_container = BinningContainer.from_sliding_windows(window_start_edges=window_start_edges, window_stop_edges=window_stop_edges, epoch_variable_extents=epoch_variable_extents, window_width=window_width, hop=hop)
+                else:
+                    ## contiguous histogram edges (n_bins+1,)
+                    if centers_arr is not None:
+                        time_bin_container = BinningContainer(edges=edges_arr, centers=centers_arr)
+                    else:
+                        time_bin_container = BinningContainer.init_from_edges(edges=edges_arr, edge_info=None)
+            elif t_bin_centers is not None:
+                time_bin_container = BinningContainer(centers=np.asarray(t_bin_centers))
+            else:
+                raise ValueError(f"Cannot rebuild time_bin_container: neither 'time_bin_edges' nor 't_bin_centers' found under key '{key}'.")
+
+            ## Recompute marginals when possible:
+            marginal_x = None
+            marginal_y = None
+            marginal_z = None
+            if most_likely_positions is not None:
+                marginal_x, marginal_y, marginal_z = BasePositionDecoder.perform_build_marginals(p_x_given_n=p_x_given_n, most_likely_positions=most_likely_positions, debug_print=False)
+            else:
+                ## best-effort: treat as 1D marginal container from whatever posterior we have
+                marginal_x = DynamicContainer(p_x_given_n=np.asarray(p_x_given_n), most_likely_positions_1D=None)
+                marginal_y = None
+                marginal_z = None
+
+            return cls(
+                p_x_given_n=np.asarray(p_x_given_n),
+                epoch_info_tuple=epoch_info_tuple,
+                most_likely_positions=most_likely_positions,
+                most_likely_position_indicies=most_likely_position_indicies,
+                nbins=nbins,
+                time_bin_container=time_bin_container,
+                time_bin_edges=time_bin_edges,
+                marginal_x=marginal_x,
+                marginal_y=marginal_y,
+                marginal_z=marginal_z,
+                epoch_data_index=epoch_data_index,
+                spkcount=spkcount,
+            )
+        finally:
+            if owns_file:
+                f.close()
 
 
-from typing import Literal
-# Define a type that can only be one of these specific strings
-MaskedTimeBinFillType = Literal['ignore', 'last_valid', 'nan_filled', 'dropped'] ## used in `DecodedFilterEpochsResult.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(...)` to specify how invalid bins (due to too few spikes) are treated.
+from neuropy.utils.mixins.binning_helpers import get_bin_centers # used for `pos_bin_centers`
 
 
 @custom_define(slots=False, repr=False, eq=False)
@@ -889,23 +1111,32 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
        
     """
     decoding_time_bin_size: float = serialized_attribute_field() # the time bin_size in seconds
-    slideby: Optional[float] = serialized_attribute_field(default=None) # step between sliding-window start times; None means non-overlapping bins
+    decoding_slideby: Optional[float] = serialized_field(default=None, metadata={'desc': 'slideby (sliding-window step) in seconds; None means hop equals decoding_time_bin_size (non-overlapping)'})
     filter_epochs: pd.DataFrame = serialized_field() # the filter epochs themselves
     num_filter_epochs: int = serialized_attribute_field() # depends on the number of epochs (`n_epochs`)
     most_likely_positions_list: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
     p_x_given_n_list: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
     marginal_x_list: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
     marginal_y_list: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
-    marginal_z_list: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
+    marginal_z_list: list = non_serialized_field(default=Factory(list), metadata={'shape': ('n_epochs',)})
     most_likely_position_indicies_list: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
     spkcount: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
     nbins: np.ndarray = serialized_field(metadata={'shape': ('n_epochs',)}) # an array of the number of time bins in each epoch
     time_bin_containers: list = non_serialized_field(metadata={'shape': ('n_epochs',)})
-    time_bin_edges: list = non_serialized_field(metadata={'shape': ('n_epochs',)}) # depends on the number of epochs, one per epoch
+    time_bin_edges: list = non_serialized_field(metadata={'shape': ('n_epochs',), 'desc': 'Per epoch: (n_bins+1,) contiguous histogram edges, or (n_bins, 2) [start, stop] rows for overlapping sliding windows. Prefer time_bin_containers for full binning state.'}) # depends on the number of epochs, one per epoch
     epoch_description_list: list[str] = non_serialized_field(default=Factory(list), metadata={'shape': ('n_epochs',)}) # depends on the number of epochs, one for each
     
     ## Optional Helpers
     pos_bin_edges: Optional[NDArray] = serialized_field(default=None, metadata={'desc':'the position bin edges of the decoder that was used to produce the result', 'shape': ('n_pos_bins+1', )})
+
+    @property
+    def decoding_time_bin_hop(self) -> Optional[float]:
+        """Legacy alias for decoding_slideby (sliding-window hop in seconds)."""
+        return self.decoding_slideby
+
+    @decoding_time_bin_hop.setter
+    def decoding_time_bin_hop(self, value: Optional[float]):
+        self.decoding_slideby = value
 
     @property
     def n_pos_bins(self) -> Optional[int]:
@@ -916,6 +1147,17 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
             return None
 
     @property
+    def pos_bin_centers(self) -> Optional[NDArray]:
+        """The pos_bin_centers property."""
+        if self.pos_bin_edges is None:
+            return None
+        else:
+            xbin_centers = None
+            if (self.pos_bin_edges is not None) and (len(self.pos_bin_edges) > 2):
+                xbin_centers = deepcopy(get_bin_centers(self.pos_bin_edges))
+            return xbin_centers
+
+    @property
     def active_filter_epochs(self):
         """ for compatibility """
         return deepcopy(self.filter_epochs)
@@ -923,13 +1165,29 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
 
     @property
     def time_window_centers(self) -> List[NDArray]:
-        """ for compatibility """
-        return deepcopy([self.time_bin_containers[an_epoch_idx].centers for an_epoch_idx in np.arange(self.num_filter_epochs)])
+        """ for compatibility. Returns a new list of views into each epoch's container centers (not a deepcopy of all epochs). """
+        return [a_container.centers for a_container in self.time_bin_containers]
 
     @property
     def flat_time_window_centers(self) -> NDArray:
         """ for compatibility """
         return np.hstack(self.time_window_centers) ## a flat list of time_window_centers
+
+    @property
+    def n_epochs(self) -> int:
+        return len(self.filter_epochs)
+
+
+    @property
+    def reverse_flattened_time_bin_indicies_list(self) -> List[NDArray]:
+        """A list of the time bin indices for each epoch.
+            [array([0, 1, 2, 3, 4]), array([0, 1]), array([0, 1, 2, 3, 4, 5, 6, 7]), array([ 0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10]),
+        """
+        n_flattened_tbins: int = np.sum(self.nbins)
+        flattened_time_bin_indicies = np.arange(n_flattened_tbins)
+        split_by_epoch_reverse_flattened_time_bin_indicies = split_array(flattened_time_bin_indicies, sub_element_lengths=self.nbins)
+        assert len(split_by_epoch_reverse_flattened_time_bin_indicies) == self.n_epochs
+        return split_by_epoch_reverse_flattened_time_bin_indicies
 
 
     @function_attributes(short_name=None, tags=['single-epoch', 'indexing', 'start-time'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-01-01 00:00', related_items=['self.get_result_for_epoch_at_time'])
@@ -941,9 +1199,9 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         if active_epoch_idx >= len(self.active_filter_epochs):
             raise ValueError(f"Requested epoch {active_epoch_idx}, but only {len(self.active_filter_epochs)} available.")
 
-        single_epoch_field_names = ['most_likely_positions_list', 'p_x_given_n_list', 'marginal_x_list', 'marginal_y_list', 'marginal_z_list', 'most_likely_position_indicies_list', 'nbins', 'time_bin_containers', 'time_bin_edges'] # a_decoder_decoded_epochs_result._test_find_fields_by_shape_metadata()
-        fields_to_single_epoch_fields_dict = dict(zip(['most_likely_positions_list', 'p_x_given_n_list', 'marginal_x_list', 'marginal_y_list', 'marginal_z_list', 'most_likely_position_indicies_list', 'nbins', 'time_bin_containers', 'time_bin_edges'],
-            ['most_likely_positions', 'p_x_given_n', 'marginal_x', 'marginal_y', 'marginal_z', 'most_likely_position_indicies', 'nbins', 'time_bin_container', 'time_bin_edges'])) # maps list names to single-epoch specific field names
+        single_epoch_field_names = ['most_likely_positions_list', 'p_x_given_n_list', 'marginal_x_list', 'marginal_y_list', 'marginal_z_list', 'most_likely_position_indicies_list', 'nbins', 'time_bin_containers', 'time_bin_edges', 'spkcount'] # a_decoder_decoded_epochs_result._test_find_fields_by_shape_metadata()
+        fields_to_single_epoch_fields_dict = dict(zip(['most_likely_positions_list', 'p_x_given_n_list', 'marginal_x_list', 'marginal_y_list', 'marginal_z_list', 'most_likely_position_indicies_list', 'nbins', 'time_bin_containers', 'time_bin_edges', 'spkcount'],
+            ['most_likely_positions', 'p_x_given_n', 'marginal_x', 'marginal_y', 'marginal_z', 'most_likely_position_indicies', 'nbins', 'time_bin_container', 'time_bin_edges', 'spkcount'])) # maps list names to single-epoch specific field names
         
         for field_name in single_epoch_field_names:
             if (not hasattr(self, field_name)) or (getattr(self, field_name, None) is None):
@@ -955,7 +1213,7 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
                 
             valid_attr_value = getattr(self, field_name)            
             # print(f'len(valid_attr_value): {len(valid_attr_value)}')
-            assert active_epoch_idx < len(valid_attr_value), f"for field_name: {field_name}\n\tactive_epoch_idx: {active_epoch_idx} len(valid_attr_value): {len(valid_attr_value)}"
+            assert active_epoch_idx < len(valid_attr_value), f"for field_name: {field_name}\n\tactive_epoch_idx: {active_epoch_idx} len(valid_attr_value): {len(valid_attr_value)}" # #TODO 2025-12-11 05:05: - [ ] Failing for 'marginal_z_name' field  but fixed in notebook with `decoded_epochs_result.marginal_z_list = [None for i in np.arange(decoded_epochs_result.num_filter_epochs)]`
             
         # END for field_name in single_epoch_field_names...
 
@@ -965,6 +1223,189 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         active_epoch_info_tuple = tuple(ensure_dataframe(self.active_filter_epochs).itertuples(name='EpochTuple'))[active_epoch_idx] # just dumb-indexes into the epochs array
         single_epoch_result: SingleEpochDecodedResult = SingleEpochDecodedResult(**values_dict, epoch_info_tuple=active_epoch_info_tuple, epoch_data_index=active_epoch_idx)
         return single_epoch_result
+    
+
+    @function_attributes(short_name=None, tags=['single-epoch', 'conversion', 'compatibility'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-12-23 00:00', related_items=['self.get_result_for_epoch'])
+    @classmethod
+    def init_from_single_epoch_result(cls, single_epoch_result: SingleEpochDecodedResult, decoding_time_bin_size: float, spkcount: Optional[NDArray] = None, pos_bin_edges: Optional[NDArray] = None, slideby: Optional[float] = None) -> "DecodedFilterEpochsResult":
+        """Converts a SingleEpochDecodedResult back into a DecodedFilterEpochsResult with a single epoch.
+        
+        This is the inverse operation of get_result_for_epoch(), enabling compatibility with functions
+        that only accept DecodedFilterEpochsResult.
+        
+        Args:
+            single_epoch_result: The SingleEpochDecodedResult to convert
+            decoding_time_bin_size: The time bin size in seconds used for decoding
+            spkcount: Optional spike count array. If None, will be set to [None]
+            pos_bin_edges: Optional position bin edges array
+            
+        Returns:
+            DecodedFilterEpochsResult: A DecodedFilterEpochsResult containing a single epoch
+            
+        Usage:
+            single_epoch = decoded_result.get_result_for_epoch(0)
+            multi_epoch_result = DecodedFilterEpochsResult.from_single_epoch_result(
+                single_epoch, 
+                decoding_time_bin_size=0.05,
+                spkcount=spike_counts
+            )
+        """
+        if isinstance(single_epoch_result, cls) or hasattr(single_epoch_result, 'filter_epochs'):
+            ## already a `DecodedFilterEpochsResult`, not a `SingleEpochDecodedResult`
+            return single_epoch_result
+            
+        # Convert epoch_info_tuple to DataFrame
+        epoch_info_dict = single_epoch_result.epoch_info_tuple._asdict()
+        filter_epochs_df = pd.DataFrame([epoch_info_dict])
+        
+        # Map single-epoch fields to list format
+        most_likely_positions_list = [single_epoch_result.most_likely_positions]
+        p_x_given_n_list = [single_epoch_result.p_x_given_n]
+        marginal_x_list = [single_epoch_result.marginal_x]
+        marginal_y_list = [single_epoch_result.marginal_y] if single_epoch_result.marginal_y is not None else [None]
+        marginal_z_list = [single_epoch_result.marginal_z] if single_epoch_result.marginal_z is not None else [None]
+        most_likely_position_indicies_list = [single_epoch_result.most_likely_position_indicies]
+        nbins = np.array([single_epoch_result.nbins], dtype=np.int_)
+        time_bin_containers = [single_epoch_result.time_bin_container]
+        time_bin_edges_list = [single_epoch_result.time_bin_edges]
+        
+        # Handle optional spkcount
+        # Priority: use parameter if provided, else use stored value from single_epoch_result if available, else None
+        if spkcount is not None:
+            spkcount_list = [spkcount]
+        elif hasattr(single_epoch_result, 'spkcount') and single_epoch_result.spkcount is not None:
+            spkcount_list = [single_epoch_result.spkcount]
+        else:
+            spkcount_list = [None]
+        
+        # Construct and return DecodedFilterEpochsResult
+        result = cls(
+            decoding_time_bin_size=decoding_time_bin_size,
+            decoding_slideby=slideby,
+            filter_epochs=filter_epochs_df,
+            num_filter_epochs=1,
+            most_likely_positions_list=most_likely_positions_list,
+            p_x_given_n_list=p_x_given_n_list,
+            marginal_x_list=marginal_x_list,
+            marginal_y_list=marginal_y_list,
+            marginal_z_list=marginal_z_list,
+            most_likely_position_indicies_list=most_likely_position_indicies_list,
+            spkcount=spkcount_list,
+            nbins=nbins,
+            time_bin_containers=time_bin_containers,
+            time_bin_edges=time_bin_edges_list,
+            epoch_description_list=[],
+            pos_bin_edges=pos_bin_edges
+        )
+        return result
+
+
+    @classmethod
+    def init_by_merging_multiple_epoch_results(cls, results_to_merge_list: List["DecodedFilterEpochsResult"]) -> "DecodedFilterEpochsResult":
+        """Merges several separate DecodedFilterEpochsResult objects into a single DecodedFilterEpochsResult
+
+        Returns:
+            DecodedFilterEpochsResult: A DecodedFilterEpochsResult containing a single epoch
+            
+        Usage:
+            single_epoch = decoded_result.get_result_for_epoch(0)
+            multi_epoch_result = DecodedFilterEpochsResult.from_single_epoch_result(
+                single_epoch, 
+                decoding_time_bin_size=0.05,
+                spkcount=spike_counts
+            )
+        """
+        if len(results_to_merge_list) == 0:
+            raise ValueError(f'results_to_merge_list: {results_to_merge_list} (empty).')
+        elif len(results_to_merge_list) == 1:
+            return deepcopy(results_to_merge_list[0]) ## just copy the only entry
+
+
+        merged_epochs = []
+        for src_obj_idx, a_results_to_merge_obj in enumerate(results_to_merge_list):
+            an_epochs = ensure_dataframe(a_results_to_merge_obj.filter_epochs)
+            an_epochs['src_obj_idx'] = src_obj_idx ## for all rows, identifies which source it came from for re-filtering
+            merged_epochs.append(an_epochs)
+
+        # a_decoded_inbetween_laps_epochs_result.filter_epochs
+        merged_epochs = pd.concat(merged_epochs, ignore_index=True) # .reset_index(drop=True)
+        merged_epochs['unsorted_idx'] = np.arange(len(merged_epochs)) ## the pre-sorting index
+        merged_epochs = merged_epochs.sort_values(['start', 'stop']) # Sort by columns: 'start' (ascending), 'stop' (ascending)
+        merged_epochs['post_sorted_idx'] = np.arange(len(merged_epochs)) ## the pre-sorting index
+
+        ## sort_index
+        post_merge_sort_indicies = merged_epochs['unsorted_idx'].to_numpy() ## OUTPUTS: post_merge_sort_indicies
+        ## OUTPUTS: merged_epochs, post_merge_sort_indicies
+        ## post_merge_sort_indicies: can be used to sort the dumbly concatenated values 
+
+        result_list_field_names = ['most_likely_positions_list', 'p_x_given_n_list', 'marginal_x_list', 'marginal_y_list', 'marginal_z_list', 'most_likely_position_indicies_list', 'nbins', 'time_bin_containers', 'time_bin_edges', 'spkcount'] # maps list names to single-epoch specific field names
+
+        a_results_to_merge_obj: "DecodedFilterEpochsResult" = results_to_merge_list[0] ## get the test object to merge
+
+        decoding_time_bin_sizes: List[float] = [a_results_to_merge_obj.decoding_time_bin_size for a_results_to_merge_obj in results_to_merge_list]
+        Assert.all_equal(*decoding_time_bin_sizes) ## require all have the same decoding time bin size so the time bin variables are meaningful when merged...
+        decoding_time_bin_size: float = decoding_time_bin_sizes[0]
+        decoding_slidebys_raw: List[Optional[float]] = []
+        for a_results_to_merge_obj in results_to_merge_list:
+            h = getattr(a_results_to_merge_obj, 'decoding_slideby', None)
+            if h is None:
+                h = getattr(a_results_to_merge_obj, 'decoding_time_bin_hop', None)
+            decoding_slidebys_raw.append(h)
+        effective_hops: List[float] = [(h if h is not None else decoding_time_bin_size) for h in decoding_slidebys_raw]
+        Assert.all_equal(*effective_hops)
+        out_result: "DecodedFilterEpochsResult" = cls(decoding_time_bin_size=decoding_time_bin_size, decoding_slideby=decoding_slidebys_raw[0], filter_epochs=merged_epochs, 
+            num_filter_epochs=len(merged_epochs),
+        )
+
+        for src_obj_idx, a_results_to_merge_obj in enumerate(results_to_merge_list):
+            for a_field_name in result_list_field_names:
+                a_field_value = getattr(a_results_to_merge_obj, a_field_name)
+                if len(a_field_value) > 0:
+                    # print(f'a_field_name: {a_field_name}')
+                    if not isinstance(a_field_value, list):
+                        a_field_value = a_field_value.tolist()
+
+                    extant_out_result_value = getattr(out_result, a_field_name)
+                    if extant_out_result_value is None:
+                        extant_out_result_value = []
+                        setattr(out_result, a_field_name, extant_out_result_value)
+                    else:
+                        if not isinstance(extant_out_result_value, list):
+                            ## convert to list first
+                            if isinstance(extant_out_result_value, NDArray):
+                                extant_out_result_value = extant_out_result_value.tolist() ## convert to list
+                                setattr(out_result, a_field_name, extant_out_result_value) ## convert in place to a list for continued extension
+                            else:
+                                raise TypeError(f'unknown type: {type(extant_out_result_value)}, extant_out_result_value: {extant_out_result_value}')
+
+                    # setattr(out_result, a_field_name, (getattr(out_result, a_field_name) + a_field_value))
+                    getattr(out_result, a_field_name).extend(a_field_value)
+                    # setattr(out_result, a_field_name, 
+            ## END for a_field_name in result_list_field_names...
+
+        ## END for src_obj_idx, a_results_to_merge_obj in enumerate(results_to_merge_list)...
+
+
+        NDArray_type_fields = ['nbins']
+        ## do the final sort pass using `out_result` and `post_merge_sort_indicies`:
+        ### NOTE: this must only be executed once (or else it will be mis-sorted)
+        for a_field_name in result_list_field_names:
+            extant_out_result_value = getattr(out_result, a_field_name)
+            if len(post_merge_sort_indicies) == len(extant_out_result_value):
+                extant_out_result_value = [extant_out_result_value[i] for i in post_merge_sort_indicies]
+                if a_field_name in NDArray_type_fields:
+                    extant_out_result_value = np.array(extant_out_result_value) ## convert to NDArray
+                setattr(out_result, a_field_name, extant_out_result_value)
+            else:
+                print(f'WARN: differing lengths of field "{a_field_name}" and len(post_merge_sort_indicies): {len(post_merge_sort_indicies)},  len(extant_out_result_value): {len(extant_out_result_value)}')
+            # setattr(out_result, a_field_name, getattr(out_result, a_field_name)[post_merge_sort_indicies])
+        ## END for a_field_name in result_list_field_names...
+
+        out_result.filter_epochs = out_result.filter_epochs.reset_index(drop=True) ## reset index post-hoc
+
+        return out_result
+
+
     
     @function_attributes(short_name=None, tags=['single-epoch', 'indexing', 'start-time'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-09-18 07:36', related_items=['self.get_result_for_epoch'])
     def get_result_for_epoch_at_time(self, epoch_start_time: float) -> SingleEpochDecodedResult:
@@ -983,7 +1424,7 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
     
 
     @function_attributes(short_name=None, tags=['radon-transform','decoder','line','fit','velocity','speed'], input_requires=[], output_provides=[], uses=['get_radon_transform'], used_by=[], creation_date='2024-02-13 17:25', related_items=[])
-    def compute_radon_transforms(self, pos_bin_size:float, xbin_centers: NDArray, nlines:int=8192, margin:float=8, jump_stat=None, n_jobs:int=4, enable_return_neighbors_arr=False) -> pd.DataFrame:
+    def compute_radon_transforms(self, pos_bin_size:float, xbin_centers: NDArray, nlines:int=8192, margin:float=8, jump_stat=None, n_jobs:int=4, enable_return_neighbors_arr=False, debug_print: bool=True) -> pd.DataFrame:
         """ 2023-05-25 - Computes the line of best fit (which gives the velocity) for the 1D Posteriors for each replay epoch using the Radon Transform approch.
         
         # pos_bin_size: the size of the x_bin in [cm]
@@ -1010,7 +1451,7 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         active_time_window_centers_list = [t[0] for t in self.time_window_centers] # first index
         ## compute the Radon transform to get the lines of best fit
         extra_outputs = []
-        score, velocity, intercept, *extra_outputs = get_radon_transform(active_posterior, decoding_time_bin_duration=self.decoding_time_bin_size, pos_bin_size=pos_bin_size, posteriors=None, nlines=nlines, margin=margin, jump_stat=jump_stat, n_jobs=n_jobs, enable_return_neighbors_arr=enable_return_neighbors_arr, debug_print=True,
+        score, velocity, intercept, *extra_outputs = get_radon_transform(active_posterior, decoding_time_bin_duration=self.decoding_time_bin_size, pos_bin_size=pos_bin_size, posteriors=None, nlines=nlines, margin=margin, jump_stat=jump_stat, n_jobs=n_jobs, enable_return_neighbors_arr=enable_return_neighbors_arr, debug_print=debug_print,
                                                                           x0=xbin_centers[0], t0=active_time_window_centers_list)
         epochs_linear_fit_df = pd.DataFrame({'score': score, 'velocity': velocity, 'intercept': intercept, 'speed': np.abs(velocity)})
         return epochs_linear_fit_df, extra_outputs
@@ -1063,6 +1504,11 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         self.__dict__.update(state)
         if 'pos_bin_edges' not in state:
             self.__dict__.update(pos_bin_edges=None) ## default to None (for same unpickling)
+        if 'decoding_slideby' not in self.__dict__:
+            self.decoding_slideby = self.__dict__.get('decoding_time_bin_hop', None)
+        self.__dict__.pop('decoding_time_bin_hop', None)
+        if 'marginal_z_list' not in self.__dict__ or self.__dict__.get('marginal_z_list', None) is None:
+            self.marginal_z_list = []
 
     def flatten(self):
         """ flattens the result over all epochs to produce one per time bin 
@@ -1088,7 +1534,6 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         
         # TODO 2023-04-13 -can these squished similar way?: most_likely_positions_list, most_likely_position_indicies_list 
         return n_timebins, flat_time_bin_containers, timebins_p_x_given_n # flat_time_bin_containers: seems to be an NDArray of centers or something instead of containers
-
 
     def flatten_to_masked_values(self):
         """ appends np.nan values to the beginning and end of each posterior (adding a start and end timebin as well) to allow flat plotting via matplotlib.
@@ -1158,6 +1603,257 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         return desired_total_n_timebins, updated_is_masked_bin, updated_time_bin_containers, updated_timebins_p_x_given_n
 
 
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Implement `HDF_SerializationMixin`:                                                                                                                                                                                                                                                  #
+    # ==================================================================================================================================================================================================================================================================================== #
+    def to_hdf(self, file_path, key: str, debug_print: bool = False, save_full_object: bool = True, file_mode: str = 'a', **kwargs):
+        """ Saves this multi-epoch result under `key` by writing top-level metadata plus per-epoch groups.
+
+        Layout under `key`:
+            attrs: decoding_time_bin_size, decoding_slideby (if not None), num_filter_epochs, save_full_object
+            datasets: nbins, optional pos_bin_edges, epoch_description_list
+            `{key}/filter_epochs`: column datasets reconstituting the filter_epochs DataFrame
+            `{key}/epochs/{i:0{pad}d}`: SingleEpochDecodedResult.to_hdf(..., save_full_object=...)
+
+        Usage:
+            with h5py.File(path, 'w') as f:
+                result.to_hdf(f, key='decoded_epochs', save_full_object=True)
+            # or:
+            result.to_hdf(path, key='decoded_epochs', save_full_object=True)
+            restored = DecodedFilterEpochsResult.read_hdf(path, key='decoded_epochs')
+        """
+        import h5py
+
+        owns_file: bool = False
+        if isinstance(file_path, (str, Path)):
+            f = h5py.File(Path(file_path).resolve(), file_mode)
+            owns_file = True
+        else:
+            f = file_path
+
+        try:
+            if key not in f:
+                f.create_group(key)
+            group = f[key]
+
+            num_filter_epochs: int = int(self.num_filter_epochs)
+            pad: int = max(len(str(num_filter_epochs)), 1)
+
+            group.attrs['decoding_time_bin_size'] = float(self.decoding_time_bin_size)
+            group.attrs['num_filter_epochs'] = num_filter_epochs
+            group.attrs['save_full_object'] = bool(save_full_object)
+            if self.decoding_slideby is not None:
+                group.attrs['decoding_slideby'] = float(self.decoding_slideby)
+            elif 'decoding_slideby' in group.attrs:
+                del group.attrs['decoding_slideby']
+
+            ## Datasets:
+            if 'nbins' in group:
+                del group['nbins']
+            group.create_dataset('nbins', data=np.asarray(self.nbins))
+
+            if self.pos_bin_edges is not None:
+                if 'pos_bin_edges' in group:
+                    del group['pos_bin_edges']
+                group.create_dataset('pos_bin_edges', data=np.asarray(self.pos_bin_edges))
+            elif 'pos_bin_edges' in group:
+                del group['pos_bin_edges']
+
+            epoch_description_list = list(self.epoch_description_list) if self.epoch_description_list is not None else []
+            # pad/truncate descriptions to num_filter_epochs for a stable array
+            if len(epoch_description_list) < num_filter_epochs:
+                epoch_description_list = epoch_description_list + ([''] * (num_filter_epochs - len(epoch_description_list)))
+            elif len(epoch_description_list) > num_filter_epochs:
+                epoch_description_list = epoch_description_list[:num_filter_epochs]
+            desc_arr = np.asarray(epoch_description_list, dtype=h5py.string_dtype(encoding='utf-8'))
+            if 'epoch_description_list' in group:
+                del group['epoch_description_list']
+            group.create_dataset('epoch_description_list', data=desc_arr)
+
+            ## filter_epochs DataFrame as column datasets under `{key}/filter_epochs` (h5py-only; avoids pandas+h5py same-file lock issues):
+            filter_epochs_df = ensure_dataframe(self.filter_epochs)
+            filter_epochs_key: str = f'{key}/filter_epochs'
+            if filter_epochs_key in f:
+                del f[filter_epochs_key]
+            fe_group = f.create_group(filter_epochs_key)
+            column_names = [str(c) for c in filter_epochs_df.columns]
+            fe_group.attrs['columns'] = np.asarray(column_names, dtype=h5py.string_dtype(encoding='utf-8'))
+            for col_name in column_names:
+                col_values = filter_epochs_df[col_name].to_numpy()
+                if np.issubdtype(col_values.dtype, np.number) or np.issubdtype(col_values.dtype, np.bool_):
+                    fe_group.create_dataset(col_name, data=col_values)
+                else:
+                    # strings / objects
+                    str_values = np.asarray([('' if v is None else str(v)) for v in col_values], dtype=h5py.string_dtype(encoding='utf-8'))
+                    fe_group.create_dataset(col_name, data=str_values)
+            ## END for col_name in column_names...
+
+            ## Per-epoch groups:
+            epochs_group_key: str = f'{key}/epochs'
+            if epochs_group_key in f:
+                del f[epochs_group_key]
+            f.create_group(epochs_group_key)
+
+            for i in np.arange(num_filter_epochs):
+                active_captured_single_epoch_result: SingleEpochDecodedResult = self.get_result_for_epoch(active_epoch_idx=int(i))
+                epoch_key: str = f'{epochs_group_key}/{i:0{pad}d}'
+                if debug_print:
+                    print(f'writing epoch {i} -> {epoch_key}')
+                active_captured_single_epoch_result.to_hdf(f, key=epoch_key, debug_print=debug_print, save_full_object=save_full_object, required_zero_padding=pad, **kwargs)
+            ## END for i in np.arange(num_filter_epochs)...
+        finally:
+            if owns_file:
+                f.close()
+
+
+    @classmethod
+    def read_hdf(cls, file_path, key: str, **kwargs) -> "DecodedFilterEpochsResult":
+        """ Reads a `DecodedFilterEpochsResult` from the HDF5 group at `key`.
+
+        Prefer groups written with `to_hdf(..., save_full_object=True)`.
+        Reconstructs list fields from `{key}/epochs/*` via `SingleEpochDecodedResult.read_hdf`.
+
+        Usage:
+            restored = DecodedFilterEpochsResult.read_hdf(path_or_h5py_file, key='decoded_epochs')
+        """
+        import h5py
+
+        owns_file: bool = False
+        if isinstance(file_path, (str, Path)):
+            f = h5py.File(Path(file_path).resolve(), 'r')
+            owns_file = True
+        else:
+            f = file_path
+
+        try:
+            assert key in f, f"HDF5 key '{key}' not found in file."
+            group = f[key]
+
+            decoding_time_bin_size: float = float(group.attrs['decoding_time_bin_size'])
+            num_filter_epochs_attr = group.attrs.get('num_filter_epochs', None)
+            decoding_slideby = group.attrs.get('decoding_slideby', None)
+            if decoding_slideby is not None:
+                decoding_slideby = float(decoding_slideby)
+
+            nbins = np.asarray(group['nbins']) if ('nbins' in group) else None
+            pos_bin_edges = np.asarray(group['pos_bin_edges']) if ('pos_bin_edges' in group) else None
+
+            epoch_description_list: List[str] = []
+            if 'epoch_description_list' in group:
+                raw_descs = np.asarray(group['epoch_description_list'])
+                for v in raw_descs:
+                    if isinstance(v, bytes):
+                        epoch_description_list.append(v.decode('utf-8'))
+                    else:
+                        epoch_description_list.append(str(v))
+                ## END for v in raw_descs...
+
+            ## filter_epochs (column datasets under `{key}/filter_epochs`):
+            filter_epochs_key: str = f'{key}/filter_epochs'
+            filter_epochs_df: Optional[pd.DataFrame] = None
+            if filter_epochs_key in f:
+                fe_group = f[filter_epochs_key]
+                if 'columns' in fe_group.attrs:
+                    raw_cols = np.asarray(fe_group.attrs['columns'])
+                    column_names = [(c.decode('utf-8') if isinstance(c, bytes) else str(c)) for c in raw_cols]
+                else:
+                    column_names = [name for name in fe_group.keys()]
+                col_dict = {}
+                for col_name in column_names:
+                    if col_name not in fe_group:
+                        continue
+                    col_data = np.asarray(fe_group[col_name])
+                    if col_data.dtype.kind in ('S', 'O', 'U'):
+                        col_dict[col_name] = [(v.decode('utf-8') if isinstance(v, bytes) else (None if v is None else str(v))) for v in col_data]
+                    else:
+                        col_dict[col_name] = col_data
+                ## END for col_name in column_names...
+                filter_epochs_df = pd.DataFrame(col_dict)
+
+            ## Per-epoch groups:
+            epochs_group_key: str = f'{key}/epochs'
+            assert epochs_group_key in f, f"Missing epochs group '{epochs_group_key}'."
+            epochs_group = f[epochs_group_key]
+            epoch_child_names = sorted([name for name in epochs_group.keys()], key=lambda s: int(s) if str(s).isdigit() else str(s))
+
+            most_likely_positions_list = []
+            p_x_given_n_list = []
+            marginal_x_list = []
+            marginal_y_list = []
+            marginal_z_list = []
+            most_likely_position_indicies_list = []
+            spkcount_list = []
+            time_bin_containers = []
+            time_bin_edges_list = []
+            nbins_from_epochs = []
+            epoch_info_rows = []
+
+            for epoch_name in epoch_child_names:
+                epoch_key: str = f'{epochs_group_key}/{epoch_name}'
+                single_epoch_result: SingleEpochDecodedResult = SingleEpochDecodedResult.read_hdf(f, key=epoch_key, **kwargs)
+                most_likely_positions_list.append(single_epoch_result.most_likely_positions)
+                p_x_given_n_list.append(single_epoch_result.p_x_given_n)
+                marginal_x_list.append(single_epoch_result.marginal_x)
+                marginal_y_list.append(single_epoch_result.marginal_y)
+                marginal_z_list.append(single_epoch_result.marginal_z)
+                most_likely_position_indicies_list.append(single_epoch_result.most_likely_position_indicies)
+                spkcount_list.append(single_epoch_result.spkcount)
+                time_bin_containers.append(single_epoch_result.time_bin_container)
+                time_bin_edges_list.append(single_epoch_result.time_bin_edges)
+                nbins_from_epochs.append(int(single_epoch_result.nbins))
+                if single_epoch_result.epoch_info_tuple is not None:
+                    try:
+                        epoch_info_rows.append(single_epoch_result.epoch_info_tuple._asdict())
+                    except AttributeError:
+                        epoch_info_rows.append({})
+                else:
+                    epoch_info_rows.append({})
+            ## END for epoch_name in epoch_child_names...
+
+            if nbins is None:
+                nbins = np.asarray(nbins_from_epochs, dtype=np.int_)
+            else:
+                nbins = np.asarray(nbins)
+
+            if filter_epochs_df is None:
+                if len(epoch_info_rows) > 0:
+                    filter_epochs_df = pd.DataFrame(epoch_info_rows)
+                else:
+                    filter_epochs_df = pd.DataFrame({'start': np.zeros(len(epoch_child_names)), 'stop': np.ones(len(epoch_child_names)), 'label': np.arange(len(epoch_child_names)).astype(str)})
+
+            if num_filter_epochs_attr is not None:
+                num_filter_epochs: int = int(num_filter_epochs_attr)
+            else:
+                num_filter_epochs = len(epoch_child_names)
+
+            if (epoch_description_list is None) or (len(epoch_description_list) == 0):
+                epoch_description_list = []
+
+            return cls(
+                decoding_time_bin_size=decoding_time_bin_size,
+                decoding_slideby=decoding_slideby,
+                filter_epochs=filter_epochs_df,
+                num_filter_epochs=num_filter_epochs,
+                most_likely_positions_list=most_likely_positions_list,
+                p_x_given_n_list=p_x_given_n_list,
+                marginal_x_list=marginal_x_list,
+                marginal_y_list=marginal_y_list,
+                marginal_z_list=marginal_z_list,
+                most_likely_position_indicies_list=most_likely_position_indicies_list,
+                spkcount=spkcount_list,
+                nbins=nbins,
+                time_bin_containers=time_bin_containers,
+                time_bin_edges=time_bin_edges_list,
+                epoch_description_list=epoch_description_list,
+                pos_bin_edges=pos_bin_edges,
+            )
+        finally:
+            if owns_file:
+                f.close()
+
+
+
+
     def find_data_indicies_from_epoch_times(self, epoch_times: NDArray) -> NDArray:
         subset = deepcopy(self)
         if not isinstance(subset.filter_epochs, pd.DataFrame):
@@ -1198,8 +1894,12 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         """
         subset = deepcopy(self)
         original_num_filter_epochs = subset.num_filter_epochs
-        if not isinstance(subset.filter_epochs, pd.DataFrame):
-            subset.filter_epochs = subset.filter_epochs.to_dataframe()
+        subset.filter_epochs = ensure_dataframe(subset.filter_epochs)
+
+        if 'original_epoch_idx' not in subset.filter_epochs.columns:
+            subset.filter_epochs['original_epoch_idx'] = subset.filter_epochs.index.to_numpy().astype(int) ## back up the original indicies if they haven't already been backed up. useful for later inverse mappings
+            
+        subset.filter_epochs.reset_index(drop=True, inplace=True)
 
         ## Convert to the real-deal: pure indicies
         old_fashioned_indicies = np.array([subset.filter_epochs.index.get_loc(a_loc_idx) for a_loc_idx in included_epoch_indicies])
@@ -1212,7 +1912,8 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         subset.p_x_given_n_list = [subset.p_x_given_n_list[i] for i in old_fashioned_indicies]
         subset.marginal_x_list = [subset.marginal_x_list[i] for i in old_fashioned_indicies]
         subset.marginal_y_list = [subset.marginal_y_list[i] for i in old_fashioned_indicies]
-        subset.marginal_z_list = [subset.marginal_z_list[i] for i in old_fashioned_indicies]
+        if len(subset.marginal_z_list) > 0:
+            subset.marginal_z_list = [subset.marginal_z_list[i] for i in old_fashioned_indicies]
         subset.most_likely_position_indicies_list = [subset.most_likely_position_indicies_list[i] for i in old_fashioned_indicies]
         subset.spkcount = [subset.spkcount[i] for i in old_fashioned_indicies]
         if len(old_fashioned_indicies) > 0:
@@ -1321,39 +2022,53 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         
         """
         from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DirectionalPseudo2DDecodersResult
-        
 
-        ## Make sure it is the Pseudo2D (all-directional) decoder by checking shape:
-        p_x_given_n_list = DirectionalPseudo2DDecodersResult.get_proper_p_x_given_n_list(filter_epochs_decoder_result)
-        p_x_given_n_list_second_dim_sizes = np.array([np.shape(a_p_x_given_n)[1] for a_p_x_given_n in p_x_given_n_list])
-        is_pseudo2D_decoder = np.all((p_x_given_n_list_second_dim_sizes == 4)) # only works with the Pseudo2D (all-directional) decoder with posteriors with .shape[1] == 4, corresponding to ['long_LR', 'long_RL', 'short_LR', 'short_RL']
-        
+        context_layout = DirectionalPseudo2DDecodersResult._resolve_pseudo2D_context_layout(filter_epochs_decoder_result)
+        n_contexts: int = context_layout.n_contexts
+        context_names: List[str] = list(context_layout.context_names)
+        has_direction_marginalization: bool = context_layout.direction_group_indices is not None
+        has_track_identity_marginalization: bool = context_layout.track_identity_group_indices is not None
+        is_pseudo2D_decoder: bool = (n_contexts >= 4) or has_direction_marginalization
 
         epochs_df: pd.DataFrame = ensure_dataframe(deepcopy(filter_epochs))
         
-
         if is_pseudo2D_decoder:
-            epochs_directional_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_directional_likelihoods(filter_epochs_decoder_result)
-            epochs_directional_marginals, epochs_directional_all_epoch_bins_marginal, epochs_most_likely_direction_from_decoder, epochs_is_most_likely_direction_LR_dir  = epochs_directional_marginals_tuple
-            epochs_track_identity_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_long_short_likelihoods(filter_epochs_decoder_result)
-            epochs_track_identity_marginals, epochs_track_identity_all_epoch_bins_marginal, epochs_most_likely_track_identity_from_decoder, epochs_is_most_likely_track_identity_Long = epochs_track_identity_marginals_tuple
-            epochs_non_marginalized_decoder_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_non_marginalized_decoder_likelihoods(filter_epochs_decoder_result, debug_print=False)
+            epochs_non_marginalized_decoder_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_non_marginalized_decoder_likelihoods(filter_epochs_decoder_result, context_names=context_names, debug_print=False)
             non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df = epochs_non_marginalized_decoder_marginals_tuple
+            if has_direction_marginalization:
+                epochs_directional_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_directional_likelihoods(filter_epochs_decoder_result, context_names=context_names)
+                epochs_directional_marginals, epochs_directional_all_epoch_bins_marginal, epochs_most_likely_direction_from_decoder, epochs_is_most_likely_direction_LR_dir = epochs_directional_marginals_tuple
+            else:
+                epochs_directional_marginals_tuple = (None, None, None, None)
+                epochs_directional_marginals, epochs_directional_all_epoch_bins_marginal, epochs_most_likely_direction_from_decoder, epochs_is_most_likely_direction_LR_dir = epochs_directional_marginals_tuple
+            if has_track_identity_marginalization:
+                epochs_track_identity_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_long_short_likelihoods(filter_epochs_decoder_result, context_names=context_names)
+                epochs_track_identity_marginals, epochs_track_identity_all_epoch_bins_marginal, epochs_most_likely_track_identity_from_decoder, epochs_is_most_likely_track_identity_Long = epochs_track_identity_marginals_tuple
+            else:
+                epochs_track_identity_marginals_tuple = (None, None, None, None)
+                epochs_track_identity_marginals, epochs_track_identity_all_epoch_bins_marginal, epochs_most_likely_track_identity_from_decoder, epochs_is_most_likely_track_identity_Long = epochs_track_identity_marginals_tuple
+
         else:
-            is_track_identity_only_pseudo2D_decoder: bool = np.all((p_x_given_n_list_second_dim_sizes == 2)) # only works with the Pseudo2D (all-directional) decoder with posteriors with .shape[1] == 4, corresponding to ['long_LR', 'long_RL', 'short_LR', 'short_RL']
-            assert is_track_identity_only_pseudo2D_decoder
-            raise NotImplementedError(f'2025-03-26 14:06 Not finished, do the other method instead (see git commit)')
-            # epochs_directional_marginals_tuple = (None, None)
-            # epochs_directional_marginals, epochs_directional_all_epoch_bins_marginal, epochs_most_likely_direction_from_decoder, epochs_is_most_likely_direction_LR_dir  = epochs_directional_marginals_tuple
-            # epochs_track_identity_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_long_short_likelihoods(filter_epochs_decoder_result)
-            # epochs_track_identity_marginals, epochs_track_identity_all_epoch_bins_marginal, epochs_most_likely_track_identity_from_decoder, epochs_is_most_likely_track_identity_Long = epochs_track_identity_marginals_tuple
-            # epochs_non_marginalized_decoder_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_non_marginalized_decoder_likelihoods(filter_epochs_decoder_result, debug_print=False)
-            # non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df = epochs_non_marginalized_decoder_marginals_tuple
+            is_track_identity_only_pseudo2D_decoder: bool = (n_contexts == 2) and has_track_identity_marginalization
+            assert is_track_identity_only_pseudo2D_decoder, f"Unsupported pseudo2D/context decoder layout: n_contexts={n_contexts}, context_names={context_names}"
+            epochs_directional_marginals_tuple = (None, None, None, None)
+            epochs_directional_marginals, epochs_directional_all_epoch_bins_marginal, epochs_most_likely_direction_from_decoder, epochs_is_most_likely_direction_LR_dir = epochs_directional_marginals_tuple
+            epochs_track_identity_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_long_short_likelihoods(filter_epochs_decoder_result, context_names=context_names)
+            epochs_track_identity_marginals, epochs_track_identity_all_epoch_bins_marginal, epochs_most_likely_track_identity_from_decoder, epochs_is_most_likely_track_identity_Long = epochs_track_identity_marginals_tuple
+            epochs_non_marginalized_decoder_marginals_tuple = DirectionalPseudo2DDecodersResult.determine_non_marginalized_decoder_likelihoods(filter_epochs_decoder_result, context_names=context_names, debug_print=False)
+            non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df = epochs_non_marginalized_decoder_marginals_tuple
             
 
         ## Build combined marginals df:
-        # epochs_marginals_df = pd.DataFrame(np.hstack((epochs_directional_all_epoch_bins_marginal, epochs_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-        epochs_marginals_df = pd.DataFrame(np.hstack((non_marginalized_decoder_all_epoch_bins_marginal, epochs_directional_all_epoch_bins_marginal, epochs_track_identity_all_epoch_bins_marginal)), columns=['long_LR', 'long_RL', 'short_LR', 'short_RL', 'P_LR', 'P_RL', 'P_Long', 'P_Short'])
+        epochs_marginal_parts: List[NDArray] = [non_marginalized_decoder_all_epoch_bins_marginal]
+        epochs_marginal_column_names: List[str] = list(context_names)
+        if epochs_directional_all_epoch_bins_marginal is not None:
+            epochs_marginal_parts.append(epochs_directional_all_epoch_bins_marginal)
+            epochs_marginal_column_names.extend(['P_LR', 'P_RL'])
+        if epochs_track_identity_all_epoch_bins_marginal is not None:
+            epochs_marginal_parts.append(epochs_track_identity_all_epoch_bins_marginal)
+            epochs_marginal_column_names.extend(['P_Long', 'P_Short'])
+        epochs_marginals_df = pd.DataFrame(np.hstack(epochs_marginal_parts), columns=epochs_marginal_column_names)
         epochs_marginals_df[epoch_idx_col_name] = epochs_marginals_df.index.to_numpy()
         epochs_marginals_df[epoch_start_t_col_name] = epochs_df['start'].to_numpy()
         
@@ -1537,9 +2252,9 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         return epoch_time_bin_marginals_df
     
     
-
-    @function_attributes(short_name=None, tags=['mask', 'unit-spike-counts', 'pure'], input_requires=[], output_provides=[], uses=['spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask'], used_by=[], creation_date='2025-03-04 01:32', related_items=[])
-    def mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(self, spikes_df: pd.DataFrame, min_num_spikes_per_bin_to_be_considered_active:int=1, min_num_unique_active_neurons_per_time_bin:int=3, masked_bin_fill_mode:MaskedTimeBinFillType='last_valid') -> Tuple["DecodedFilterEpochsResult", Tuple[NDArray, NDArray]]:
+    @function_attributes(short_name=None, tags=['mask', 'time-bin-mask', 'pure'], input_requires=[], output_provides=[], uses=['spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask'], used_by=[], creation_date='2026-01-08 01:32', related_items=[])
+    def mask_computed_DecodedFilterEpochsResult_by_time_bin_inclusion_masks(self, is_time_bin_active_list: List[NDArray[ND.Shape["N_TIME_BINS"], Any]], masked_bin_fill_mode:MaskedTimeBinFillType='last_valid',
+                                                                            min_num_included_time_bins_per_epoch: Optional[int]=0) -> Tuple["DecodedFilterEpochsResult", Tuple[NDArray, NDArray]]:
         """ Returns a copy of itself, masked by finding periods where there is insufficient firing to decode based on the provided paramters, copies the decoded result and returns a version with positions back-filled from the last bin that did meet the minimum firing criteria
         
         Pure: does not modify self
@@ -1565,16 +2280,17 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
 
         assert masked_bin_fill_mode in ['ignore', 'last_valid', 'nan_filled', 'dropped']
         
+
         # a_decoder = deepcopy(a_decoder)
         a_decoded_result: DecodedFilterEpochsResult = deepcopy(self) ## copy self to make the decoded result duplicate
-        
+
         num_filter_epochs: int = a_decoded_result.num_filter_epochs
         
         # time_bin_edges: NDArray = deepcopy(results1D.continuous_results['global'].time_bin_edges[0])
         # time_bin_edges_list: List[NDArray] = deepcopy(a_decoded_result.time_bin_edges)
-        # assert len(time_bin_edges_list) == num_filter_epochs
-        
-        is_time_bin_active_list = []
+        assert len(is_time_bin_active_list) == num_filter_epochs, f"len(is_time_bin_active_list): {len(is_time_bin_active_list)} != num_filter_epochs: {num_filter_epochs}"
+
+        _out_is_time_bin_active_list = []
         inactive_mask_list = []
         
         all_time_bin_indicies_list = []
@@ -1590,27 +2306,40 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
             elif len(num_spatial_dims_list) == 1:
                 # 1D
                 num_positions = num_spatial_dims_list
+            elif len(num_spatial_dims_list) == 3:
+                # 3D
+                num_positions, num_y_bins, num_z_bins = num_spatial_dims_list
             else:
-                raise NotImplementedError(f'len(num_spatial_dims_list): {len(num_spatial_dims_list)}: num_spatial_dims_list: {num_spatial_dims_list} but expected 2 or 3')
+                raise NotImplementedError(f'len(num_spatial_dims_list): {len(num_spatial_dims_list)}: num_spatial_dims_list: {num_spatial_dims_list} but expected 1, 2, or 3')
 
             a_time_bin_edges: NDArray = deepcopy(a_decoded_result.time_bin_edges[i])
-            if (len(a_time_bin_edges) != (num_time_bins+1)):
-                #@IgnoreException
-                print(f'WARN: Epoch[{i}]: len(a_time_bin_edges): {len(a_time_bin_edges)} != (num_time_bins+1): {(num_time_bins+1)}.') # continuing.
-                # raise IndexError(f'len(a_time_bin_edges): {len(a_time_bin_edges)} != (num_time_bins+1): {(num_time_bins+1)}') #@IgnoreException
-                # continue
-                break
+            a_time_bin_edges = np.asarray(a_time_bin_edges)
+            # Contiguous histogram edges are length (n_bins+1); overlapping sliding windows are shape (n_bins, 2).
+            if a_time_bin_edges.ndim == 1:
+                if (len(a_time_bin_edges) != (num_time_bins+1)):
+                    #@IgnoreException
+                    print(f'WARN: Epoch[{i}]: len(a_time_bin_edges): {len(a_time_bin_edges)} != (num_time_bins+1): {(num_time_bins+1)}.') # continuing.
+                    # raise IndexError(f'len(a_time_bin_edges): {len(a_time_bin_edges)} != (num_time_bins+1): {(num_time_bins+1)}') #@IgnoreException
+                    # continue
+                    break
+                else:
+                    assert len(a_time_bin_edges) == (num_time_bins+1)
+            elif a_time_bin_edges.ndim == 2:
+                if a_time_bin_edges.shape != (num_time_bins, 2):
+                    print(f'WARN: Epoch[{i}]: a_time_bin_edges.shape: {a_time_bin_edges.shape} != (num_time_bins, 2): {(num_time_bins, 2)}.')
+                    break
             else:
-                assert len(a_time_bin_edges) == (num_time_bins+1)
-        
-            unit_specific_time_binned_spike_counts, unique_units, (is_time_bin_active, inactive_mask, mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask(time_bin_edges=a_time_bin_edges,
-                                                                                                                                                                                    min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active,
-                                                                                                                                                                                    min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin)
+                print(f'WARN: Epoch[{i}]: unsupported a_time_bin_edges.ndim: {a_time_bin_edges.ndim}.')
+                break
+
+            is_time_bin_active = np.asarray(is_time_bin_active_list[i]).astype(bool)
+            assert len(is_time_bin_active) == num_time_bins, f"Epoch[{i}]: len(is_time_bin_active): {len(is_time_bin_active)} != num_time_bins: {num_time_bins}"
+            inactive_mask = np.logical_not(is_time_bin_active)
             
             # Make a copy of the original data before masking
             original_data = a_decoded_result.p_x_given_n_list[i].copy()
             all_time_bin_indicies = np.arange(num_time_bins, dtype=int) ## all time bins
-
+            last_valid_indices = None
 
             if masked_bin_fill_mode != 'ignore':
                 # Mask inactive time bins with NaN in all modes except ignore mode
@@ -1630,16 +2359,17 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
                         if is_time_bin_active[t]:
                             current_valid_idx = t
                         last_valid_indices[t] = current_valid_idx
+                    ## END for t in np.arange(num_time_bins)....
                     
                     ## when done, have `last_valid_indices`
                     # print(f'last_valid_indices: {last_valid_indices}')
                     a_decoded_result.p_x_given_n_list[i][..., all_time_bin_indicies] = original_data[..., last_valid_indices]
 
                     # Also fix the most_likely_position arrays using the same technique
-                    # For most_likely_position_indicies_list (shape: 2, num_time_bins)
-                    a_decoded_result.most_likely_position_indicies_list[i][:, all_time_bin_indicies] = a_decoded_result.most_likely_position_indicies_list[i][:, last_valid_indices]
+                    # For most_likely_position_indicies_list (shape: (n_dims, num_time_bins) where n_dims=2 for 2D, 3 for 3D)
+                    a_decoded_result.most_likely_position_indicies_list[i][..., all_time_bin_indicies] = a_decoded_result.most_likely_position_indicies_list[i][..., last_valid_indices]
                     
-                    # For most_likely_positions_list (shape: num_time_bins, 2)
+                    # For most_likely_positions_list (shape: (num_time_bins, n_dims) where n_dims=2 for 2D, 3 for 3D)
                     a_decoded_result.most_likely_positions_list[i][all_time_bin_indicies, ...] = a_decoded_result.most_likely_positions_list[i][last_valid_indices, ...] # Use a dimension-agnostic approach:
 
                 else:
@@ -1650,37 +2380,41 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
                 ## just drop the invalid bins by selecting via the `is_time_bin_active` (active_mask):
                 # Drop inactive time bins by selecting only active ones
                 a_decoded_result.p_x_given_n_list[i] = a_decoded_result.p_x_given_n_list[i][..., is_time_bin_active]
-                a_decoded_result.most_likely_position_indicies_list[i] = a_decoded_result.most_likely_position_indicies_list[i][:, is_time_bin_active]
-                a_decoded_result.most_likely_positions_list[i] = a_decoded_result.most_likely_positions_list[i][is_time_bin_active, :]
+                a_decoded_result.most_likely_position_indicies_list[i] = a_decoded_result.most_likely_position_indicies_list[i][..., is_time_bin_active]
+                a_decoded_result.most_likely_positions_list[i] = a_decoded_result.most_likely_positions_list[i][is_time_bin_active, ...]
 
                 a_binning_container: BinningContainer = deepcopy(a_decoded_result.time_bin_containers[i])
                 # a_binning_container.centers = a_binning_container.centers[is_time_bin_active]
                 a_sliced_centers = deepcopy(a_decoded_result.time_bin_containers[i].centers[is_time_bin_active])
                 center_info = BinningContainer.build_center_binning_info(centers=a_sliced_centers, variable_extents=a_binning_container.center_info.variable_extents)
-                
-                try:
-                    a_decoded_result.time_bin_edges[i] = get_bin_edges(a_sliced_centers) #
-                    ## make whole new container
-                    a_decoded_result.time_bin_containers[i] = BinningContainer(centers=a_sliced_centers, edges=a_decoded_result.time_bin_edges[i])
-                
-                except IndexError as e:
-                    if len(a_sliced_centers) == 0:
-                        ## no center => no edges
+                if a_binning_container.window_start_edges is not None:
+                    w0 = np.asarray(a_binning_container.window_start_edges[is_time_bin_active])
+                    w1 = np.asarray(a_binning_container.window_stop_edges[is_time_bin_active])
+                    if len(w0) == 0:
                         a_decoded_result.time_bin_edges[i] = np.array([])
-                        ## make whole new container
                         edge_info = BinningInfo(variable_extents=a_binning_container.edge_info.variable_extents, step=a_binning_container.edge_info.step, num_bins=0)
                         a_decoded_result.time_bin_containers[i] = BinningContainer(centers=a_sliced_centers, edges=a_decoded_result.time_bin_edges[i], edge_info=edge_info, center_info=center_info)
-                
                     else:
-                        assert len(a_sliced_centers) == 1, f"a_sliced_centers: {a_sliced_centers} -- len(a_sliced_centers): {len(a_sliced_centers)}"
-                        assert len(a_binning_container.center_info.variable_extents) == 2, f"a_binning_container.center_info.variable_extents: {a_binning_container.center_info.variable_extents}"
-                        a_decoded_result.time_bin_edges[i] = np.array(a_binning_container.center_info.variable_extents) ## use the extents directly
-                        ## make whole new container
+                        ww = float(w1[0] - w0[0])
+                        hop = float(a_binning_container.slideby) if a_binning_container.slideby is not None else ww
+                        a_decoded_result.time_bin_containers[i] = BinningContainer.from_sliding_windows(window_start_edges=w0, window_stop_edges=w1, epoch_variable_extents=(float(w0[0]), float(w1[-1])), window_width=ww, hop=hop)
+                        a_decoded_result.time_bin_edges[i] = np.column_stack((w0, w1))
+                else:
+                    try:
+                        a_decoded_result.time_bin_edges[i] = get_bin_edges(a_sliced_centers)
                         a_decoded_result.time_bin_containers[i] = BinningContainer(centers=a_sliced_centers, edges=a_decoded_result.time_bin_edges[i])
-                
-                    
-                except Exception as e:
-                    raise e
+                    except IndexError as e:
+                        if len(a_sliced_centers) == 0:
+                            a_decoded_result.time_bin_edges[i] = np.array([])
+                            edge_info = BinningInfo(variable_extents=a_binning_container.edge_info.variable_extents, step=a_binning_container.edge_info.step, num_bins=0)
+                            a_decoded_result.time_bin_containers[i] = BinningContainer(centers=a_sliced_centers, edges=a_decoded_result.time_bin_edges[i], edge_info=edge_info, center_info=center_info)
+                        else:
+                            assert len(a_sliced_centers) == 1, f"a_sliced_centers: {a_sliced_centers} -- len(a_sliced_centers): {len(a_sliced_centers)}"
+                            assert len(a_binning_container.center_info.variable_extents) == 2, f"a_binning_container.center_info.variable_extents: {a_binning_container.center_info.variable_extents}"
+                            a_decoded_result.time_bin_edges[i] = np.array(a_binning_container.center_info.variable_extents)
+                            a_decoded_result.time_bin_containers[i] = BinningContainer(centers=a_sliced_centers, edges=a_decoded_result.time_bin_edges[i])
+                    except Exception as e:
+                        raise
                 
 
                 # a_decoded_result.time_bin_containers[i] = a_decoded_result.time_bin_containers[i][is_time_bin_active]
@@ -1691,7 +2425,9 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
                 # a_decoded_result.nbins[i] = len(a_time_bin_edges[is_time_bin_active]) # 2025-03-20 16:46 -  IndexError: boolean index did not match indexed array along dimension 0; dimension is 239 but corresponding boolean dimension is 238 
                 a_decoded_result.nbins[i] = np.sum(is_time_bin_active) ## this should count the number of bin centers, previously (pre 2025-03-20 16:50) it was counting the number of bin edges which was logically wrong.
                 
-                a_decoded_result.spkcount[i] = a_decoded_result.spkcount[i][:, is_time_bin_active] # (80, 66) - (n_neurons, n_epoch_t_bins[i])
+                # Only update spkcount if it exists and is not None
+                if a_decoded_result.spkcount[i] is not None:
+                    a_decoded_result.spkcount[i] = a_decoded_result.spkcount[i][:, is_time_bin_active] # (80, 66) - (n_neurons, n_epoch_t_bins[i])
                 ## maybe messing up: epoch_description_list,
                 last_valid_indices = None # we don't need `last_valid_indices` in these modes
                 
@@ -1708,7 +2444,7 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
 
 
             # Add the marginal container to the list
-            curr_unit_marginal_x, curr_unit_marginal_y = BasePositionDecoder.perform_build_marginals(p_x_given_n=a_decoded_result.p_x_given_n_list[i], most_likely_positions=a_decoded_result.most_likely_positions_list[i], debug_print=False)
+            curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z = BasePositionDecoder.perform_build_marginals(p_x_given_n=a_decoded_result.p_x_given_n_list[i], most_likely_positions=a_decoded_result.most_likely_positions_list[i], debug_print=False)
             if curr_unit_marginal_x is not None:
                 a_decoded_result.marginal_x_list[i] = curr_unit_marginal_x
             if curr_unit_marginal_y is not None:
@@ -1718,14 +2454,139 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
 
 
             ## END if np.any(is_time_bin_active)
-            is_time_bin_active_list.append(is_time_bin_active)
-            inactive_mask_list.append(last_valid_indices)
+            _out_is_time_bin_active_list.append(is_time_bin_active)
+            inactive_mask_list.append(inactive_mask)
             all_time_bin_indicies_list.append(all_time_bin_indicies)
             last_valid_indices_list.append(last_valid_indices)
                     
-        #END for i in np.arange(num_filter_epochs)    
+        ## END for i in np.arange(num_filter_epochs)....
         
-        return a_decoded_result, (is_time_bin_active_list, inactive_mask_list, all_time_bin_indicies_list, last_valid_indices_list)
+        ## 2026-01-19 - After masking, update filter_epochs and num_filter_epochs when using 'dropped' mode
+        if masked_bin_fill_mode == 'dropped':
+            ## Update filter_epochs start/stop/duration based on remaining time bins for each epoch
+            a_decoded_result.filter_epochs = ensure_dataframe(a_decoded_result.filter_epochs)
+            
+            ## Update start/stop/duration columns based on remaining time_bin_containers
+            for i in np.arange(num_filter_epochs):
+                if a_decoded_result.nbins[i] > 0:
+                    remaining_edges = np.asarray(a_decoded_result.time_bin_edges[i])
+                    if remaining_edges.size == 0:
+                        continue
+                    if remaining_edges.ndim == 2 and remaining_edges.shape[1] == 2:
+                        a_decoded_result.filter_epochs.loc[i, 'start'] = float(remaining_edges[0, 0])
+                        a_decoded_result.filter_epochs.loc[i, 'stop'] = float(remaining_edges[-1, 1])
+                        a_decoded_result.filter_epochs.loc[i, 'duration'] = float(remaining_edges[-1, 1] - remaining_edges[0, 0])
+                    else:
+                        a_decoded_result.filter_epochs.loc[i, 'start'] = remaining_edges[0]
+                        a_decoded_result.filter_epochs.loc[i, 'stop'] = remaining_edges[-1]
+                        a_decoded_result.filter_epochs.loc[i, 'duration'] = remaining_edges[-1] - remaining_edges[0]
+            
+            ## END for i in np.arange(num_filter_epochs)...
+            
+            ## Identify and remove epochs with 0 remaining bins
+            if min_num_included_time_bins_per_epoch is not None:
+                epochs_with_bins_mask = np.array([a_decoded_result.nbins[i] > min_num_included_time_bins_per_epoch for i in range(num_filter_epochs)])
+                if not np.all(epochs_with_bins_mask):
+                    ## Some epochs have 0 bins - need to remove them
+                    valid_epoch_idxs = np.where(epochs_with_bins_mask)[0]
+                    
+                    ## Filter all list fields
+                    a_decoded_result.p_x_given_n_list = [a_decoded_result.p_x_given_n_list[i] for i in valid_epoch_idxs]
+                    a_decoded_result.most_likely_positions_list = [a_decoded_result.most_likely_positions_list[i] for i in valid_epoch_idxs]
+                    a_decoded_result.most_likely_position_indicies_list = [a_decoded_result.most_likely_position_indicies_list[i] for i in valid_epoch_idxs]
+                    a_decoded_result.marginal_x_list = [a_decoded_result.marginal_x_list[i] for i in valid_epoch_idxs]
+                    a_decoded_result.marginal_y_list = [a_decoded_result.marginal_y_list[i] for i in valid_epoch_idxs]
+                    if len(a_decoded_result.marginal_z_list) > 0:
+                        a_decoded_result.marginal_z_list = [a_decoded_result.marginal_z_list[i] for i in valid_epoch_idxs]
+                    
+                    if len(valid_epoch_idxs) > 0:
+                        a_decoded_result.nbins = a_decoded_result.nbins[valid_epoch_idxs]  # Keep as ndarray via index slicing # can be subset because it's an ndarray. `IndexError: arrays used as indices must be of integer (or boolean) type`: occurs because when it is empty it seems to default to float64 dtype
+                    else:    
+                        a_decoded_result.nbins = [] # empty list
+                    a_decoded_result.time_bin_containers = [a_decoded_result.time_bin_containers[i] for i in valid_epoch_idxs]
+                    a_decoded_result.time_bin_edges = [a_decoded_result.time_bin_edges[i] for i in valid_epoch_idxs]
+                    a_decoded_result.spkcount = [a_decoded_result.spkcount[i] for i in valid_epoch_idxs]
+                    if len(a_decoded_result.epoch_description_list) == num_filter_epochs:
+                        # sometimes epoch_description_list is empty and so it doesn't need to be subsetted.
+                        a_decoded_result.epoch_description_list = [a_decoded_result.epoch_description_list[i] for i in valid_epoch_idxs]
+                    
+                    ## Filter mask output lists as well
+                    _out_is_time_bin_active_list = [_out_is_time_bin_active_list[i] for i in valid_epoch_idxs]
+                    inactive_mask_list = [inactive_mask_list[i] for i in valid_epoch_idxs]
+                    all_time_bin_indicies_list = [all_time_bin_indicies_list[i] for i in valid_epoch_idxs]
+                    last_valid_indices_list = [last_valid_indices_list[i] for i in valid_epoch_idxs]
+                    
+                    ## Filter filter_epochs DataFrame
+                    a_decoded_result.filter_epochs = a_decoded_result.filter_epochs.iloc[valid_epoch_idxs].reset_index(drop=True)
+                
+                ## Update num_filter_epochs to match the new count
+                a_decoded_result.num_filter_epochs = len(a_decoded_result.filter_epochs)
+            
+        
+        return a_decoded_result, (_out_is_time_bin_active_list, inactive_mask_list, all_time_bin_indicies_list, last_valid_indices_list)
+
+
+
+    @function_attributes(short_name=None, tags=['mask', 'unit-spike-counts', 'pure'], input_requires=[], output_provides=[], uses=['self.mask_computed_DecodedFilterEpochsResult_by_time_bin_inclusion_masks', 'spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask'], used_by=[], creation_date='2025-03-04 01:32', related_items=[])
+    def mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(self, spikes_df: pd.DataFrame, min_num_spikes_per_bin_to_be_considered_active:int=1, min_num_unique_active_neurons_per_time_bin:int=3, masked_bin_fill_mode:MaskedTimeBinFillType='last_valid', included_neuron_ids: Optional[NDArray]=None) -> Tuple["DecodedFilterEpochsResult", Tuple[NDArray, NDArray]]:
+        """ Returns a copy of itself, masked by finding periods where there is insufficient firing to decode based on the provided paramters, copies the decoded result and returns a version with positions back-filled from the last bin that did meet the minimum firing criteria
+        
+        Pure: does not modify self
+        
+        a_decoded_result.p_x_given_n_list[0].shape # (59, 2, 69487)
+        a_decoded_result.most_likely_position_indicies_list[0].shape # .shape (2, 69487)
+        a_decoded_result.most_likely_positions_list[0].shape # .shape (69487, 2)
+
+        included_neuron_ids: optional neuron IDs used for the activity mask (e.g. pfND_Decoder.neuron_IDs). When None, all aclus in spikes_df are counted.
+
+
+        spikes_df: pd.DataFrame = deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
+        non_PBE_all_directional_pf1D_Decoder, pseudo2D_continuous_specific_decoded_result, continuous_decoded_results_dict, non_PBE_marginal_over_track_ID, (time_bin_containers, time_window_centers) = nonPBE_results._build_merged_joint_placefields_and_decode(spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline)))
+        maksed_pseudo2D_continuous_specific_decoded_result, mask_index_tuple = pseudo2D_continuous_specific_decoded_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline)))
+        # (is_time_bin_active_list, inactive_mask_list, all_time_bin_indicies_list, last_valid_indices_list) = mask_index_tuple
+        maksed_pseudo2D_continuous_specific_decoded_result
+                
+        #TODO 2025-03-04 10:10: - [ ] Seems like `a_decoder` is just passed-through unaltered. Could refactor into a classmethod of `DecodedFilterEpochsResult`
+        
+        #TODO 2025-03-26 05:55: - [ ] Perhaps spike requirement should be in Hz, so it's normalized by the time_bin_size instead of pure spikes. Although you can't go lower than one spike.... so it does seem discrete somewhat.
+        
+        
+        """
+        from neuropy.utils.mixins.binning_helpers import BinningContainer, BinningInfo, get_bin_edges
+
+        assert masked_bin_fill_mode in ['ignore', 'last_valid', 'nan_filled', 'dropped']
+        
+       ## must build `is_time_bin_active_list` 
+        is_time_bin_active_list = []
+
+
+        # a_decoder = deepcopy(a_decoder)
+        a_decoded_result: DecodedFilterEpochsResult = deepcopy(self) ## copy self to make the decoded result duplicate
+        
+        num_filter_epochs: int = a_decoded_result.num_filter_epochs
+        
+        for i in np.arange(num_filter_epochs):
+            *num_spatial_dims_list, num_time_bins = np.shape(a_decoded_result.p_x_given_n_list[i])
+            tc: BinningContainer = a_decoded_result.time_bin_containers[i]
+            sliding_iv = tc.get_sliding_window_intervals()
+            if sliding_iv is not None:
+                w_st, w_en = sliding_iv
+                _unused_counts, _unused_units, (is_time_bin_active, _inactive_mask, _mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask_from_window_intervals(window_start_edges=w_st, window_stop_edges=w_en, included_neuron_ids=included_neuron_ids, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin)
+            else:
+                a_time_bin_edges: NDArray = np.asarray(a_decoded_result.time_bin_edges[i])
+                if a_time_bin_edges.ndim == 2 and a_time_bin_edges.shape[0] == num_time_bins and a_time_bin_edges.shape[1] == 2:
+                    _unused_counts, _unused_units, (is_time_bin_active, _inactive_mask, _mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask_from_window_intervals(window_start_edges=a_time_bin_edges[:, 0], window_stop_edges=a_time_bin_edges[:, 1], included_neuron_ids=included_neuron_ids, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin)
+                elif a_time_bin_edges.ndim == 1 and len(a_time_bin_edges) == (num_time_bins + 1):
+                    _unused_counts, _unused_units, (is_time_bin_active, _inactive_mask, _mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask(time_bin_edges=a_time_bin_edges, included_neuron_ids=included_neuron_ids, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin)
+                else:
+                    print(f'WARN: Epoch[{i}]: cannot derive spike mask from time_bin_edges with shape {getattr(a_time_bin_edges, "shape", None)}; treating all time bins as active.')
+                    is_time_bin_active = np.ones((num_time_bins,), dtype=bool)
+            assert len(is_time_bin_active) == num_time_bins, f"Epoch[{i}]: spike mask length {len(is_time_bin_active)} != num_time_bins {num_time_bins}"
+            is_time_bin_active_list.append(is_time_bin_active)
+            
+        #END for i in np.arange(num_filter_epochs)    
+ 
+        return self.mask_computed_DecodedFilterEpochsResult_by_time_bin_inclusion_masks(is_time_bin_active_list=is_time_bin_active_list, masked_bin_fill_mode=masked_bin_fill_mode)
 
 
     @function_attributes(short_name=None, tags=['pseudo2D', 'timeline-track', '1D', 'split-to-1D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-02-26 07:23', related_items=['pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions.DirectionalDecodersContinuouslyDecodedResult.split_pseudo2D_continuous_result_to_1D_continuous_result'])
@@ -1790,15 +2651,18 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
                 output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].p_x_given_n_list = [np.squeeze(p_x_given_n[:, i, :]) for p_x_given_n in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].p_x_given_n_list] ## or could squish them here
 
                 # #TODO 2025-06-13 14:29: - [X] fix busted-up columns: ['most_likely_position_indicies_list', 'most_likely_positions'
-                output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies_list = [np.squeeze(np.argmax(p_x_given_n, axis=0)) for p_x_given_n in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].p_x_given_n_list]  # average along time dimension
-                # output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions_list = None
-                if (xbin_centers is not None) and (ybin_centers is not None):
-                    ## NOTE: I think 2D position decoding isn't implemented here.
-                    # much more efficient than the other implementation. Result is # (85844, 2)
-                    output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions_list = [np.vstack((xbin_centers[most_likely_position_indicies[0,:]], self.ybin_centers[most_likely_position_indicies[1,:]])).T for most_likely_position_indicies in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies_list]
-                elif (xbin_centers is not None):
-                    # 1D Decoder case:
-                    output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions_list = [np.squeeze(xbin_centers[most_likely_position_indicies]) for most_likely_position_indicies in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies_list]
+                _split_mlp_idx_list = []
+                for p_x_given_n in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].p_x_given_n_list:
+                    _flat = np.asarray(np.squeeze(p_x_given_n), dtype=float)
+                    if np.ndim(_flat) < 2:
+                        _flat = _flat.reshape(-1, 1)
+                    _flat_idxs, _ = BasePositionDecoder.perform_compute_most_likely_positions(_flat, original_position_data_shape=(_flat.shape[0],))
+                    _split_mlp_idx_list.append(np.squeeze(_flat_idxs))
+                ## END for p_x_given_n in ...
+                output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies_list = _split_mlp_idx_list
+                if (xbin_centers is not None):
+                    # Split-to-1D posteriors are always 1D along position; map -1 → NaN via safe lookup:
+                    output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions_list = [BasePositionDecoder.perform_lookup_most_likely_positions(most_likely_position_indicies, xbin_centers=xbin_centers, ybin_centers=None, ndim=1) for most_likely_position_indicies in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies_list]
                 else:
                     output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions_list = [[] for most_likely_position_indicies in output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies_list]
                 # #TODO 2025-06-13 14:30: - [ ] Finish recomputing marginals
@@ -1879,9 +2743,17 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
 # ==================================================================================================================== #
 from neuropy.utils.mixins.binning_helpers import GridBinDebuggableMixin, DebugBinningInfo, BinnedPositionsMixin
 
+
 # ==================================================================================================================== #
 # Stateless Decoders (New 2023-04-06)                                                                                  #
 # ==================================================================================================================== #
+
+def is_clusterless_position_decoder(decoder) -> bool:
+    """Return True when ``decoder`` is an RTC or Spyglass clusterless position decoder."""
+    from pyphoplacecellanalysis.Analysis.Decoder.rtc_clusterless_decoder import ClusterlessRTCPositionDecoder
+    from pyphoplacecellanalysis.Analysis.Decoder.spyglass_clusterless_decoder import SpyglassClusterlessDecoder
+    return ClusterlessRTCPositionDecoder.is_clusterless_decoder(decoder) or SpyglassClusterlessDecoder.is_clusterless_decoder(decoder)
+
 
 @custom_define(slots=False, eq=False)
 class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLocationRepresentingMixin, PeakLocationRepresentingMixin, NeuronUnitSlicableObjectProtocol, BinnedPositionsMixin):
@@ -1891,6 +2763,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
 
     Usage:
         from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder
+        from pyphoplacecellanalysis.Analysis.reliability import ReliabilityDecoderModifierMode
 
 
     """
@@ -1904,6 +2777,18 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
     setup_on_init:bool = non_serialized_field(default=True)
     post_load_on_init:bool = non_serialized_field(default=False)
     debug_print: bool = non_serialized_field(default=False)
+
+
+    ## Cell reliability variables:
+    should_discount_silence: bool = non_serialized_field(default=False)
+    reliability_active: Optional[np.ndarray] = non_serialized_field(default=None, is_computable=True, metadata={'shape': ('*spatial_or_n_flat', 'n_neurons')})
+    reliability_silent: Optional[np.ndarray] = non_serialized_field(default=None, is_computable=True, metadata={'shape': ('*spatial_or_n_flat', 'n_neurons')})
+
+    ## alternative functions:
+    drop_negative_contributing_terms_mode: bool = non_serialized_field(default=False)
+    reliability_modifier_mode: ReliabilityDecoderModifierMode = non_serialized_field(default=ReliabilityDecoderModifierMode.IGNORE)
+    minimum_rate_eps: float = non_serialized_field(default=0.05)
+
 
     # Properties _________________________________________________________________________________________________________ #
 
@@ -2021,38 +2906,86 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         self.neuron_IDs = None
         self.F = None
         self.P_x = None
-        
+        self.reliability_active = None
+        self.reliability_silent = None
+
         self._setup_computation_variables()
+
 
     @post_deserialize
     def post_load(self):
         """ Called after deserializing/loading saved result from disk to rebuild the needed computed variables. """
         with WrappingMessagePrinter(f'post_load() called.', begin_line_ending='... ', finished_message='all rebuilding completed.', enable_print=self.debug_print):
+            self.adding_default_values_for_missing_fields() ## fill newly-added fields (e.g. reliability_modifier_mode) on older pickles
             self._setup_computation_variables()
+            self.reliability_active = None
+            self.reliability_silent = None
+
 
     # for NeuronUnitSlicableObjectProtocol:
-    def get_by_id(self, ids, defer_compute_all:bool=False): # defer_compute_all:bool = False
+    def get_by_id(self, ids, defer_compute_all:bool=False, recompute:bool=False): # defer_compute_all:bool = False
         """Implementors return a copy of themselves with neuron_ids equal to ids
             Needs to update: neuron_sliced_decoder.pf, ... (much more)
 
         defer_compute_all: bool - should be set to False if you want to manually decode using custom epochs or something later. Otherwise it will compute for all spikes automatically.
             TODO 2023-04-06 - REMOVE this argument. it is unused. It exists just for backwards compatibility with the stateful decoder.
+
+        recompute: when True, rebuild the placefield with PfND.compute(). That reapplies pf.config.frate_thresh to the smoothed tuning curves and can return fewer neuron_IDs than ids. It does not apply rank-order minimum_inclusion_fr_Hz or qclu cuts.
         """
-        # call .get_by_id(ids) on the placefield (pf):
-        neuron_sliced_pf: PfND = self.pf.get_by_id(ids)
-        ## apply the neuron_sliced_pf to the decoder:
-        neuron_sliced_decoder = BasePositionDecoder(neuron_sliced_pf, setup_on_init=self.setup_on_init, post_load_on_init=self.post_load_on_init, debug_print=self.debug_print)
+        self.adding_default_values_for_missing_fields() ## older pickled/autoreloaded instances may lack newly-added reliability fields
+        ids_arr = np.atleast_1d(np.asarray(ids))
+        if recompute:
+            # call .get_by_id(ids) on the placefield (pf):
+            neuron_sliced_pf: PfND = self.pf.get_by_id(ids)
+            ## apply the neuron_sliced_pf to the decoder:
+            neuron_sliced_decoder = BasePositionDecoder(neuron_sliced_pf, setup_on_init=self.setup_on_init, post_load_on_init=self.post_load_on_init, debug_print=self.debug_print)
+            reliability_index = np.isin(np.asarray(self.neuron_IDs), ids_arr) if (self.neuron_IDs is not None) else None
+        else:
+            sliced_pf = deepcopy(self.pf)
+            source_ratemap_ids = np.asarray(sliced_pf.ratemap.neuron_ids)
+            missing_ids = ids_arr[~np.isin(ids_arr, source_ratemap_ids)]
+            assert len(missing_ids) == 0, f"requested neuron ids must already be in the ratemap. missing: {missing_ids}"
+            positions = np.array([int(np.flatnonzero(source_ratemap_ids == an_id)[0]) for an_id in ids_arr], dtype=int) # requested-id order, so neuron_ids equals ids
+            sliced_pf.ratemap = sliced_pf.ratemap[positions]
+            if sliced_pf._filtered_spikes_df is not None:
+                sliced_pf._filtered_spikes_df = sliced_pf._filtered_spikes_df[np.isin(sliced_pf._filtered_spikes_df.aclu, ids_arr)]
+            if sliced_pf._ratemap_spiketrains is not None:
+                sliced_pf._ratemap_spiketrains = [sliced_pf._ratemap_spiketrains[int(a_position)] for a_position in positions]
+            if sliced_pf._ratemap_spiketrains_pos is not None:
+                sliced_pf._ratemap_spiketrains_pos = [sliced_pf._ratemap_spiketrains_pos[int(a_position)] for a_position in positions]
+            neuron_sliced_decoder = BasePositionDecoder(sliced_pf, setup_on_init=True, post_load_on_init=False, debug_print=self.debug_print) # setup() rebuilds neuron_IDs and F from the sliced ratemap
+            reliability_index = None
+            if self.neuron_IDs is not None:
+                source_ids = np.asarray(self.neuron_IDs)
+                reliability_index = np.array([int(np.flatnonzero(source_ids == an_id)[0]) for an_id in ids_arr], dtype=int)
+
+        # Preserve config flags and shape-aware reliability slices when present
+        neuron_sliced_decoder.should_discount_silence = self.should_discount_silence
+        neuron_sliced_decoder.drop_negative_contributing_terms_mode = self.drop_negative_contributing_terms_mode
+        neuron_sliced_decoder.reliability_modifier_mode = self.reliability_modifier_mode
+        neuron_sliced_decoder.minimum_rate_eps = self.minimum_rate_eps
+        if (reliability_index is not None) and ((self.reliability_active is not None) or (self.reliability_silent is not None)):
+            neuron_sliced_decoder.reliability_active = self._slice_reliability_array(self.reliability_active, reliability_index)
+            neuron_sliced_decoder.reliability_silent = self._slice_reliability_array(self.reliability_silent, reliability_index)
         return neuron_sliced_decoder
     
+
     @function_attributes(short_name=None, tags=['epoch', 'slice', 'restrict'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-03-29 19:08', related_items=[])
-    def replacing_computation_epochs(self, epochs: Union[Epoch, pd.DataFrame]):
+    def replacing_computation_epochs(self, epochs: Union[Epoch, pd.DataFrame], preserve_source_neuron_IDs: bool = False):
         """Implementors return a copy of themselves with their computation epochs (contained in their placefields at `self.pf`) replaced by the provided ones. The existing epochs are unrelated and do not need to be related to the new ones.
+            preserve_source_neuron_IDs: when False (default), refilters neuron_IDs on the new epochs like an initial computation. When True, preserves the exact source neuron_IDs (membership and order).
         """
+        self.adding_default_values_for_missing_fields()
         new_epochs_obj: Epoch = Epoch(ensure_dataframe(deepcopy(epochs)).epochs.get_valid_df()).get_non_overlapping()
+        source_ids = np.asarray(self.neuron_IDs) if (preserve_source_neuron_IDs and (self.neuron_IDs is not None)) else None
         ## Restrict the PfNDs:
-        epoch_replaced_pf1D: PfND = self.pf.replacing_computation_epochs(deepcopy(new_epochs_obj))
+        epoch_replaced_pf1D: PfND = self.pf.replacing_computation_epochs(deepcopy(new_epochs_obj), preserve_source_neuron_IDs=preserve_source_neuron_IDs, _source_neuron_ids=source_ids)
         ## apply the neuron_sliced_pf to the decoder:
         updated_decoder = BasePositionDecoder(pf=epoch_replaced_pf1D, setup_on_init=self.setup_on_init, post_load_on_init=self.post_load_on_init, debug_print=self.debug_print)
+        updated_decoder.should_discount_silence = self.should_discount_silence
+        updated_decoder.drop_negative_contributing_terms_mode = self.drop_negative_contributing_terms_mode
+        updated_decoder.reliability_modifier_mode = self.reliability_modifier_mode
+        updated_decoder.minimum_rate_eps = self.minimum_rate_eps
         return updated_decoder
 
 
@@ -2114,6 +3047,51 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         new_copy_decoder.setup()
         return new_copy_decoder
 
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Reliability (optional state + shape-aware resolve; estimation lives on BayesianPlacemapPositionDecoder)                                                                               #
+    # ==================================================================================================================================================================================================================================================================================== #
+    @classmethod
+    def _slice_reliability_array(cls, arr: Optional[np.ndarray], keep: np.ndarray) -> Optional[np.ndarray]:
+        """Neuron-slice reliability arrays for per-cell ``(n_neurons,)``, flat ``(n_flat, n_neurons)``, or spatial ``(*spatial, n_neurons)``."""
+        if arr is None:
+            return None
+        arr = np.asarray(arr)
+        if arr.ndim == 1:
+            return arr[keep]
+        elif arr.ndim >= 2:
+            return arr[..., keep]
+        else:
+            raise ValueError(f'Unsupported reliability array ndim={arr.ndim}; expected 1 (n_neurons,) or >=2 (*spatial_or_flat, n_neurons).')
+
+
+    def _resolve_cell_reliability(self, cell_idx: int, active_mask: np.ndarray, n_position_bins: int) -> np.ndarray:
+        """Resolve effective reliability for one cell given active/silent firing mask.
+
+        Accepts:
+            - per-cell scalars: ``reliability_*`` shape ``(n_neurons,)``
+            - position-dependent flat: ``reliability_*`` shape ``(n_flat_position_bins, n_neurons)``
+            - position-dependent spatial: ``reliability_*`` shape ``(*original_position_data_shape, n_neurons)`` e.g. ``(nx, ny, n_neurons)``
+
+        ``active_mask`` should be shape ``(nTimeBins, 1)``. Returns an array broadcastable to ``(nTimeBins, n_position_bins)``.
+        """
+        assert (self.reliability_active is not None) and (self.reliability_silent is not None), 'reliability_active and reliability_silent must both be set before resolve.'
+        R_active = np.asarray(self.reliability_active)
+        R_silent = np.asarray(self.reliability_silent)
+        assert R_active.shape == R_silent.shape, f'reliability_active shape {R_active.shape} != reliability_silent shape {R_silent.shape}'
+
+        if R_active.ndim == 1:
+            return np.where(active_mask, R_active[cell_idx], R_silent[cell_idx])
+        elif R_active.ndim >= 2:
+            assert np.prod(R_active.shape[:-1]) == n_position_bins, f'Position-dependent reliability spatial size {np.prod(R_active.shape[:-1])} != n_position_bins ({n_position_bins}), got shape {R_active.shape}'
+            R_active_i = R_active[..., cell_idx].reshape(-1)[np.newaxis, :]
+            R_silent_i = R_silent[..., cell_idx].reshape(-1)[np.newaxis, :]
+            return np.where(active_mask, R_active_i, R_silent_i)
+        else:
+            raise ValueError(f'Unsupported reliability array ndim={R_active.ndim}; expected 1 (n_neurons,) or >=2 (*spatial_or_flat, n_neurons).')
+
+
+
     # ==================================================================================================================== #
     # Main computation functions:                                                                                          #
     # ==================================================================================================================== #
@@ -2128,7 +3106,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             BayesianPlacemapPositionDecoder.perform_decode_specific_epochs(...)
         """
         ## Equivalent:
-        # return self.perform_decode_specific_epochs(self, spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, slideby=slideby, debug_print=debug_print)
+        # return self.perform_decode_specific_epochs(self, spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=debug_print)
         pre_built_epochs_decoding_result = self.pre_build_epochs_decoding_result(spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, slideby=slideby, debug_print=debug_print)
         return self.perform_pre_built_specific_epochs_decoding(filter_epochs_decoder_result=pre_built_epochs_decoding_result, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=debug_print)
     
@@ -2155,7 +3133,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
     @function_attributes(short_name='decode', tags=['MAIN', 'decode', 'pure'], input_requires=[], output_provides=[], creation_date='2023-03-23 19:10',
         uses=['BayesianPlacemapPositionDecoder.perform_compute_most_likely_positions', 'ZhangReconstructionImplementation.neuropy_bayesian_prob'],
         used_by=['BayesianPlacemapPositionDecoder.perform_decode_specific_epochs'])
-    def decode(self, unit_specific_time_binned_spike_counts, time_bin_size:float, output_flat_versions=False, debug_print=True):
+    def decode(self, unit_specific_time_binned_spike_counts, time_bin_size:float, output_flat_versions=False, debug_print=False):
         """ decodes the neural activity from its internal placefields, returning its posterior and the predicted position 
         Does not alter the internal state of the decoder (doesn't change internal most_likely_positions or posterior, etc)
         
@@ -2197,9 +3175,11 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             if time_bin_size is None:
                 print(f'time_bin_size is None, using internal self.time_bin_size.')
                 time_bin_size = self.time_bin_size
+
+            self.adding_default_values_for_missing_fields() ## older pickled/autoreloaded instances may lack newly-added reliability fields
             
             # Single sweep decoding:
-            curr_flat_p_x_given_n = ZhangReconstructionImplementation.neuropy_bayesian_prob(time_bin_size, self.P_x, self.F, unit_specific_time_binned_spike_counts, debug_intermediates_mode=debug_intermediates_mode, use_flat_computation_mode=use_flat_computation_mode, debug_print=(debug_print or self.debug_print))
+            curr_flat_p_x_given_n = ZhangReconstructionImplementation.neuropy_bayesian_prob(time_bin_size, self.P_x, self.F, unit_specific_time_binned_spike_counts, debug_intermediates_mode=debug_intermediates_mode, use_flat_computation_mode=use_flat_computation_mode, debug_print=(debug_print or self.debug_print), reliability_modifier_mode=self.reliability_modifier_mode, drop_negative_contributing_terms_mode=self.drop_negative_contributing_terms_mode, minimum_rate_eps=self.minimum_rate_eps)
             if debug_print:
                 print(f'curr_flat_p_x_given_n.shape: {curr_flat_p_x_given_n.shape}')
             # all computed
@@ -2214,18 +3194,14 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
                 # No flat versions
                 flat_outputs_container = None
                 
-            if self.ndim > 1:
-                most_likely_positions = np.vstack((self.xbin_centers[most_likely_position_indicies[0,:]], self.ybin_centers[most_likely_position_indicies[1,:]])).T # much more efficient than the other implementation. Result is # (85844, 2)
-            else:
-                # 1D Decoder case:
-                most_likely_positions = np.squeeze(self.xbin_centers[most_likely_position_indicies[0,:]])
+            most_likely_positions = self.perform_lookup_most_likely_positions(most_likely_position_indicies, xbin_centers=self.xbin_centers, ybin_centers=self.ybin_centers, ndim=int(self.ndim))
         
             return most_likely_positions, p_x_given_n, most_likely_position_indicies, flat_outputs_container
             
     @function_attributes(short_name='hyper_perform_decode', tags=['decode', 'pure'], input_requires=['self.neuron_IDs'], output_provides=[], creation_date='2023-03-23 19:10',
         uses=['self.decode', 'BayesianPlacemapPositionDecoder.perform_build_marginals', 'epochs_spkcount'],
         used_by=[])
-    def hyper_perform_decode(self, spikes_df, decoding_time_bin_size=0.1, t_start=None, t_end=None, output_flat_versions=False, debug_print=False):
+    def hyper_perform_decode(self, spikes_df, decoding_time_bin_size=0.1, slideby: Optional[float]=None, t_start=None, t_end=None, output_flat_versions=False, debug_print=False):
         """ Fully decodes the neural activity from its internal placefields, internally calling `self.decode(...)` and then in addition building the marginals and additional outputs.
 
         Does not alter the internal state of the decoder (doesn't change internal most_likely_positions or posterior, etc)
@@ -2250,7 +3226,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         epochs_df = pd.DataFrame({'start':[t_start],'stop':[t_end],'label':['epoch']})
 
         ## final step is to time_bin (relative to the start of each epoch) the time values of remaining spikes
-        spkcount, included_neuron_ids, n_tbin_centers, time_bin_containers_list = epochs_spkcount(spikes_df, epochs=epochs_df, bin_size=decoding_time_bin_size, export_time_bins=True, included_neuron_ids=self.neuron_IDs, debug_print=debug_print)
+        spkcount, included_neuron_ids, n_tbin_centers, time_bin_containers_list = epochs_spkcount(spikes_df, epochs=epochs_df, bin_size=decoding_time_bin_size, export_time_bins=True, included_neuron_ids=self.neuron_IDs, debug_print=debug_print, slideby=slideby)
         spkcount = spkcount[0]
         n_tbin_centers = n_tbin_centers[0]
         time_bin_container = time_bin_containers_list[0] # neuropy.utils.mixins.binning_helpers.BinningContainer
@@ -2260,8 +3236,8 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         
         
         most_likely_positions, p_x_given_n, most_likely_position_indicies, flat_outputs_container = self.decode(spkcount, time_bin_size=decoding_time_bin_size, output_flat_versions=output_flat_versions, debug_print=debug_print)
-        curr_unit_marginal_x, curr_unit_marginal_y = self.perform_build_marginals(p_x_given_n, most_likely_positions, debug_print=debug_print)
-        return time_bin_container, p_x_given_n, most_likely_positions, curr_unit_marginal_x, curr_unit_marginal_y, flat_outputs_container
+        curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z = self.perform_build_marginals(p_x_given_n, most_likely_positions, debug_print=debug_print)
+        return time_bin_container, p_x_given_n, most_likely_positions, curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z, flat_outputs_container
 
 
     # ==================================================================================================================== #
@@ -2341,9 +3317,11 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             DecodedFilterEpochsResult: _description_
 
         Usage:
-            filter_epochs_decoder_result = cls._build_decode_specific_epochs_result_shell(neuron_IDs=active_decoder.neuron_IDs, spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, slideby=slideby, debug_print=debug_print)
+            filter_epochs_decoder_result = cls._build_decode_specific_epochs_result_shell(neuron_IDs=active_decoder.neuron_IDs, spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=debug_print)
 
         """
+        from neuropy.core.epoch import Epoch, EpochsAccessor, ensure_dataframe, ensure_Epoch
+
         filter_epochs_decoder_result = DynamicContainer(most_likely_positions_list=[], p_x_given_n_list=[], marginal_x_list=[], marginal_y_list=[], marginal_z_list=[], most_likely_position_indicies_list=[])
         
         if isinstance(filter_epochs, pd.DataFrame):
@@ -2351,6 +3329,10 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         else:
             filter_epochs_df = filter_epochs.to_dataframe()
             
+
+        filter_epochs_df = ensure_dataframe(filter_epochs)
+        filter_epochs = ensure_Epoch(filter_epochs)
+
         if debug_print:
             print(f'filter_epochs: {filter_epochs.n_epochs}')
         ## Get the spikes during these epochs to attempt to decode from:
@@ -2364,25 +3346,31 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             print(f'np.shape(filter_epoch_spikes_df): {np.shape(filter_epoch_spikes_df)}')
 
         ## final step is to time_bin (relative to the start of each epoch) the time values of remaining spikes
-        spkcount, included_neuron_ids, n_tbin_centers, time_bin_containers_list = epochs_spkcount(filter_epoch_spikes_df, epochs=filter_epochs, bin_size=decoding_time_bin_size, slideby=slideby, export_time_bins=True, included_neuron_ids=neuron_IDs, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=debug_print)
+        spkcount, included_neuron_ids, n_tbin_centers, time_bin_containers_list = epochs_spkcount(filter_epoch_spikes_df, epochs=filter_epochs, bin_size=decoding_time_bin_size, export_time_bins=True, included_neuron_ids=neuron_IDs, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=debug_print, slideby=slideby)
         num_filter_epochs = len(n_tbin_centers) # one for each epoch in filter_epochs
 
         # apply np.atleast_1d to all
         for i, a_n_bins in enumerate(n_tbin_centers):
-            time_bin_containers_list[i].centers = np.atleast_1d(time_bin_containers_list[i].centers)
-            time_bin_containers_list[i].edges = np.atleast_1d(time_bin_containers_list[i].edges)
-            # time_bin_containers_list[i].nbins = np.atleast_1d(time_bin_containers_list[i].edges)
+            _tc = time_bin_containers_list[i]
+            _tc.centers = np.atleast_1d(_tc.centers)
+            _tc.edges = np.atleast_1d(_tc.edges)
+            if _tc.window_start_edges is not None:
+                _tc.window_start_edges = np.atleast_1d(_tc.window_start_edges)
+            if _tc.window_stop_edges is not None:
+                _tc.window_stop_edges = np.atleast_1d(_tc.window_stop_edges)
 
             # [(a_n_bins == len(time_bin_containers_list[i].centers)) ]
         assert np.all([(a_n_bins == len(time_bin_containers_list[i].centers)) for i, a_n_bins in enumerate(n_tbin_centers)])
         # assert np.all([(a_n_bins == (len(time_bin_containers_list[i].edges)-1)) for i, a_n_bins in enumerate(nbins)]) # don't know why this wouldn't be true, but it's okay if it isn't I guess
-        assert np.all([(a_n_bins == time_bin_containers_list[i].num_bins) for i, a_n_bins in enumerate(n_tbin_centers)])
+        are_same_num_bins = np.array([(a_n_bins == time_bin_containers_list[i].num_bins) for i, a_n_bins in enumerate(n_tbin_centers)])
+        are_diff_num_bins = np.logical_not(are_same_num_bins)
+        assert np.all(are_same_num_bins), [(a_diff_n_bins_idx, n_tbin_centers[a_diff_n_bins_idx], time_bin_containers_list[a_diff_n_bins_idx].num_bins) for a_diff_n_bins_idx in np.where(are_diff_num_bins)[0]]
 
         filter_epochs_decoder_result.spkcount = spkcount
         filter_epochs_decoder_result.nbins = n_tbin_centers
         filter_epochs_decoder_result.time_bin_containers = time_bin_containers_list
         filter_epochs_decoder_result.decoding_time_bin_size = decoding_time_bin_size
-        filter_epochs_decoder_result.slideby = slideby
+        filter_epochs_decoder_result.decoding_slideby = slideby
         filter_epochs_decoder_result.filter_epochs = filter_epochs
         filter_epochs_decoder_result.num_filter_epochs = num_filter_epochs
 
@@ -2414,7 +3402,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
         """ 
         """ NOTE 2025-02-20 09:40: even when ``enable_slow_debugging_time_bin_validation==False`, this function takes forever because it prints a ton of statements. 
         ERROR: epochs_spkcount(...): epoch[559], nbins[559]: 1 - TODO 2024-08-07 19:11: Building BinningContainer for epoch with fewer than 2 edges (occurs when epoch duration is shorter than the bin size). Using the epoch.start, epoch.stop as the two edges (giving a single bin) but this might be off and cause problems, as they are the edges of the epoch but maybe not "real" edges?
-	    ERROR (cont.): even after this hack `slide_view` is not updated, so the returned spkcount is not valid and has the old (wrong, way too many) number of bins. This results in decoded posteriors/postitions/etc with way too many bins downstream. see `SOLUTION 2024-08-07 20:08: - [ ] Recompute the Invalid Quantities with the known correct number of time bins` for info.
+        ERROR (cont.): even after this hack `slide_view` is not updated, so the returned spkcount is not valid and has the old (wrong, way too many) number of bins. This results in decoded posteriors/postitions/etc with way too many bins downstream. see `SOLUTION 2024-08-07 20:08: - [ ] Recompute the Invalid Quantities with the known correct number of time bins` for info.
         
         
         Occurs with epochs_decoding_time_bin_size = 1.0, frame_divide_bin_size = 1.0
@@ -2442,7 +3430,11 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
 
         for i, curr_filter_epoch_spkcount, curr_epoch_num_time_bins, curr_filter_epoch_time_bin_container in zip(np.arange(filter_epochs_decoder_result.num_filter_epochs), filter_epochs_decoder_result.spkcount, filter_epochs_decoder_result.nbins, filter_epochs_decoder_result.time_bin_containers):
             ## New 2022-09-26 method with working time_bin_centers_list returned from epochs_spkcount
-            a_time_bin_edges = np.atleast_1d(curr_filter_epoch_time_bin_container.edges)
+            _tc = curr_filter_epoch_time_bin_container
+            if _tc.window_start_edges is not None:
+                a_time_bin_edges = np.column_stack((np.asarray(_tc.window_start_edges), np.asarray(_tc.window_stop_edges)))
+            else:
+                a_time_bin_edges = np.atleast_1d(_tc.edges)
             filter_epochs_decoder_result.time_bin_edges.append(a_time_bin_edges)
             if use_single_time_bin_per_epoch:
                 assert curr_filter_epoch_time_bin_container.num_bins == 1
@@ -2465,9 +3457,10 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             filter_epochs_decoder_result.most_likely_position_indicies_list.append(np.atleast_1d(most_likely_position_indicies))
 
             # Add the marginal container to the list
-            curr_unit_marginal_x, curr_unit_marginal_y = cls.perform_build_marginals(p_x_given_n, most_likely_positions, debug_print=debug_print)
+            curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z = cls.perform_build_marginals(p_x_given_n, most_likely_positions, debug_print=debug_print)
             filter_epochs_decoder_result.marginal_x_list.append(curr_unit_marginal_x)
             filter_epochs_decoder_result.marginal_y_list.append(curr_unit_marginal_y)
+            filter_epochs_decoder_result.marginal_z_list.append(curr_unit_marginal_z)
         ## end for
         
         ## 2024-08-07: POST-HOC VALIDATE
@@ -2500,7 +3493,11 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
                 
                 # time_bin_edges, epoch_description_list
                 if filter_epochs_decoder_result.time_bin_edges[invalid_idx] is not None:
-                    filter_epochs_decoder_result.time_bin_edges[invalid_idx] = deepcopy(filter_epochs_decoder_result.time_bin_containers[invalid_idx].edges) # filter_epochs_decoder_result.time_bin_edges[invalid_idx][good_indicies]
+                    _fix_tc = filter_epochs_decoder_result.time_bin_containers[invalid_idx]
+                    if _fix_tc.window_start_edges is not None:
+                        filter_epochs_decoder_result.time_bin_edges[invalid_idx] = np.column_stack((np.asarray(_fix_tc.window_start_edges), np.asarray(_fix_tc.window_stop_edges)))
+                    else:
+                        filter_epochs_decoder_result.time_bin_edges[invalid_idx] = deepcopy(_fix_tc.edges)
                     
                 # if filter_epochs_decoder_result.epoch_description_list[invalid_idx] is not None:
                 #     filter_epochs_decoder_result.epoch_description_list[invalid_idx] = filter_epochs_decoder_result.epoch_description_list[invalid_idx][good_indicies]
@@ -2582,6 +3579,23 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             curr_unit_marginal_x['most_likely_positions_1D'].shape # (106,)
 
             curr_unit_marginal_y: None
+            curr_unit_marginal_z: None
+
+        # For 2D Decoder:
+            p_x_given_n.shape # (x_bins, y_bins, time_bins)
+            most_likely_positions.shape # (time_bins, 2)
+
+            curr_unit_marginal_x['p_x_given_n'].shape # (x_bins, time_bins)
+            curr_unit_marginal_y['p_x_given_n'].shape # (y_bins, time_bins)
+            curr_unit_marginal_z: None
+
+        # For 3D Decoder:
+            p_x_given_n.shape # (x_bins, y_bins, z_bins, time_bins)
+            most_likely_positions.shape # (time_bins, 3)
+
+            curr_unit_marginal_x['p_x_given_n'].shape # (x_bins, time_bins)
+            curr_unit_marginal_y['p_x_given_n'].shape # (y_bins, time_bins)
+            curr_unit_marginal_z['p_x_given_n'].shape # (z_bins, time_bins)
 
         External validations:
 
@@ -2590,10 +3604,10 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
 
         """
         is_1D_decoder = (most_likely_positions.ndim < 2) # check if we're dealing with a 1D decoder, in which case there is no y-marginal (y doesn't exist)
+        is_3D_decoder = (not is_1D_decoder and most_likely_positions.shape[1] == 3) # check if we're dealing with a 3D decoder
         if debug_print:
-            print(f'perform_build_marginals(...): is_1D_decoder: {is_1D_decoder}')
-            print(f"\t{p_x_given_n = }\n\t{most_likely_positions = }")
-            print(f"\t{np.shape(p_x_given_n) = }\n\t{np.shape(most_likely_positions) = }")
+            print(f'perform_build_marginals(...): is_1D_decoder: {is_1D_decoder}, is_3D_decoder: {is_3D_decoder}')
+            print(f"\t{np.shape(p_x_given_n) = }\n\t{np.shape(most_likely_positions) = }") # shapes only — never dump full posteriors (GL batch log blowup)
 
         # p_x_given_n_shape = np.shape(p_x_given_n)
 
@@ -2606,8 +3620,47 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             # p_x_given_n should come in with shape (x_bins, time_bins)
             curr_unit_marginal_x.p_x_given_n = p_x_given_n.copy() # Result should be [x_bins, time_bins]
             curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n # / np.sum(curr_unit_marginal_x.p_x_given_n, axis=0) # should already be normalized but do it again anyway just in case (so there's a normalized distribution at each timestep)
-            # for the 1D decoder case, there are no y-positions
+            # for the 1D decoder case, there are no y-positions or z-positions
             curr_unit_marginal_y = None
+            curr_unit_marginal_z = None
+
+        elif is_3D_decoder:
+            # a 3D decoder
+            # Collapse the 3D position posterior into three separate 1D (X, Y & Z) marginal posteriors. Be sure to re-normalize each marginal after summing
+            # x-axis marginal: sum over y and z
+            curr_unit_marginal_x.p_x_given_n = np.squeeze(np.sum(p_x_given_n, axis=(1, 2))) # sum over all y and z. Result should be [x_bins x time_bins]
+            curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n / np.sum(curr_unit_marginal_x.p_x_given_n, axis=0) # sum over all positions for each time_bin (so there's a normalized distribution at each timestep)
+            ## Ensures that the marginal posterior is at least 2D:
+            if curr_unit_marginal_x.p_x_given_n.ndim == 0:
+                curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n.reshape(1, 1)
+            elif curr_unit_marginal_x.p_x_given_n.ndim == 1:
+                curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n[:, np.newaxis]
+                if debug_print:
+                    print(f'\t added dimension to curr_posterior for marginal_x: {curr_unit_marginal_x.p_x_given_n.shape}')
+
+            # y-axis marginal: sum over x and z
+            curr_unit_marginal_y = DynamicContainer(p_x_given_n=None, most_likely_positions_1D=None)
+            curr_unit_marginal_y.p_x_given_n = np.squeeze(np.sum(p_x_given_n, axis=(0, 2))) # sum over all x and z. Result should be [y_bins x time_bins]
+            curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n / np.sum(curr_unit_marginal_y.p_x_given_n, axis=0) # sum over all positions for each time_bin (so there's a normalized distribution at each timestep)
+            ## Ensures that the marginal posterior is at least 2D:
+            if curr_unit_marginal_y.p_x_given_n.ndim == 0:
+                curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n.reshape(1, 1)
+            elif curr_unit_marginal_y.p_x_given_n.ndim == 1:
+                curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n[:, np.newaxis]
+                if debug_print:
+                    print(f'\t added dimension to curr_posterior for marginal_y: {curr_unit_marginal_y.p_x_given_n.shape}')
+
+            # z-axis marginal: sum over x and y
+            curr_unit_marginal_z = DynamicContainer(p_x_given_n=None, most_likely_positions_1D=None)
+            curr_unit_marginal_z.p_x_given_n = np.squeeze(np.sum(p_x_given_n, axis=(0, 1))) # sum over all x and y. Result should be [z_bins x time_bins]
+            curr_unit_marginal_z.p_x_given_n = curr_unit_marginal_z.p_x_given_n / np.sum(curr_unit_marginal_z.p_x_given_n, axis=0) # sum over all positions for each time_bin (so there's a normalized distribution at each timestep)
+            ## Ensures that the marginal posterior is at least 2D:
+            if curr_unit_marginal_z.p_x_given_n.ndim == 0:
+                curr_unit_marginal_z.p_x_given_n = curr_unit_marginal_z.p_x_given_n.reshape(1, 1)
+            elif curr_unit_marginal_z.p_x_given_n.ndim == 1:
+                curr_unit_marginal_z.p_x_given_n = curr_unit_marginal_z.p_x_given_n[:, np.newaxis]
+                if debug_print:
+                    print(f'\t added dimension to curr_posterior for marginal_z: {curr_unit_marginal_z.p_x_given_n.shape}')
 
         else:
             # a 2D decoder
@@ -2633,8 +3686,10 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
                 curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n[:, np.newaxis]
                 if debug_print:
                     print(f'\t added dimension to curr_posterior for marginal_y: {curr_unit_marginal_y.p_x_given_n.shape}')
+            # for the 2D decoder case, there are no z-positions
+            curr_unit_marginal_z = None
                 
-        ## Add the most-likely positions to the posterior_x container:
+        ## Add the most-likely positions to the posterior containers:
         if is_1D_decoder:
             ## 1D Decoder Case, there is no y marginal (y doesn't exist)
             if debug_print:
@@ -2649,21 +3704,74 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             # # Same as np.amax(x, axis=-1)
             # np.take_along_axis(x, np.expand_dims(index_array, axis=-1), axis=-1).squeeze(axis=-1)
 
+        elif is_3D_decoder:
+            curr_unit_marginal_x.most_likely_positions_1D = most_likely_positions[:,0].T
+            curr_unit_marginal_y.most_likely_positions_1D = most_likely_positions[:,1].T
+            curr_unit_marginal_z.most_likely_positions_1D = most_likely_positions[:,2].T
 
         else:
             curr_unit_marginal_x.most_likely_positions_1D = most_likely_positions[:,0].T
             curr_unit_marginal_y.most_likely_positions_1D = most_likely_positions[:,1].T
         
-        return curr_unit_marginal_x, curr_unit_marginal_y
+        return curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z
 
     @classmethod
     def perform_compute_most_likely_positions(cls, flat_p_x_given_n, original_position_data_shape):
-        """ Computes the most likely positions at each timestep from flat_p_x_given_n and the shape of the original position data """
-        most_likely_position_flat_indicies = np.argmax(flat_p_x_given_n, axis=0)
-        most_likely_position_indicies = np.array(np.unravel_index(most_likely_position_flat_indicies, original_position_data_shape)) # convert back to an array
+        """ Computes the most likely positions at each timestep from flat_p_x_given_n and the shape of the original position data.
+
+        Undefined posterior columns (all-NaN, or non-positive finite mass) return sentinel index `-1`
+        (matching `DecodedFilterEpochsResult.mask_computed_DecodedFilterEpochsResult_by_time_bin_inclusion_masks`).
+        Partial-NaN columns replace NaNs with `-inf` before argmax so the finite peak is selected instead of index 0.
+        """
+        flat_p = np.asarray(flat_p_x_given_n, dtype=float)
+        n_time = int(np.shape(flat_p)[1]) if (np.ndim(flat_p) >= 2) else 1
+        if np.ndim(flat_p) < 2:
+            flat_p = flat_p.reshape(-1, 1)
+            n_time = 1
+        invalid_t_mask = (~np.any(np.isfinite(flat_p), axis=0)) | (np.nansum(flat_p, axis=0) <= 0.0)
+        argmax_input = np.where(np.isfinite(flat_p), flat_p, -np.inf)
+        most_likely_position_flat_indicies = np.argmax(argmax_input, axis=0).astype(int)
+        ## Unravel with safe (non-negative) placeholders on invalid columns, then restore -1 sentinels:
+        unravel_flat = most_likely_position_flat_indicies.copy()
+        unravel_flat[invalid_t_mask] = 0
+        most_likely_position_indicies = np.array(np.unravel_index(unravel_flat, original_position_data_shape)) # convert back to an array
+        most_likely_position_flat_indicies[invalid_t_mask] = -1
+        most_likely_position_indicies[:, invalid_t_mask] = -1
         # np.shape(most_likely_position_flat_indicies) # (85841,)
         # np.shape(most_likely_position_indicies) # (2, 85841)
         return most_likely_position_flat_indicies, most_likely_position_indicies
+
+
+    @classmethod
+    def perform_lookup_most_likely_positions(cls, most_likely_position_indicies: np.ndarray, xbin_centers: np.ndarray, ybin_centers: Optional[np.ndarray] = None, ndim: int = 1) -> np.ndarray:
+        """ Map integer most-likely position indices to float bin-center coordinates, converting sentinel `-1` to `np.nan`.
+
+        Clamps negative indices to `0` during array indexing (preventing `-1` wrapping to `xbin_centers[-1]`),
+        then masks `< 0` entries to `np.nan` *before* `np.squeeze` so `num_time_windows == 1` stays IndexError-safe.
+        """
+        idxs = np.asarray(most_likely_position_indicies)
+        if ndim > 1:
+            assert ybin_centers is not None, "ybin_centers is required when ndim > 1"
+            x_idxs = np.asarray(idxs[0, :], dtype=int)
+            y_idxs = np.asarray(idxs[1, :], dtype=int)
+            invalid_mask = (x_idxs < 0) | (y_idxs < 0)
+            safe_x = np.where(x_idxs < 0, 0, x_idxs)
+            safe_y = np.where(y_idxs < 0, 0, y_idxs)
+            most_likely_positions = np.vstack((np.asarray(xbin_centers, dtype=float)[safe_x], np.asarray(ybin_centers, dtype=float)[safe_y])).T.astype(float)
+            most_likely_positions[invalid_mask, :] = np.nan
+            return most_likely_positions
+        else:
+            ## 1D: idxs may be shape (1, n_t) or (n_t,)
+            if np.ndim(idxs) >= 2:
+                x_idxs = np.asarray(idxs[0, :], dtype=int)
+            else:
+                x_idxs = np.asarray(idxs, dtype=int).reshape(-1)
+            invalid_mask = (x_idxs < 0)
+            safe_x = np.where(x_idxs < 0, 0, x_idxs)
+            most_likely_positions = np.asarray(xbin_centers, dtype=float)[safe_x].astype(float)
+            most_likely_positions[invalid_mask] = np.nan
+            return np.squeeze(most_likely_positions)
+
 
     @classmethod
     def perform_compute_forward_filled_positions(cls, most_likely_positions: np.ndarray, is_non_firing_bin: np.ndarray) -> np.ndarray:
@@ -2990,8 +4098,8 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
             active_two_step_result.most_likely_positions_list[an_epoch_idx] = active_two_step_result.most_likely_positions_list[an_epoch_idx].T
 
             ## Once done, compute marginals for the two-step:
-            curr_unit_marginal_x, curr_unit_marginal_y = active_decoder.perform_build_marginals(p_x_given_n_and_x_prev, active_two_step_result.most_likely_positions_list[an_epoch_idx], debug_print=debug_print)
-            _OLD_two_step_decoder_result['marginal'] = DynamicContainer(x=curr_unit_marginal_x, y=curr_unit_marginal_y)
+            curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z = active_decoder.perform_build_marginals(p_x_given_n_and_x_prev, active_two_step_result.most_likely_positions_list[an_epoch_idx], debug_print=debug_print)
+            _OLD_two_step_decoder_result['marginal'] = DynamicContainer(x=curr_unit_marginal_x, y=curr_unit_marginal_y, z=curr_unit_marginal_z)
         ## END for i in np.arange(num_filter_epochs)...
         
 
@@ -3005,7 +4113,7 @@ class BasePositionDecoder(HDFMixin, AttrsBasedClassHelperMixin, ContinuousPeakLo
 # Bayesian Decoder                                                                                                     #
 # ==================================================================================================================== #
 @custom_define(slots=False, eq=False)
-class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingClass, BasePositionDecoder): # needs `HDFMixin, `
+class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingClass, CellIndividualReliabilityComputingMixin, BasePositionDecoder): # needs `HDFMixin, `
     """ Holds the placefields. Can be called on any spike data to compute the most likely position given the spike data.
 
     Used to try to decode everything in one go, meaning it took the parameters (like the time window) and the spikes to decode as well and did the computation internally, but the concept of a decoder is that it is a stateless object that can be called on any spike data to decode it, so this concept is depricated.
@@ -3041,6 +4149,22 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
     marginal: DynamicContainer = None
     most_likely_positions: np.ndarray = None
     revised_most_likely_positions: np.ndarray = None
+
+    ## Cell confusion / reliability estimation (optional; confusion rates write reliability_* on Base):
+    n_top_peaks: int = serialized_field(default=3)
+    slice_level_multiplier: float = serialized_field(default=0.20)
+    fn_tn_mode: str = serialized_field(default='occupancy_seconds')
+    reliability_estimation_mode: ReliabilityEstimationMode = non_serialized_field(default=ReliabilityEstimationMode.POSITION_DEPENDENT)
+    t_bin_aclus_reliability_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_neurons',)})
+    per_tbin_aclu_spike_counts_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_t_bins','n_neurons',)})
+    per_tbin_aclu_xy_spike_counts_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_spike_location_bins',)})
+    per_tbin_aclu_per_lap_xy_spike_counts_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_spike_location_bins',)})
+    aclu_tbin_confusion_lap_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_aclus_x_known_tbins',)})
+    time_bin_info_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_t_bins',)})
+    per_tbin_aclu_spike_counts_sparse: csr_matrix = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_neurons','n_t_bins',)})
+    position_aclus_reliability_df: pd.DataFrame = serialized_field(default=None, is_computable=True, metadata={'shape': ('n_visited_bins', 'n_neurons')})
+    in_field_masks: Optional[Dict[int, np.ndarray]] = non_serialized_field(default=None, is_computable=True, metadata={'shape': ('n_neurons', 'n_xbins', 'n_ybins')})
+
 
 
     # time_binning_container accessors ___________________________________________________________________________________ #
@@ -3089,14 +4213,14 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
 
     @classmethod
     def serialized_key_allowlist(cls):
-        input_keys = ['time_bin_size', 'pf', 'spikes_df', 'debug_print']
+        input_keys = ['time_bin_size', 'pf', 'spikes_df', 'debug_print', 'n_top_peaks', 'slice_level_multiplier', 'fn_tn_mode']
         # intermediate_keys = ['unit_specific_time_binned_spike_counts', 'time_window_edges', 'time_window_edges_binning_info']
         saved_result_keys = ['flat_p_x_given_n']
         return input_keys + saved_result_keys
     
     @classmethod
     def from_dict(cls, val_dict):
-        new_obj = BayesianPlacemapPositionDecoder(time_bin_size=val_dict.get('time_bin_size', 0.25), pf=val_dict.get('pf', None), spikes_df=val_dict.get('spikes_df', None), setup_on_init=val_dict.get('setup_on_init', True), post_load_on_init=val_dict.get('post_load_on_init', False), debug_print=val_dict.get('debug_print', False))
+        new_obj = cls(time_bin_size=val_dict.get('time_bin_size', 0.25), pf=val_dict.get('pf', None), spikes_df=val_dict.get('spikes_df', None), setup_on_init=val_dict.get('setup_on_init', True), post_load_on_init=val_dict.get('post_load_on_init', False), debug_print=val_dict.get('debug_print', False))
         return new_obj
 
     
@@ -3135,11 +4259,24 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
     def post_load(self):
         """ Called after deserializing/loading saved result from disk to rebuild the needed computed variables. """
         with WrappingMessagePrinter(f'post_load() called.', begin_line_ending='... ', finished_message='all rebuilding completed.', enable_print=self.debug_print):
+            self.adding_default_values_for_missing_fields() ## fill newly-added fields (e.g. reliability_modifier_mode) on older pickles
             self._setup_computation_variables()
             self._setup_time_bin_spike_counts_N_i()
             # self._setup_time_window_centers()
             self.p_x_given_n = self._reshape_output(self.flat_p_x_given_n)
             self.compute_most_likely_positions()
+            self.reliability_active = None
+            self.reliability_silent = None
+            self.in_field_masks = None
+            self.t_bin_aclus_reliability_df = None
+            self.per_tbin_aclu_spike_counts_df = None
+            self.per_tbin_aclu_xy_spike_counts_df = None
+            self.per_tbin_aclu_per_lap_xy_spike_counts_df = None
+            self.aclu_tbin_confusion_lap_df = None
+            self.time_bin_info_df = None
+            self.per_tbin_aclu_spike_counts_sparse = None
+            self.position_aclus_reliability_df = None
+
 
     def setup(self):
         # This version should override the base class version to finish the more extended setup of the new properties
@@ -3147,7 +4284,18 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
         self.neuron_IDs = None
         self.F = None
         self.P_x = None
-        
+        self.reliability_active = None
+        self.reliability_silent = None
+        self.in_field_masks = None
+        self.t_bin_aclus_reliability_df = None
+        self.per_tbin_aclu_spike_counts_df = None
+        self.per_tbin_aclu_xy_spike_counts_df = None
+        self.per_tbin_aclu_per_lap_xy_spike_counts_df = None
+        self.aclu_tbin_confusion_lap_df = None
+        self.time_bin_info_df = None
+        self.per_tbin_aclu_spike_counts_sparse = None
+        self.position_aclus_reliability_df = None
+
         self._setup_computation_variables()
         # Could pre-filter the self.spikes_df by the 
         
@@ -3163,7 +4311,10 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
         self.most_likely_position_flat_indicies = None
         self.most_likely_position_indicies = None
         self.marginal = None 
-        
+
+        self.compute_reliability_metrics()
+
+
     def debug_dump_print(self):
         """ dumps the state for debugging purposes """
         variable_names_dict = dict(summary = ['ndim', 'num_neurons', 'num_time_windows'],
@@ -3194,17 +4345,119 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
     # External Updating __________________________________________________________________________________________________ #
 
     # for NeuronUnitSlicableObjectProtocol:
-    def get_by_id(self, ids, defer_compute_all:bool=False):
-        """Implementors return a copy of themselves with neuron_ids equal to ids
-            Needs to update: neuron_sliced_decoder.pf, ... (much more)
+    def get_by_id(self, ids, defer_compute_all:bool=False, recompute:bool=False):
+        """Return a copy restricted to neuron_ids equal to ids.
 
-            defer_compute_all: bool - should be set to False if you want to manually decode using custom epochs or something later. Otherwise it will compute for all spikes automatically.
+        Filters existing model state (pf/F/P_x/IDs) instead of full setup rebuild.
+        Does not run post_load (no serialized posterior to restore).
+        If defer_compute_all is False, also runs compute_all() for full-session decode caches.
+
+        recompute: when True, rebuild the placefield with PfND.compute(). That reapplies pf.config.frate_thresh to the smoothed tuning curves and can return fewer placefield neurons than ids. Decoder neuron_IDs stay in the parent decoder's order and can be a subset of ids. It does not apply rank-order minimum_inclusion_fr_Hz or qclu cuts.
         """
-        neuron_sliced_decoder = super().get_by_id(ids, defer_compute_all=defer_compute_all)
-        ## Recompute:
+        self.adding_default_values_for_missing_fields() ## older pickled/autoreloaded instances may lack newly-added reliability fields
+        ids_arr = np.atleast_1d(np.asarray(ids))
+        source_ids = np.asarray(self.neuron_IDs)
+        missing_decoder_ids = ids_arr[~np.isin(ids_arr, source_ids)]
+        assert len(missing_decoder_ids) == 0, f"requested neuron ids must already be in neuron_IDs. missing: {missing_decoder_ids}"
+
+        if recompute:
+            neuron_sliced_pf: PfND = self.pf.get_by_id(ids_arr)
+            neuron_index = np.isin(source_ids, ids_arr)  # original neuron order
+            neuron_IDs = source_ids[neuron_index]
+        else:
+            neuron_sliced_pf = deepcopy(self.pf)
+            source_ratemap_ids = np.asarray(neuron_sliced_pf.ratemap.neuron_ids)
+            missing_ids = ids_arr[~np.isin(ids_arr, source_ratemap_ids)]
+            assert len(missing_ids) == 0, f"requested neuron ids must already be in the ratemap. missing: {missing_ids}"
+            ratemap_positions = np.array([int(np.flatnonzero(source_ratemap_ids == an_id)[0]) for an_id in ids_arr], dtype=int) # requested-id order, so neuron_ids equals ids
+            neuron_sliced_pf.ratemap = neuron_sliced_pf.ratemap[ratemap_positions]
+            if neuron_sliced_pf._filtered_spikes_df is not None:
+                neuron_sliced_pf._filtered_spikes_df = neuron_sliced_pf._filtered_spikes_df[np.isin(neuron_sliced_pf._filtered_spikes_df.aclu, ids_arr)]
+            if neuron_sliced_pf._ratemap_spiketrains is not None:
+                neuron_sliced_pf._ratemap_spiketrains = [neuron_sliced_pf._ratemap_spiketrains[int(a_position)] for a_position in ratemap_positions]
+            if neuron_sliced_pf._ratemap_spiketrains_pos is not None:
+                neuron_sliced_pf._ratemap_spiketrains_pos = [neuron_sliced_pf._ratemap_spiketrains_pos[int(a_position)] for a_position in ratemap_positions]
+            neuron_index = np.array([int(np.flatnonzero(source_ids == an_id)[0]) for an_id in ids_arr], dtype=int)
+            neuron_IDs = ids_arr
+
+        spikes_df = deepcopy(self.spikes_df)
+        if (spikes_df is not None) and ('aclu' in spikes_df.columns):
+            spikes_df = spikes_df[np.isin(spikes_df['aclu'].to_numpy(), ids_arr)].copy()
+
+        neuron_sliced_decoder = BayesianPlacemapPositionDecoder(time_bin_size=self.time_bin_size, pf=neuron_sliced_pf, spikes_df=spikes_df, setup_on_init=False, post_load_on_init=False, debug_print=self.debug_print)
+
+        neuron_sliced_decoder.neuron_IDs = neuron_IDs
+        neuron_sliced_decoder.neuron_IDXs = np.arange(len(neuron_IDs))
+        neuron_sliced_decoder.F = self.F[:, neuron_index]
+        neuron_sliced_decoder.P_x = deepcopy(self.P_x)
+
+        if self.unit_specific_time_binned_spike_counts is not None:
+            neuron_sliced_decoder.unit_specific_time_binned_spike_counts = self.unit_specific_time_binned_spike_counts[neuron_index, :]
+            neuron_sliced_decoder.total_spike_counts_per_window = np.sum(neuron_sliced_decoder.unit_specific_time_binned_spike_counts, axis=0)
+            neuron_sliced_decoder.time_binning_container = deepcopy(self.time_binning_container)
+
+        # Reuse per-cell / position-dependent reliability and in-field masks when already computed
+        neuron_sliced_decoder.should_discount_silence = self.should_discount_silence
+        neuron_sliced_decoder.drop_negative_contributing_terms_mode = self.drop_negative_contributing_terms_mode
+        neuron_sliced_decoder.reliability_modifier_mode = self.reliability_modifier_mode
+        neuron_sliced_decoder.minimum_rate_eps = self.minimum_rate_eps
+        neuron_sliced_decoder.reliability_estimation_mode = self.reliability_estimation_mode
+        neuron_sliced_decoder.n_top_peaks = self.n_top_peaks
+        neuron_sliced_decoder.slice_level_multiplier = self.slice_level_multiplier
+        neuron_sliced_decoder.fn_tn_mode = self.fn_tn_mode
+        neuron_sliced_decoder.reliability_active = self._slice_reliability_array(self.reliability_active, neuron_index)
+        neuron_sliced_decoder.reliability_silent = self._slice_reliability_array(self.reliability_silent, neuron_index)
+        id_set = set(int(x) for x in neuron_IDs)
+        if self.in_field_masks is not None:
+            neuron_sliced_decoder.in_field_masks = {int(nid): mask for nid, mask in self.in_field_masks.items() if int(nid) in id_set}
+        # Neuron-slice confusion rates so `_compute_reliability_metrics` can rebuild maps on the slice
+        if self.t_bin_aclus_reliability_df is not None:
+            neuron_sliced_decoder.t_bin_aclus_reliability_df = self.t_bin_aclus_reliability_df.reindex(neuron_IDs)
+        else:
+            neuron_sliced_decoder.t_bin_aclus_reliability_df = None
+        # Preserve visit-conditioned tables (filtered by aclu) so POSITION_DEPENDENT can rebuild without falling back to global rates × masks
+        neuron_sliced_decoder.time_bin_info_df = deepcopy(self.time_bin_info_df) if (self.time_bin_info_df is not None) else None
+        if self.per_tbin_aclu_spike_counts_df is not None:
+            pdf = self.per_tbin_aclu_spike_counts_df
+            neuron_sliced_decoder.per_tbin_aclu_spike_counts_df = pdf[np.isin(pdf['aclu'].to_numpy(), list(id_set))].copy()
+        else:
+            neuron_sliced_decoder.per_tbin_aclu_spike_counts_df = None
+        if self.per_tbin_aclu_xy_spike_counts_df is not None:
+            pdf = self.per_tbin_aclu_xy_spike_counts_df
+            neuron_sliced_decoder.per_tbin_aclu_xy_spike_counts_df = pdf[np.isin(pdf['aclu'].to_numpy(), list(id_set))].copy()
+        else:
+            neuron_sliced_decoder.per_tbin_aclu_xy_spike_counts_df = None
+        if self.per_tbin_aclu_per_lap_xy_spike_counts_df is not None:
+            pdf = self.per_tbin_aclu_per_lap_xy_spike_counts_df
+            neuron_sliced_decoder.per_tbin_aclu_per_lap_xy_spike_counts_df = pdf[np.isin(pdf['aclu'].to_numpy(), list(id_set))].copy()
+        else:
+            neuron_sliced_decoder.per_tbin_aclu_per_lap_xy_spike_counts_df = None
+        if self.aclu_tbin_confusion_lap_df is not None:
+            pdf = self.aclu_tbin_confusion_lap_df
+            neuron_sliced_decoder.aclu_tbin_confusion_lap_df = pdf[np.isin(pdf['aclu'].to_numpy(), list(id_set))].copy()
+        else:
+            neuron_sliced_decoder.aclu_tbin_confusion_lap_df = None
+        if self.position_aclus_reliability_df is not None:
+            pdf = self.position_aclus_reliability_df
+            neuron_sliced_decoder.position_aclus_reliability_df = pdf[np.isin(pdf['aclu'].to_numpy(), list(id_set))].copy()
+        else:
+            neuron_sliced_decoder.position_aclus_reliability_df = None
+        neuron_sliced_decoder.per_tbin_aclu_spike_counts_sparse = None  # sparse not needed for visit-conditioned rebuild
+
+        # Invalidate decode caches (cannot neuron-slice a posterior)
+        neuron_sliced_decoder.flat_p_x_given_n = None
+        neuron_sliced_decoder.p_x_given_n = None
+        neuron_sliced_decoder.most_likely_positions = None
+        neuron_sliced_decoder.most_likely_position_indicies = None
+        neuron_sliced_decoder.most_likely_position_flat_indicies = None
+        neuron_sliced_decoder.marginal = None
+        neuron_sliced_decoder.revised_most_likely_positions = None
+
         if not defer_compute_all:
-            neuron_sliced_decoder.compute_all() # does recompute, updating internal variables. TODO EFFICIENCY 2023-03-02 - This is overkill and I could filter the tuning_curves and etc directly, but this is easier for now. 
+            neuron_sliced_decoder.compute_all() # does recompute, updating internal variables. TODO EFFICIENCY 2023-03-02 - This is overkill and I could filter the tuning_curves and etc directly, but this is easier for now.
+
         return neuron_sliced_decoder
+
 
     def conform_to_position_bins(self, target_one_step_decoder, force_recompute=True):
         """ After the underlying placefield (self.pf)'s position bins are changed by calling pf.conform_to_position_bins(...) externally, the computations for the decoder will be messed up (and out of sync).
@@ -3325,7 +4578,12 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
         return np.reshape(output, (self.flat_position_size, self.num_time_windows)) # Trying to flatten the position coordinates into a single flat dimension
     
     
-    
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Cell Reliability Computations                                                                                                                                                                                                                                                        #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+
+
     # ==================================================================================================================== #
     # Main computation functions:                                                                                          #
     # ==================================================================================================================== #
@@ -3350,7 +4608,20 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
             ## Single sweep decoding:
 
             ## 2022-09-23 - Epochs-style encoding (that works):
-            self.time_binning_container, self.p_x_given_n, self.most_likely_positions, curr_unit_marginal_x, curr_unit_marginal_y, flat_outputs_container = self.hyper_perform_decode(self.spikes_df, decoding_time_bin_size=self.time_bin_size, output_flat_versions=True, debug_print=(debug_print or self.debug_print)) ## this is where it's getting messed up
+            self.time_binning_container, self.p_x_given_n, self.most_likely_positions, curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z, flat_outputs_container = self.hyper_perform_decode(self.spikes_df, decoding_time_bin_size=self.time_bin_size, output_flat_versions=True, debug_print=(debug_print or self.debug_print)) ## this is where it's getting messed up
+            n_decode_time_bins: int = int(self.most_likely_positions.shape[0])
+            # Keep spike-count windows aligned with decode bins (hyper_perform_decode may drop a trailing partial bin).
+            if (self.total_spike_counts_per_window is not None) and (len(self.total_spike_counts_per_window) != n_decode_time_bins):
+                if len(self.total_spike_counts_per_window) == (n_decode_time_bins + 1):
+                    self.total_spike_counts_per_window = self.total_spike_counts_per_window[:n_decode_time_bins]
+                    if self.unit_specific_time_binned_spike_counts is not None:
+                        self.unit_specific_time_binned_spike_counts = self.unit_specific_time_binned_spike_counts[:, :n_decode_time_bins]
+                else:
+                    self._setup_time_bin_spike_counts_N_i(debug_print=False)
+                    if (self.total_spike_counts_per_window is not None) and (len(self.total_spike_counts_per_window) > n_decode_time_bins):
+                        self.total_spike_counts_per_window = self.total_spike_counts_per_window[:n_decode_time_bins]
+                        if self.unit_specific_time_binned_spike_counts is not None:
+                            self.unit_specific_time_binned_spike_counts = self.unit_specific_time_binned_spike_counts[:, :n_decode_time_bins]
             if should_use_safe_time_binning:
                 num_extra_bins_in_old: int = original_time_bin_container.num_bins - self.time_binning_container.num_bins
                 # np.isin(original_time_bin_container.centers, self.time_binning_container.centers)
@@ -3375,6 +4646,7 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
             ## set flat properties for compatibility (I guess)
             self.flat_p_x_given_n = flat_outputs_container.flat_p_x_given_n
             self.most_likely_position_flat_indicies = flat_outputs_container.most_likely_position_flat_indicies
+
 
     def compute_most_likely_positions(self):
         """ Computes the most likely positions at each timestep from self.flat_p_x_given_n """        
@@ -3419,19 +4691,27 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
         # is_non_firing_bin = self.is_non_firing_time_bin
         # assert (len(self.is_non_firing_time_bin) == self.num_time_windows), f"len(self.is_non_firing_time_bin): {len(self.is_non_firing_time_bin)}, self.num_time_windows: {self.num_time_windows}" # 2025-01-13 17:43 Added constraint because this is supposed to be correct
         
-        should_use_safe_time_binning: bool = False
-        if should_use_safe_time_binning:
-            if (len(self.is_non_firing_time_bin) != self.num_time_windows):
-                ## time windows aren't correct after computing for some reason, call `self._setup_time_bin_spike_counts_N_i()` to recompute them
-                print(f'WARN: f"len(self.is_non_firing_time_bin): {len(self.is_non_firing_time_bin)}, self.num_time_windows: {self.num_time_windows}", trying to recompute them....')
-                self._setup_time_bin_spike_counts_N_i(debug_print=False) # updates: self.time_binning_container, self.unit_specific_time_binned_spike_counts, self.total_spike_counts_per_window        
+        # hyper_perform_decode often yields one fewer time bin than setup binning (drops a partial trailing bin).
+        # Align non-firing masks to most_likely_positions so indexing cannot go out of bounds.
+        n_decode_time_bins: int = int(self.most_likely_positions.shape[0])
+        if self.total_spike_counts_per_window is None:
+            self._setup_time_bin_spike_counts_N_i(debug_print=False)
+        is_non_firing = np.asarray(self.is_non_firing_time_bin).reshape(-1)
+        if len(is_non_firing) != n_decode_time_bins:
+            if abs(len(is_non_firing) - n_decode_time_bins) > 1:
+                self._setup_time_bin_spike_counts_N_i(debug_print=False)
+                is_non_firing = np.asarray(self.is_non_firing_time_bin).reshape(-1)
+            if len(is_non_firing) > n_decode_time_bins:
+                is_non_firing = is_non_firing[:n_decode_time_bins]
+                if self.unit_specific_time_binned_spike_counts is not None and self.unit_specific_time_binned_spike_counts.shape[1] > n_decode_time_bins:
+                    self.unit_specific_time_binned_spike_counts = self.unit_specific_time_binned_spike_counts[:, :n_decode_time_bins]
+                if self.total_spike_counts_per_window is not None and len(self.total_spike_counts_per_window) > n_decode_time_bins:
+                    self.total_spike_counts_per_window = self.total_spike_counts_per_window[:n_decode_time_bins]
+            elif len(is_non_firing) < n_decode_time_bins:
+                is_non_firing = np.pad(is_non_firing, (0, n_decode_time_bins - len(is_non_firing)), constant_values=True)
 
-            assert (len(self.is_non_firing_time_bin) == self.num_time_windows), f"len(self.is_non_firing_time_bin): {len(self.is_non_firing_time_bin)}, self.num_time_windows: {self.num_time_windows}" # 2025-01-13 17:43 Added constraint because this is supposed to be correct        
-        else:
-            print(f'WARN: not using safe time binning!')
-
-
-        is_non_firing_bin = np.where(self.is_non_firing_time_bin)[0] # TEMP: do this to get around the indexing issue. TODO: IndexError: boolean index did not match indexed array along dimension 0; dimension is 11880 but corresponding boolean dimension is 11881
+        is_non_firing_bin = np.flatnonzero(is_non_firing)
+        is_non_firing_bin = is_non_firing_bin[is_non_firing_bin < n_decode_time_bins]
         self.revised_most_likely_positions = self.perform_compute_forward_filled_positions(self.most_likely_positions, is_non_firing_bin=is_non_firing_bin)
         
         if self.marginal is not None:
@@ -3442,6 +4722,9 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
             if self.marginal.y is not None:
                 # self.marginal.y.revised_most_likely_positions_1D = self.perform_compute_forward_filled_positions(self.marginal.y.most_likely_positions_1D, is_non_firing_bin=is_non_firing_bin)
                 self.marginal.y.revised_most_likely_positions_1D =  _revised_marginals[1].most_likely_positions_1D.copy()
+            if getattr(self.marginal, 'z', None) is not None:
+                # self.marginal.z.revised_most_likely_positions_1D = self.perform_compute_forward_filled_positions(self.marginal.z.most_likely_positions_1D, is_non_firing_bin=is_non_firing_bin)
+                self.marginal.z.revised_most_likely_positions_1D =  _revised_marginals[2].most_likely_positions_1D.copy()
 
         return self.revised_most_likely_positions
 
@@ -3498,7 +4781,4 @@ class BayesianPlacemapPositionDecoder(SerializedAttributesAllowBlockSpecifyingCl
         unit_specific_time_binned_firing_rate_global_fr_normalized = unit_specific_time_binned_spike_proportion_global_fr_normalized / pho_custom_decoder.time_window_edges_binning_info.step
         # Return the computed values, leaving the original data unchanged.
         return unit_specific_time_binned_spike_proportion_global_fr_normalized, unit_specific_time_binned_firing_rate, unit_specific_time_binned_firing_rate_global_fr_normalized
-
-
-from pyphoplacecellanalysis.Analysis.Decoder.rtc_clusterless_decoder import ClusterlessRTCPositionDecoder
 

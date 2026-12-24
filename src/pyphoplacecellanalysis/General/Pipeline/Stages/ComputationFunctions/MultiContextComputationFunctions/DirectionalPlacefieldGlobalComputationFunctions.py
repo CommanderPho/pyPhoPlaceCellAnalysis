@@ -33,7 +33,7 @@ from neuropy.core.laps import Laps, LapsAccessor # used in `DirectionalLapsHelpe
 from neuropy.utils.result_context import IdentifyingContext
 from neuropy.utils.dynamic_container import DynamicContainer
 from neuropy.utils.mixins.dict_representable import override_dict # used to build config
-from neuropy.analyses.placefields import PfND, PlacefieldComputationParameters
+from neuropy.analyses.placefields import PfND, PlacefieldComputationParameters, filter_neuron_ids_by_frate_and_qclu
 from neuropy.core.epoch import NamedTimerange, Epoch, ensure_dataframe
 from neuropy.core.epoch import find_data_indicies_from_epoch_times
 from neuropy.utils.indexing_helpers import union_of_arrays # `paired_incremental_sort_neurons`
@@ -44,7 +44,7 @@ from neuropy.utils.misc import capitalize_after_underscore
 from neuropy.utils.mixins.binning_helpers import get_bin_centers, find_minimum_time_bin_duration
 from neuropy.analyses.placefields import PfND
 from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder
-from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol
+from neuropy.utils.mixins.time_slicing import TimeColumnAliasesProtocol, add_epochs_id_identity
 
 from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder # used for `complete_directional_pfs_computations`
 from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import DecodedFilterEpochsResult # needed in DirectionalPseudo2DDecodersResult
@@ -75,6 +75,8 @@ DecodedMarginalResultTuple: TypeAlias = Tuple[
     NDArray[ND.Shape["*"], ND.Int],
     NDArray[ND.Shape["*"], ND.Bool]
 ] 
+
+Pseudo2DContextLayout: TypeAlias = namedtuple('Pseudo2DContextLayout', ['p_x_given_n_list', 'p_x_given_n_ndim', 'context_dim_idx', 'n_contexts', 'spatial_sum_axes', 'context_names', 'direction_group_indices', 'track_identity_group_indices'])
 
 DecodingContinuousCacheKey: TypeAlias = Tuple[float, float]
 
@@ -108,6 +110,64 @@ def normalize_continuous_decoding_cache_lookup_key(extant: Union[float, Decoding
     if isinstance(extant, tuple) and len(extant) == 2:
         return (float(extant[0]), float(extant[1]))
     return decoding_continuous_cache_key(float(extant), slideby)
+
+
+_LEGACY_TRACK_TEMPLATE_DECODER_ATTR_TO_KEY = (
+    ('long_LR_decoder', 'long_LR'),
+    ('long_RL_decoder', 'long_RL'),
+    ('short_LR_decoder', 'short_LR'),
+    ('short_RL_decoder', 'short_RL'),
+)
+
+_LEGACY_ONE_STEP_DECODER_ATTR_TO_KEY = (
+    ('long_LR_one_step_decoder_1D', 'long_LR'),
+    ('long_RL_one_step_decoder_1D', 'long_RL'),
+    ('short_LR_one_step_decoder_1D', 'short_LR'),
+    ('short_RL_one_step_decoder_1D', 'short_RL'),
+)
+
+_LEGACY_SHARED_ACLUS_ONLY_DECODER_ATTR_TO_KEY = (
+    ('long_LR_shared_aclus_only_one_step_decoder_1D', 'long_LR'),
+    ('long_RL_shared_aclus_only_one_step_decoder_1D', 'long_RL'),
+    ('short_LR_shared_aclus_only_one_step_decoder_1D', 'short_LR'),
+    ('short_RL_shared_aclus_only_one_step_decoder_1D', 'short_RL'),
+)
+
+
+def _migrate_legacy_named_decoders_into_dict(obj_or_state: Any, attr_to_key: Tuple[Tuple[str, str], ...], target_dict_attr: str) -> None:
+    """Populate `target_dict_attr` from legacy named decoder fields (pickle / attrs layout migration)."""
+    is_mapping: bool = isinstance(obj_or_state, dict)
+    get_val = (lambda k, default=None: obj_or_state.get(k, default)) if is_mapping else (lambda k, default=None: getattr(obj_or_state, k, default))
+    set_val = (lambda k, v: obj_or_state.__setitem__(k, v)) if is_mapping else (lambda k, v: setattr(obj_or_state, k, v))
+    pop_val = (lambda k: obj_or_state.pop(k, None)) if is_mapping else (lambda k: obj_or_state.__dict__.pop(k, None))
+
+    extant_dict = get_val(target_dict_attr, None)
+    if extant_dict is None or (isinstance(extant_dict, dict) and len(extant_dict) == 0):
+        migrated: Dict[str, Any] = {}
+        for attr_name, decoder_key in attr_to_key:
+            legacy_val = get_val(attr_name, None)
+            if legacy_val is not None:
+                migrated[decoder_key] = legacy_val
+        ## END for attr_name, decoder_key in attr_to_key....
+
+        if len(migrated) > 0:
+            set_val(target_dict_attr, migrated)
+        elif extant_dict is None:
+            set_val(target_dict_attr, {})
+
+    for attr_name, _decoder_key in attr_to_key:
+        pop_val(attr_name)
+    ## END for attr_name, _decoder_key in attr_to_key....
+
+
+def _migrate_legacy_track_templates_state(obj_or_state: Any) -> None:
+    _migrate_legacy_named_decoders_into_dict(obj_or_state, _LEGACY_TRACK_TEMPLATE_DECODER_ATTR_TO_KEY, 'decoders_dict')
+
+
+def _migrate_legacy_directional_laps_state(obj_or_state: Any) -> None:
+    _migrate_legacy_named_decoders_into_dict(obj_or_state, _LEGACY_ONE_STEP_DECODER_ATTR_TO_KEY, 'one_step_decoder_1D_dict')
+    _migrate_legacy_named_decoders_into_dict(obj_or_state, _LEGACY_SHARED_ACLUS_ONLY_DECODER_ATTR_TO_KEY, 'shared_aclus_only_one_step_decoder_1D_dict')
+
 
 # DecodedMarginalResultTuple = NewType('DecodedMarginalResultTuple', Tuple[List[DynamicContainer], NDArray[float], NDArray[int], NDArray[bool]])
 
@@ -718,6 +778,8 @@ class BaseTrackTemplates(HDFMixin, AttrsBasedClassHelperMixin):
         # build the final shared aclus:
         filtered_direction_shared_aclus_list = [filtered_included_LR_aclus, filtered_included_RL_aclus, filtered_included_LR_aclus, filtered_included_RL_aclus] # contains the shared aclus for that direction
         filtered_decoder_list = [a_decoder.get_by_id(a_filtered_aclus) for a_decoder, a_filtered_aclus in zip(original_decoder_list, filtered_direction_shared_aclus_list)]
+
+
         return filtered_decoder_list, filtered_direction_shared_aclus_list
     
     @classmethod
@@ -736,26 +798,14 @@ class BaseTrackTemplates(HDFMixin, AttrsBasedClassHelperMixin):
             
         """
         # original_neuron_ids_list = [a_decoder.pf.ratemap.neuron_ids for a_decoder in (long_LR_decoder, long_RL_decoder, short_LR_decoder, short_RL_decoder)]
-        original_neuron_ids_dict = {a_decoder_name:deepcopy(a_decoder.pf.ratemap.neuron_ids) for a_decoder_name, a_decoder in decoders_dict.items()}
-        if (minimum_inclusion_fr_Hz is not None) and (minimum_inclusion_fr_Hz > 0.0):
-            modified_neuron_ids_dict = {a_decoder_name:np.array(a_decoder.pf.ratemap.neuron_ids)[a_decoder.pf.ratemap.tuning_curve_unsmoothed_peak_firing_rates >= minimum_inclusion_fr_Hz] for a_decoder_name, a_decoder in decoders_dict.items()}
-        else:            
-            modified_neuron_ids_dict = {a_decoder_name:deepcopy(a_decoder_neuron_ids) for a_decoder_name, a_decoder_neuron_ids in original_neuron_ids_dict.items()}
-        
-        if included_qclu_values is not None:
-            # filter by included_qclu_values
-            for a_decoder_name, a_decoder in decoders_dict.items():
-                # a_decoder.pf.spikes_df
-                neuron_identities: pd.DataFrame = deepcopy(a_decoder.pf.filtered_spikes_df).spikes.extract_unique_neuron_identities()
-                # filtered_neuron_identities: pd.DataFrame = neuron_identities[neuron_identities.neuron_type == NeuronType.PYRAMIDAL]
-                filtered_neuron_identities: pd.DataFrame = deepcopy(neuron_identities)
-                filtered_neuron_identities = filtered_neuron_identities[['aclu', 'shank', 'cluster', 'qclu']]
-                # filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, original_neuron_ids_dict[a_decoder_name])]
-                filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, modified_neuron_ids_dict[a_decoder_name])] # require to match to decoders
-                filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.qclu, included_qclu_values)] # drop [6, 7], which are said to have double fields - 80 remain
-                final_included_aclus = filtered_neuron_identities['aclu'].to_numpy()
-                modified_neuron_ids_dict[a_decoder_name] = deepcopy(final_included_aclus) #.tolist()
-                
+        modified_neuron_ids_dict = {}
+        for a_decoder_name, a_decoder in decoders_dict.items():
+            # a_decoder.pf.spikes_df
+            a_ratemap = a_decoder.pf.ratemap
+            # drop [6, 7], which are said to have double fields - 80 remain
+            modified_neuron_ids_dict[a_decoder_name] = filter_neuron_ids_by_frate_and_qclu(neuron_ids=a_ratemap.neuron_ids, peak_frate_Hz=a_ratemap.tuning_curve_unsmoothed_peak_firing_rates, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, neuron_extended_ids=getattr(a_ratemap, 'neuron_extended_ids', None), spikes_df=a_decoder.pf.filtered_spikes_df)
+        ## END for a_decoder_name, a_decoder in decoders_dict.items()....
+
         return modified_neuron_ids_dict
     
 
@@ -837,6 +887,19 @@ class BaseTrackTemplates(HDFMixin, AttrsBasedClassHelperMixin):
         # OUTPUTS: binned_x_transition_matrix_higher_order_list_dict
         return binned_x_transition_matrix_higher_order_list_dict
 
+
+    def __attrs_post_init__(self):
+        _migrate_legacy_track_templates_state(self)
+
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        return state
+
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        _migrate_legacy_track_templates_state(self)
 
 
 
@@ -1388,9 +1451,14 @@ class TrackTemplates(BaseTrackTemplates):
                 # filtered_neuron_identities: pd.DataFrame = neuron_identities[neuron_identities.neuron_type == NeuronType.PYRAMIDAL]
                 filtered_neuron_identities: pd.DataFrame = deepcopy(neuron_identities)
                 filtered_neuron_identities = filtered_neuron_identities[['aclu', 'shank', 'cluster', 'qclu']]
+                n_neurons: int = len(filtered_neuron_identities)
                 # filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, original_neuron_ids_dict[a_decoder_name])]
-                filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, modified_neuron_ids_dict[a_decoder_name])] # require to match to decoders
-                filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.qclu, included_qclu_values)] # drop [6, 7], which are said to have double fields - 80 remain
+                is_neuron_included = np.full((n_neurons,), fill_value=True)
+                is_neuron_included = np.logical_and(is_neuron_included, np.isin(filtered_neuron_identities.aclu, modified_neuron_ids_dict[a_decoder_name])) # require to match to decoders
+                is_neuron_included = np.logical_and(is_neuron_included, np.isin(filtered_neuron_identities.qclu, included_qclu_values)) # drop [6, 7], which are said to have double fields - 80 remain
+                filtered_neuron_identities = filtered_neuron_identities[is_neuron_included]
+                # filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.aclu, modified_neuron_ids_dict[a_decoder_name])] # require to match to decoders
+                # filtered_neuron_identities = filtered_neuron_identities[np.isin(filtered_neuron_identities.qclu, included_qclu_values)] # drop [6, 7], which are said to have double fields - 80 remain
                 final_included_aclus = filtered_neuron_identities['aclu'].to_numpy()
                 modified_neuron_ids_dict[a_decoder_name] = deepcopy(final_included_aclus) #.tolist()
                 
@@ -1641,7 +1709,7 @@ class BaseDirectionalLapsResult(ComputedResult):
     
 
     def get_templates(self, minimum_inclusion_fr_Hz:Optional[float]=None, included_qclu_values:Optional[List]=None) -> BaseTrackTemplates:
-        _obj = BaseTrackTemplates.init_from_paired_decoders_dicts(LR_decoders_dict={k:v for k, v in self.get_decoders().items() if k in self.get_LR_decoder_names()}, RL_decoders_dict={k:v for k, v in self.get_decoders().items() if k in self.get_RL_decoder_names()})
+        _obj = BaseTrackTemplates.init_from_paired_decoders_dicts(LR_decoders_dict={k:v for k, v in self.get_decoders_dict().items() if k in self.get_LR_decoder_names()}, RL_decoders_dict={k:v for k, v in self.get_decoders_dict().items() if k in self.get_RL_decoder_names()})
         # _obj = BaseTrackTemplates.init_from_paired_decoders(LR_decoder_pair=(self.long_LR_one_step_decoder_1D, self.short_LR_one_step_decoder_1D), RL_decoder_pair=(self.long_RL_one_step_decoder_1D, self.short_RL_one_step_decoder_1D))
         if ((minimum_inclusion_fr_Hz is None) and (included_qclu_values is None)):
             return _obj
@@ -1650,7 +1718,7 @@ class BaseDirectionalLapsResult(ComputedResult):
     
 
     def get_shared_aclus_only_templates(self, minimum_inclusion_fr_Hz:Optional[float]=None, included_qclu_values:Optional[List]=None) -> BaseTrackTemplates:
-        _obj = BaseTrackTemplates.init_from_paired_decoders_dicts(LR_decoders_dict={k:v for k, v in self.get_shared_aclus_only_decoders().items() if k in self.get_LR_decoder_names()}, RL_decoders_dict={k:v for k, v in self.get_shared_aclus_only_decoders().items() if k in self.get_RL_decoder_names()})
+        _obj = BaseTrackTemplates.init_from_paired_decoders_dicts(LR_decoders_dict={k:v for k, v in self.shared_aclus_only_one_step_decoder_1D_dict.items() if k in self.get_LR_decoder_names()}, RL_decoders_dict={k:v for k, v in self.shared_aclus_only_one_step_decoder_1D_dict.items() if k in self.get_RL_decoder_names()})
         if ((minimum_inclusion_fr_Hz is None) and (included_qclu_values is None)):
             return _obj
         else:
@@ -1716,6 +1784,7 @@ class BaseDirectionalLapsResult(ComputedResult):
     def __setstate__(self, state):
         # Restore instance attributes (i.e., _mapping and _keys_at_init).
         self.__dict__.update(state)
+        _migrate_legacy_directional_laps_state(self)
         # Call the superclass __init__() (from https://stackoverflow.com/a/48325758)
         # super(DirectionalLapsResult, self).__init__() # TypeError: super(type, obj): obj must be an instance or subtype of type.
 
@@ -1806,11 +1875,14 @@ class BaseDirectionalLapsResult(ComputedResult):
         directional_laps_result.split_directional_laps_config_names = [long_LR_name, long_RL_name, short_LR_name, short_RL_name] # split_directional_laps_config_names
 
         # use the constrained epochs:
-        directional_laps_result.one_step_decoder_1D_dict = {k:a_decoder.get_by_id(LR_shared_aclus) for a_decoder in (long_LR_laps_one_step_decoder_1D, short_LR_laps_one_step_decoder_1D)}
-
-
-        # directional_lap_specific_configs, split_directional_laps_dict, split_directional_laps_contexts_dict, split_directional_laps_config_names, computed_base_epoch_names
-        directional_laps_result.shared_aclus_only_one_step_decoder_1D_dict = shared_aclus_only_one_step_decoder_1D_dict
+        one_step = {
+            'long_LR': long_LR_shared_aclus_only_one_step_decoder_1D,
+            'long_RL': long_RL_shared_aclus_only_one_step_decoder_1D,
+            'short_LR': short_LR_shared_aclus_only_one_step_decoder_1D,
+            'short_RL': short_RL_shared_aclus_only_one_step_decoder_1D,
+        }
+        directional_laps_result.one_step_decoder_1D_dict = one_step
+        directional_laps_result.shared_aclus_only_one_step_decoder_1D_dict = dict(one_step)
 
         return directional_laps_result
 
@@ -1986,8 +2058,7 @@ class DirectionalLapsResult(BaseDirectionalLapsResult):
     def __setstate__(self, state):
         # Restore instance attributes (i.e., _mapping and _keys_at_init).
         self.__dict__.update(state)
-        # Call the superclass __init__() (from https://stackoverflow.com/a/48325758)
-        # super(DirectionalLapsResult, self).__init__() # TypeError: super(type, obj): obj must be an instance or subtype of type.
+        _migrate_legacy_directional_laps_state(self)
 
 
 
@@ -2541,7 +2612,12 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
 
     @property
     def ripple_epochs_df(self) -> pd.DataFrame:
-        return deepcopy(self.all_directional_ripple_filter_epochs_decoder_result.filter_epochs)
+        a_df = deepcopy(self.all_directional_ripple_filter_epochs_decoder_result.filter_epochs)
+        return ensure_dataframe(a_df)
+    @ripple_epochs_df.setter
+    def ripple_epochs_df(self, value: pd.DataFrame):
+        self.all_directional_ripple_filter_epochs_decoder_result.filter_epochs = ensure_dataframe(value)
+
 
     @property
     def laps_decoding_time_bin_size(self) -> float:
@@ -2552,45 +2628,87 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         return self.all_directional_ripple_filter_epochs_decoder_result.decoding_time_bin_size
 
     # *epoch_bins_marginals_df _____________________________________________________________________________________________ #
+    @classmethod
+    def _build_all_epoch_bins_marginals_df(cls, directional_marginals_tuple, track_identity_marginals_tuple, non_marginalized_decoder_marginals_tuple, epoch_idx_col_name: str, epoch_start_t_col_name: str, epoch_start_t_values) -> pd.DataFrame:
+        """ Per-epoch marginals: true decoder joints, then direction and track-identity marginals.
+
+        Column order matches `DecodedFilterEpochsResult.perform_compute_marginals`: context names (`long_LR`, `long_RL`, `short_LR`, `short_RL`), then `P_LR`/`P_RL`, then `P_Long`/`P_Short`.
+
+        """
+        _non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, _most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df = non_marginalized_decoder_marginals_tuple
+        _directional_marginals, directional_all_epoch_bins_marginal, _most_likely_direction_from_decoder, _is_most_likely_direction_LR_dir = directional_marginals_tuple
+        _track_identity_marginals, track_identity_all_epoch_bins_marginal, _most_likely_track_identity_from_decoder, _is_most_likely_track_identity_Long = track_identity_marginals_tuple
+
+        marginal_parts = [non_marginalized_decoder_all_epoch_bins_marginal]
+        column_names = list(non_marginalized_decoder_all_epoch_bins_decoder_probs_df.columns)
+        if directional_all_epoch_bins_marginal is not None:
+            marginal_parts.append(directional_all_epoch_bins_marginal)
+            column_names.extend(['P_LR', 'P_RL'])
+        if track_identity_all_epoch_bins_marginal is not None:
+            marginal_parts.append(track_identity_all_epoch_bins_marginal)
+            column_names.extend(['P_Long', 'P_Short'])
+        marginals_df = pd.DataFrame(np.hstack(marginal_parts), columns=column_names)
+        marginals_df[epoch_idx_col_name] = np.asarray(marginals_df.index)
+        marginals_df[epoch_start_t_col_name] = np.asarray(epoch_start_t_values)
+        ## ensure we have the generic columns too (duplicated):
+        if (epoch_idx_col_name != 'epoch_idx') and ('epoch_idx' not in marginals_df.columns):
+            marginals_df['epoch_idx'] = marginals_df[epoch_idx_col_name]
+        if (epoch_start_t_col_name != 'epoch_start_t') and ('epoch_start_t' not in marginals_df.columns):
+            marginals_df['epoch_start_t'] = marginals_df[epoch_start_t_col_name]
+        return marginals_df
+
+
+    def _ensure_epoch_marginals_tuples(self, epoch_kind: str) -> None:
+        """ Recompute directional, track-identity, and non-marginalized tuples when any is missing.
+
+        epoch_kind: 'laps' or 'ripple'. Raises ValueError if the corresponding decoder result is absent.
+        """
+        if epoch_kind == 'laps':
+            directional_attr, track_attr, non_marginalized_attr = 'laps_directional_marginals_tuple', 'laps_track_identity_marginals_tuple', 'laps_non_marginalized_decoder_marginals_tuple'
+            decoder_result_attr = 'all_directional_laps_filter_epochs_decoder_result'
+            compute_marginals_kwargs = dict(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', additional_transfer_column_names=['start','stop','label','duration','lap_id','lap_dir'])
+        elif epoch_kind == 'ripple':
+            directional_attr, track_attr, non_marginalized_attr = 'ripple_directional_marginals_tuple', 'ripple_track_identity_marginals_tuple', 'ripple_non_marginalized_decoder_marginals_tuple'
+            decoder_result_attr = 'all_directional_ripple_filter_epochs_decoder_result'
+            compute_marginals_kwargs = dict(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', additional_transfer_column_names=['start','stop','label','duration'])
+        else:
+            raise ValueError(f"epoch_kind must be 'laps' or 'ripple', got: {epoch_kind!r}")
+
+        if all((getattr(self, an_attr) is not None) for an_attr in (directional_attr, track_attr, non_marginalized_attr)):
+            return
+
+        a_decoder_result = getattr(self, decoder_result_attr)
+        if a_decoder_result is None:
+            raise ValueError(f"Cannot compute {epoch_kind} epoch-bin marginals: {decoder_result_attr} is None (and at least one of {directional_attr}, {track_attr}, {non_marginalized_attr} is missing).")
+
+        (directional_tuple, track_tuple, non_marginalized_tuple), _marginals_df = a_decoder_result.compute_marginals(**compute_marginals_kwargs)
+        setattr(self, directional_attr, directional_tuple)
+        setattr(self, track_attr, track_tuple)
+        setattr(self, non_marginalized_attr, non_marginalized_tuple)
+
+
     @property
     def laps_all_epoch_bins_marginals_df(self) -> pd.DataFrame:
         """ same quantities computed by `compute_and_export_marginals_df_csvs(...)` 
         the `*_all_epoch_bins_marginals_df` has a row per epoch. 
 
+        Includes true decoder joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) plus marginalized `P_LR`/`P_RL`/`P_Long`/`P_Short`.
+
         all_epoch_bins_marginal
 
         """
-        laps_directional_marginals, laps_directional_all_epoch_bins_marginal, laps_most_likely_direction_from_decoder, laps_is_most_likely_direction_LR_dir  = self.laps_directional_marginals_tuple
-        laps_track_identity_marginals, laps_track_identity_all_epoch_bins_marginal, laps_most_likely_track_identity_from_decoder, laps_is_most_likely_track_identity_Long = self.laps_track_identity_marginals_tuple
-
-        laps_marginals_df = pd.DataFrame(np.hstack((laps_directional_all_epoch_bins_marginal, laps_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-        laps_marginals_df['lap_idx'] = laps_marginals_df.index.to_numpy()
-        laps_marginals_df['lap_start_t'] = self.laps_epochs_df['start'].to_numpy()
-        
-        ## ensure we have the generic columns too (duplicated):
-        laps_marginals_df['epoch_idx'] = laps_marginals_df['lap_idx']
-        laps_marginals_df['epoch_start_t'] = laps_marginals_df['lap_start_t']
-
-        return laps_marginals_df
+        self._ensure_epoch_marginals_tuples('laps')
+        return self._build_all_epoch_bins_marginals_df(self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', epoch_start_t_values=self.laps_epochs_df['start'])
 
     @property
     def ripple_all_epoch_bins_marginals_df(self) -> pd.DataFrame:
         """ same quantities computed by `compute_and_export_marginals_df_csvs(...)` 
-        the `*_all_epoch_bins_marginals_df` has a row per epoch. 
+        the `*_all_epoch_bins_marginals_df` has a row per epoch.
+
+        Includes true decoder joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) plus marginalized `P_LR`/`P_RL`/`P_Long`/`P_Short`.
         """
-        ripple_directional_marginals, ripple_directional_all_epoch_bins_marginal, ripple_most_likely_direction_from_decoder, ripple_is_most_likely_direction_LR_dir  = self.ripple_directional_marginals_tuple
-        ripple_track_identity_marginals, ripple_track_identity_all_epoch_bins_marginal, ripple_most_likely_track_identity_from_decoder, ripple_is_most_likely_track_identity_Long = self.ripple_track_identity_marginals_tuple
-
-        ## Ripple marginals_df:
-        ripple_marginals_df = pd.DataFrame(np.hstack((ripple_directional_all_epoch_bins_marginal, ripple_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-        ripple_marginals_df['ripple_idx'] = ripple_marginals_df.index.to_numpy()
-        ripple_marginals_df['ripple_start_t'] = self.ripple_epochs_df['start'].to_numpy()
-        
-        ## ensure we have the generic columns too (duplicated):
-        ripple_marginals_df['epoch_idx'] = ripple_marginals_df['ripple_idx']
-        ripple_marginals_df['epoch_start_t'] = ripple_marginals_df['ripple_start_t']
-
-        return ripple_marginals_df
+        self._ensure_epoch_marginals_tuples('ripple')
+        return self._build_all_epoch_bins_marginals_df(self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', epoch_start_t_values=self.ripple_epochs_df['start'])
 
     # *time_bin_marginals_df _____________________________________________________________________________________________ #
     @property
@@ -2642,8 +2760,10 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         if marginals_needs_purge:
             self.laps_directional_marginals_tuple = None
             self.laps_track_identity_marginals_tuple = None
+            self.laps_non_marginalized_decoder_marginals_tuple = None
             self.ripple_directional_marginals_tuple = None
             self.ripple_track_identity_marginals_tuple = None
+            self.ripple_non_marginalized_decoder_marginals_tuple = None
 
 
     def perform_compute_marginals(self):
@@ -2653,15 +2773,15 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         Requires: self.all_directional_laps_filter_epochs_decoder_result, self.all_directional_ripple_filter_epochs_decoder_result
 
         Updates: 
-        (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple
-        self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple
+        (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple)
+        (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple)
         """
         # Computes and initializes the marginal properties:        
         if self.all_directional_laps_filter_epochs_decoder_result is not None:
-            (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple), laps_marginals_df = self.all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
+            (self.laps_directional_marginals_tuple, self.laps_track_identity_marginals_tuple, self.laps_non_marginalized_decoder_marginals_tuple), laps_marginals_df = self.all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
                                                                                                                                                                  additional_transfer_column_names=['start','stop','label','duration','lap_id','lap_dir'])
         if self.all_directional_ripple_filter_epochs_decoder_result is not None:
-            (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, ripple_non_marginalized_decoder_marginals_tuple), ripple_marginals_df = self.all_directional_ripple_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t',
+            (self.ripple_directional_marginals_tuple, self.ripple_track_identity_marginals_tuple, self.ripple_non_marginalized_decoder_marginals_tuple), ripple_marginals_df = self.all_directional_ripple_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t',
                                                                                                                                                                  additional_transfer_column_names=['start','stop','label','duration'])
 
         
@@ -2864,64 +2984,31 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
                 if known_named_decoding_epochs_type == 'laps':
                     # Case: Per-epoch laps marginals
                     # Compute the marginals from the result
-                    (laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**additional_column_kwargs)
-                    
-                    # Expanded implementation of build_laps_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, laps_most_likely_direction_from_decoder, laps_is_most_likely_direction_LR_dir = laps_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, laps_most_likely_track_identity_from_decoder, laps_is_most_likely_track_identity_Long = laps_track_identity_marginals_tuple
-
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['lap_idx'] = epoch_marginals_df.index.to_numpy()
-                    epoch_marginals_df['lap_start_t'] = a_result.filter_epochs['start'].to_numpy()
-                    ## ensure we have the generic columns too (duplicated):
-                    epoch_marginals_df['epoch_idx'] = epoch_marginals_df['lap_idx']
-                    epoch_marginals_df['epoch_start_t'] = epoch_marginals_df['lap_start_t']                    
-
+                    (laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**additional_column_kwargs)
+                    # Same columns as `laps_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t', epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
                 elif known_named_decoding_epochs_type == 'pbe':
                     # Case: Per-epoch PBE/ripple marginals
                     # Compute the marginals from the result
-                    (ripple_directional_marginals_tuple, ripple_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**additional_column_kwargs)
-                    
-                    # Expanded implementation of build_ripple_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, ripple_most_likely_direction_from_decoder, ripple_is_most_likely_direction_LR_dir = ripple_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, ripple_most_likely_track_identity_from_decoder, ripple_is_most_likely_track_identity_Long = ripple_track_identity_marginals_tuple
+                    (ripple_directional_marginals_tuple, ripple_track_identity_marginals_tuple, ripple_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**additional_column_kwargs)
+                    # Same columns as `ripple_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(ripple_directional_marginals_tuple, ripple_track_identity_marginals_tuple, ripple_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='ripple_idx', epoch_start_t_col_name='ripple_start_t', epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['ripple_idx'] = epoch_marginals_df.index.to_numpy()
-                    epoch_marginals_df['ripple_start_t'] = a_result.filter_epochs['start'].to_numpy()
-                    ## ensure we have the generic columns too (duplicated):
-                    epoch_marginals_df['epoch_idx'] = epoch_marginals_df['ripple_idx']
-                    epoch_marginals_df['epoch_start_t'] = epoch_marginals_df['ripple_start_t']
-
-                    
                 elif known_named_decoding_epochs_type == 'global':
                     # Case: Per-epoch global marginals
                     # Compute the marginals from the result
-                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**additional_column_kwargs)
-                    
-                    # Expanded implementation of build_epoch_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, epoch_most_likely_direction_from_decoder, epoch_is_most_likely_direction_LR_dir = epoch_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, epoch_most_likely_track_identity_from_decoder, epoch_is_most_likely_track_identity_Long = epoch_track_identity_marginals_tuple
+                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**additional_column_kwargs)
+                    # Same columns as `*_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name='epoch_idx', epoch_start_t_col_name='epoch_start_t', epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['epoch_idx'] = epoch_marginals_df.index.to_numpy()
-                    epoch_marginals_df['epoch_start_t'] = a_result.filter_epochs['start'].to_numpy()
-                    
                 elif known_named_decoding_epochs_type in ('replay', 'ripple', 'non_pbe', 'non_pbe_endcaps'):
                     # Case: Per-epoch any marginals
                     # Compute the marginals from the result                    
                     overrides_dict = dict(epoch_idx_col_name=epoch_idx_col_name, epoch_start_t_col_name=epoch_start_t_col_name, additional_transfer_column_names=additional_transfer_column_names)
-                    
-                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, _), _ = a_result.compute_marginals(**(additional_column_kwargs | overrides_dict))
-                    
-                    # Expanded implementation of build_epoch_all_epoch_bins_marginals_df
-                    epoch_directional_marginals, epoch_directional_all_epoch_bins_marginal, epoch_most_likely_direction_from_decoder, epoch_is_most_likely_direction_LR_dir = epoch_directional_marginals_tuple
-                    epoch_track_identity_marginals, epoch_track_identity_all_epoch_bins_marginal, epoch_most_likely_track_identity_from_decoder, epoch_is_most_likely_track_identity_Long = epoch_track_identity_marginals_tuple
-
-                    epoch_marginals_df = pd.DataFrame(np.hstack((epoch_directional_all_epoch_bins_marginal, epoch_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
-                    epoch_marginals_df['epoch_idx'] = epoch_marginals_df.index.to_numpy()
-                    epoch_marginals_df['epoch_start_t'] = a_result.filter_epochs['start'].to_numpy()
+                    (epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple), _ = a_result.compute_marginals(**(additional_column_kwargs | overrides_dict))
+                    # Same columns as `*_all_epoch_bins_marginals_df`: true joints then marginalized probabilities
+                    epoch_marginals_df = cls._build_all_epoch_bins_marginals_df(epoch_directional_marginals_tuple, epoch_track_identity_marginals_tuple, epoch_non_marginalized_decoder_marginals_tuple, epoch_idx_col_name=epoch_idx_col_name, epoch_start_t_col_name=epoch_start_t_col_name, epoch_start_t_values=ensure_dataframe(a_result.filter_epochs)['start'])
 
                 else:
                     raise ValueError(f"Unexpected value for known_named_decoding_epochs_type: {known_named_decoding_epochs_type}")
@@ -2963,6 +3050,121 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
             p_x_given_n_list = filter_epochs_decoder_result.p_x_given_n_list
 
         return p_x_given_n_list
+
+
+    @classmethod
+    def _resolve_context_names(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], n_contexts: int, context_names: Optional[List[str]]=None) -> List[str]:
+        if context_names is not None:
+            assert len(context_names) == n_contexts, f"context_names: {context_names} must have len {n_contexts}, got len(context_names): {len(context_names)}"
+            return list(context_names)
+        for attr_name in ('pseudo2D_decoder_names_list', 'context_names', 'decoder_names'):
+            candidate_context_names = getattr(filter_epochs_decoder_result, attr_name, None) if (not isinstance(filter_epochs_decoder_result, (List, NDArray))) else None
+            if candidate_context_names is not None:
+                candidate_context_names = list(candidate_context_names)
+                if len(candidate_context_names) >= n_contexts:
+                    return candidate_context_names[:n_contexts]
+        if n_contexts == 4:
+            return ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+        if n_contexts == 2:
+            return ['long', 'short']
+        return [f'context_{i}' for i in range(n_contexts)]
+
+
+    @classmethod
+    def _infer_direction_group_indices(cls, context_names: List[str], n_contexts: int) -> Optional[Tuple[List[int], List[int]]]:
+        lr_context_indices = [i for i, a_name in enumerate(context_names) if a_name.endswith('_LR')]
+        rl_context_indices = [i for i, a_name in enumerate(context_names) if a_name.endswith('_RL')]
+        if len(lr_context_indices) > 0 and len(rl_context_indices) > 0:
+            return lr_context_indices, rl_context_indices
+        if n_contexts == 4:
+            return [0, 2], [1, 3]
+        return None
+
+
+    @classmethod
+    def _infer_track_identity_group_indices(cls, context_names: List[str], n_contexts: int) -> Optional[Tuple[List[int], List[int]]]:
+        long_context_indices = [i for i, a_name in enumerate(context_names) if (a_name.startswith('long') or a_name.split('_', maxsplit=1)[0] == 'long')]
+        short_context_indices = [i for i, a_name in enumerate(context_names) if (a_name.startswith('short') or a_name.split('_', maxsplit=1)[0] == 'short')]
+        if len(long_context_indices) > 0 and len(short_context_indices) > 0:
+            return long_context_indices, short_context_indices
+        if n_contexts == 4:
+            return [0, 1], [2, 3]
+        if n_contexts == 2:
+            return [0], [1]
+        return None
+
+
+    @classmethod
+    def _resolve_pseudo2D_context_layout(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None) -> Pseudo2DContextLayout:
+        """Resolve pseudo2D/context decoder posterior layout from array shapes.
+
+        Supports 3D `(n_pos_bins, n_contexts, n_time_bins)` and 4D `(n_xbins, n_ybins, n_contexts, n_time_bins)` posteriors.
+        """
+        p_x_given_n_list = cls.get_proper_p_x_given_n_list(filter_epochs_decoder_result)
+        assert len(p_x_given_n_list) > 0, f"p_x_given_n_list is empty; cannot resolve pseudo2D context layout from filter_epochs_decoder_result of type {type(filter_epochs_decoder_result)} (num_filter_epochs={getattr(filter_epochs_decoder_result, 'num_filter_epochs', None)})"
+        p_x_given_n_list_ndim_sizes = np.array([np.ndim(a_p_x_given_n) for a_p_x_given_n in p_x_given_n_list])
+        p_x_given_n_ndim: int = int(p_x_given_n_list_ndim_sizes[0])
+        assert np.all([v == p_x_given_n_ndim for v in p_x_given_n_list_ndim_sizes]), f"the first ndim must equal all the others, but p_x_given_n_ndim: {p_x_given_n_ndim}, p_x_given_n_list_ndim_sizes: {p_x_given_n_list_ndim_sizes}"
+        if p_x_given_n_ndim == 4:
+            context_dim_idx: int = 2
+            spatial_sum_axes: Tuple[int, ...] = (0, 1)
+        elif p_x_given_n_ndim == 3:
+            context_dim_idx: int = 1
+            spatial_sum_axes = (0,)
+        else:
+            raise ValueError(f"Unsupported pseudo2D posterior ndim: {p_x_given_n_ndim}. Expected 3D or 4D posteriors.")
+        p_x_given_n_list_context_dim_sizes = np.array([np.shape(a_p_x_given_n)[context_dim_idx] for a_p_x_given_n in p_x_given_n_list])
+        n_contexts: int = int(p_x_given_n_list_context_dim_sizes[0])
+        assert np.all([v == n_contexts for v in p_x_given_n_list_context_dim_sizes]), f"the first n_contexts must equal all the others, but n_contexts: {n_contexts}, p_x_given_n_list_context_dim_sizes: {p_x_given_n_list_context_dim_sizes}"
+        resolved_context_names: List[str] = cls._resolve_context_names(filter_epochs_decoder_result, n_contexts, context_names=context_names)
+        direction_group_indices = cls._infer_direction_group_indices(resolved_context_names, n_contexts)
+        track_identity_group_indices = cls._infer_track_identity_group_indices(resolved_context_names, n_contexts)
+        return Pseudo2DContextLayout(p_x_given_n_list, p_x_given_n_ndim, context_dim_idx, n_contexts, spatial_sum_axes, tuple(resolved_context_names), direction_group_indices, track_identity_group_indices)
+
+
+    @classmethod
+    def _normalize_per_timebin_context_marginal(cls, marginal_p_x_given_n: NDArray) -> NDArray:
+        normalized_marginal_p_x_given_n = np.squeeze(marginal_p_x_given_n)
+        normalized_marginal_p_x_given_n = normalized_marginal_p_x_given_n / np.sum(normalized_marginal_p_x_given_n, axis=0, keepdims=True) # sum over all contexts for each time_bin (so there's a normalized distribution at each timestep)
+        if normalized_marginal_p_x_given_n.ndim == 0:
+            normalized_marginal_p_x_given_n = normalized_marginal_p_x_given_n.reshape(1, 1)
+        elif normalized_marginal_p_x_given_n.ndim == 1:
+            normalized_marginal_p_x_given_n = normalized_marginal_p_x_given_n[:, np.newaxis]
+        return normalized_marginal_p_x_given_n
+
+
+    @classmethod
+    def _marginalize_p_x_given_n_to_context_probs(cls, a_p_x_given_n: NDArray, spatial_sum_axes: Tuple[int, ...]) -> NDArray:
+        context_marginal_p_x_given_n = np.squeeze(np.nansum(a_p_x_given_n, axis=spatial_sum_axes)) #TODO 2026-09-01 15:47: - [ ] Issue, collapses to (n_contexts, n_timebins) from (n_x_bins, n_contexts, n_timebins)
+        return cls._normalize_per_timebin_context_marginal(context_marginal_p_x_given_n)
+
+
+    @classmethod
+    def _group_context_marginal(cls, context_marginal_p_x_given_n: NDArray, group_indices_list: List[List[int]]) -> NDArray:
+        grouped_context_marginal_p_x_given_n = np.stack([np.sum(context_marginal_p_x_given_n[group_indices, :], axis=0) for group_indices in group_indices_list], axis=0)
+        return cls._normalize_per_timebin_context_marginal(grouped_context_marginal_p_x_given_n)
+
+
+    @classmethod
+    def _marginalize_p_x_given_n_over_context_groups_in_position_space(cls, a_p_x_given_n: NDArray, context_dim_idx: int, spatial_sum_axes: Tuple[int, ...], group_indices_list: List[List[int]]) -> NDArray:
+        """Sum context groups in full posterior space, then marginalize spatial dims (KDiba pseudo2D order).
+
+        Matches the pre-generalization KDiba path: combine contexts at each spatial bin first,
+        sum over position, then normalize across groups per time bin (not normalize across all contexts first).
+        """
+        n_groups: int = len(group_indices_list)
+        grouped_in_position_space_shape: Tuple[int, ...] = tuple(np.shape(a_p_x_given_n)[dim_idx] if dim_idx != context_dim_idx else n_groups for dim_idx in range(a_p_x_given_n.ndim))
+        grouped_in_position_space: NDArray = np.zeros(grouped_in_position_space_shape, dtype=a_p_x_given_n.dtype)
+        for group_idx, group_indices in enumerate(group_indices_list):
+            group_context_slice: NDArray = np.take(a_p_x_given_n, group_indices, axis=context_dim_idx)
+            group_summed_in_position_space: NDArray = np.sum(group_context_slice, axis=context_dim_idx)
+            group_position_space_index: Tuple[Union[slice, int], ...] = tuple(group_idx if dim_idx == context_dim_idx else slice(None) for dim_idx in range(a_p_x_given_n.ndim))
+            grouped_in_position_space[group_position_space_index] = group_summed_in_position_space
+        ## END for group_idx, group_indices in enumerate(group_indices_list)...
+        grouped_marginal_p_x_given_n: NDArray = np.squeeze(np.nansum(grouped_in_position_space, axis=spatial_sum_axes))
+        if grouped_marginal_p_x_given_n.ndim == 1:
+            grouped_marginal_p_x_given_n = grouped_marginal_p_x_given_n.reshape(n_groups, -1)
+        return cls._normalize_per_timebin_context_marginal(grouped_marginal_p_x_given_n)
 
 
     @classmethod
@@ -3302,12 +3504,12 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
         # epochs_marginals_df = pd.DataFrame(np.hstack((epochs_directional_all_epoch_bins_marginal, epochs_track_identity_all_epoch_bins_marginal)), columns=['P_LR', 'P_RL', 'P_Long', 'P_Short'])
         # epochs_marginals_df = pd.DataFrame(np.hstack((non_marginalized_decoder_all_epoch_bins_marginal, epochs_directional_all_epoch_bins_marginal, epochs_track_identity_all_epoch_bins_marginal)), columns=['long_LR', 'long_RL', 'short_LR', 'short_RL', 'P_LR', 'P_RL', 'P_Long', 'P_Short'])
         if epoch_idx_col_name is not None:
-            track_marginal_posterior_df[epoch_idx_col_name] = track_marginal_posterior_df.index.to_numpy()
+            track_marginal_posterior_df[epoch_idx_col_name] = np.asarray(track_marginal_posterior_df.index)
             
         if len(tentative_epochs_df) == len(track_marginal_posterior_df):
             if epoch_start_t_col_name is not None:
                 assert 'start' in tentative_epochs_df
-                track_marginal_posterior_df[epoch_start_t_col_name] = tentative_epochs_df['start'].to_numpy()
+                track_marginal_posterior_df[epoch_start_t_col_name] = np.asarray(tentative_epochs_df['start'])
             # epochs_marginals_df[epoch_start_t_col_name] = epochs_df['start'].to_numpy()
             # epochs_marginals_df['stop'] = epochs_epochs_df['stop'].to_numpy()
             # epochs_marginals_df['label'] = epochs_epochs_df['label'].to_numpy()
@@ -3318,7 +3520,7 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
             if additional_transfer_column_names is not None:
                 for a_col_name in additional_transfer_column_names:
                     if ((a_col_name in tentative_epochs_df) and (a_col_name not in track_marginal_posterior_df)):
-                        track_marginal_posterior_df[a_col_name] = tentative_epochs_df[a_col_name].to_numpy()
+                        track_marginal_posterior_df[a_col_name] = np.asarray(tentative_epochs_df[a_col_name])
                     else:
                         print(f'\tWARN: extra column: "{a_col_name}" was specified but not present in epochs_df (which has columns: {list(tentative_epochs_df.columns)}). Skipping.')
                      
@@ -3334,299 +3536,124 @@ class DirectionalPseudo2DDecodersResult(ComputedResult):
 
     @function_attributes(short_name=None, tags=['marginal'], input_requires=[], output_provides=[], uses=[], used_by=['cls.determine_non_marginalized_decoder_likelihoods', 'AddNewDecodedEpochMarginal_MatplotlibPlotCommand.prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals', '_display_directional_merged_pf_decoded_epochs'], creation_date='2025-05-02 17:29', related_items=[])
     @classmethod
-    def build_non_marginalized_raw_posteriors(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], debug_print=False) -> List[DynamicContainer]:
-        """ only works for the all-directional coder with the four items
-        
-        Requires: filter_epochs_decoder_result.p_x_given_n_list
-        
-        Usage:
-            from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_decoded_epoch_slices
+    def build_non_marginalized_raw_posteriors(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None, debug_print=False) -> List[DynamicContainer]:
+        """Build per-epoch non-marginalized context posteriors summed over spatial dimensions.
 
-            active_decoder = all_directional_pf1D_Decoder
-            laps_plot_tuple = plot_decoded_epoch_slices(global_any_laps_epochs_obj, laps_filter_epochs_decoder_result, global_pos_df=global_session.position.to_dataframe(), xbin=active_decoder.xbin,
-                                                        name='stacked_epoch_slices_matplotlib_subplots_LAPS',
-                                                        # active_marginal_fn = lambda filter_epochs_decoder_result: filter_epochs_decoder_result.marginal_y_list,
-                                                        active_marginal_fn = lambda filter_epochs_decoder_result: build_custom_marginal_over_direction(filter_epochs_decoder_result),
-                                                        )
-                                    
-                                                        
-        0: LR
-        1: RL
-        
+        Works for pseudo2D/context decoders with arbitrary `n_contexts` in 3D or 4D posteriors.
         """
-        p_x_given_n_list = cls.get_proper_p_x_given_n_list(filter_epochs_decoder_result)
-        
+        context_layout = cls._resolve_pseudo2D_context_layout(filter_epochs_decoder_result, context_names=context_names)
         custom_curr_unit_marginal_list = []
-        
-        for a_p_x_given_n in p_x_given_n_list:
-            # an_array = all_directional_laps_filter_epochs_decoder_result.p_x_given_n_list[0] # .shape # (62, 4, 236)
-            curr_array_shape = np.shape(a_p_x_given_n) # .shape # (62, 4, 236) - (n_pos_bins, 4, n_epoch_t_bins[i])
-            if debug_print:
-                print(f'a_p_x_given_n.shape: {curr_array_shape}')
-
-            assert curr_array_shape[1] == 4, f"only works with the all-directional decoder with ['long_LR', 'long_RL', 'short_LR', 'short_RL'] "
-
-            if debug_print:
-                print(f'np.shape(a_p_x_given_n): {np.shape(curr_array_shape)}')
-                
-            curr_unit_marginal_x = DynamicContainer(p_x_given_n=a_p_x_given_n, most_likely_positions_1D=None)
-            
-            if debug_print:
-                print(f'np.shape(curr_unit_posterior_list.p_x_given_n): {np.shape(curr_unit_marginal_x.p_x_given_n)}')
-            
-            # y-axis marginal:
-            curr_unit_marginal_x.p_x_given_n = np.squeeze(np.sum(a_p_x_given_n, axis=0)) # sum over all x. Result should be (4, n_epoch_t_bins[i])
-            curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n / np.sum(curr_unit_marginal_x.p_x_given_n, axis=0, keepdims=True) # sum over all four decoders for each time_bin (so there's a normalized distribution at each timestep)
-
-            ## Ensures that the marginal posterior is at least 2D:
-            if curr_unit_marginal_x.p_x_given_n.ndim == 0:
-                curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n.reshape(1, 1)
-            elif curr_unit_marginal_x.p_x_given_n.ndim == 1:
-                curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n[:, np.newaxis]
-                if debug_print:
-                    print(f'\t added dimension to curr_posterior for marginal_y: {curr_unit_marginal_x.p_x_given_n.shape}')
-            custom_curr_unit_marginal_list.append(curr_unit_marginal_x)
-        return custom_curr_unit_marginal_list
-
-    @function_attributes(short_name=None, tags=['marginal'], input_requires=[], output_provides=[], uses=[], used_by=['determine_directional_likelihoods'], creation_date='2025-05-02 17:30', related_items=[])
-    @classmethod
-    def build_custom_marginal_over_direction(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], debug_print=False) -> List[DynamicContainer]:
-        """ only works for the all-directional coder with the four items
-        
-        Requires: filter_epochs_decoder_result.p_x_given_n_list
-
-        
-        Usage:
-            from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_decoded_epoch_slices
-
-            active_decoder = all_directional_pf1D_Decoder
-            laps_plot_tuple = plot_decoded_epoch_slices(global_any_laps_epochs_obj, laps_filter_epochs_decoder_result, global_pos_df=global_session.position.to_dataframe(), xbin=active_decoder.xbin,
-                                                        name='stacked_epoch_slices_matplotlib_subplots_LAPS',
-                                                        # active_marginal_fn = lambda filter_epochs_decoder_result: filter_epochs_decoder_result.marginal_y_list,
-                                                        active_marginal_fn = lambda filter_epochs_decoder_result: build_custom_marginal_over_direction(filter_epochs_decoder_result),
-                                                        )
-                                    
-                                                        
-        0: LR
-        1: RL
-        
-        """
-        p_x_given_n_list = cls.get_proper_p_x_given_n_list(filter_epochs_decoder_result)
-        
-        custom_curr_unit_marginal_list = []
-        
-        ## Make sure it is the Pseudo2D (all-directional) decoder by checking shape:
-        p_x_given_n_list_second_dim_sizes = np.array([np.shape(a_p_x_given_n)[1] for a_p_x_given_n in p_x_given_n_list])
-        is_pseudo2D_decoder = np.all((p_x_given_n_list_second_dim_sizes == 4)) # only works with the Pseudo2D (all-directional) decoder with posteriors with .shape[1] == 4, corresponding to ['long_LR', 'long_RL', 'short_LR', 'short_RL']
-        if not is_pseudo2D_decoder:
-            raise ValueError(f"this only works with the Pseudo2D (all-directional) decoder with posteriors with .shape[1] == 4, corresponding to ['long_LR', 'long_RL', 'short_LR', 'short_RL'] but p_x_given_n_list_second_dim_sizes: {p_x_given_n_list_second_dim_sizes} ")
-        
-        for a_p_x_given_n in p_x_given_n_list:
-            # an_array = all_directional_laps_filter_epochs_decoder_result.p_x_given_n_list[0] # .shape # (62, 4, 236)
+        for a_p_x_given_n in context_layout.p_x_given_n_list:
             curr_array_shape = np.shape(a_p_x_given_n)
             if debug_print:
                 print(f'a_p_x_given_n.shape: {curr_array_shape}')
+            assert curr_array_shape[context_layout.context_dim_idx] == context_layout.n_contexts, f"expected n_contexts: {context_layout.n_contexts} at context_dim_idx: {context_layout.context_dim_idx}, but curr_array_shape: {curr_array_shape}, context_names: {context_layout.context_names}"
+            curr_unit_marginal_x = DynamicContainer(p_x_given_n=a_p_x_given_n, most_likely_positions_1D=None)
+            curr_unit_marginal_x.p_x_given_n = cls._marginalize_p_x_given_n_to_context_probs(a_p_x_given_n, context_layout.spatial_sum_axes)
+            custom_curr_unit_marginal_list.append(curr_unit_marginal_x)
+        ## END for a_p_x_given_n in context_layout.p_x_given_n_list...
+        return custom_curr_unit_marginal_list
 
-            assert curr_array_shape[1] == 4, f"curr_array_shape: {curr_array_shape} but this only works with the Pseudo2D (all-directional) decoder with posteriors with .shape[1] == 4, corresponding to ['long_LR', 'long_RL', 'short_LR', 'short_RL'] "
 
-            out_p_x_given_n = np.zeros((curr_array_shape[0], 2, curr_array_shape[-1]))
-            ## I don't want to use np.nansum(...) here because I DO want to propgate NaNs if one of the elements are NaN:
-            out_p_x_given_n[:, 0, :] = (a_p_x_given_n[:, 0, :] + a_p_x_given_n[:, 2, :]) # LR_marginal = long_LR + short_LR
-            out_p_x_given_n[:, 1, :] = (a_p_x_given_n[:, 1, :] + a_p_x_given_n[:, 3, :]) # RL_marginal = long_RL + short_RL
+    @function_attributes(short_name=None, tags=['marginal'], input_requires=[], output_provides=[], uses=[], used_by=['determine_directional_likelihoods'], creation_date='2025-05-02 17:30', related_items=[])
+    @classmethod
+    def build_custom_marginal_over_direction(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None, debug_print=False) -> List[DynamicContainer]:
+        """Marginalize pseudo2D/context posteriors over direction groups inferred from context names.
 
-            normalized_out_p_x_given_n = out_p_x_given_n
-
-            input_array = normalized_out_p_x_given_n
-
+        For KDiba linear-track 4-context decoders this yields [LR, RL]. Requires resolvable direction groups.
+        """
+        context_layout = cls._resolve_pseudo2D_context_layout(filter_epochs_decoder_result, context_names=context_names)
+        if context_layout.direction_group_indices is None:
+            raise ValueError(f"Cannot infer direction groups for context_names: {context_layout.context_names} (n_contexts={context_layout.n_contexts}).")
+        lr_context_indices, rl_context_indices = context_layout.direction_group_indices
+        custom_curr_unit_marginal_list = []
+        for a_p_x_given_n in context_layout.p_x_given_n_list:
+            curr_array_shape = np.shape(a_p_x_given_n)
             if debug_print:
-                print(f'np.shape(input_array): {np.shape(input_array)}')
-            # custom marginal over long/short, leaving only LR/RL:
-            curr_unit_marginal_y = DynamicContainer(p_x_given_n=None, most_likely_positions_1D=None)
-            curr_unit_marginal_y.p_x_given_n = input_array
-            
-            # y-axis marginal:
-            curr_unit_marginal_y.p_x_given_n = np.squeeze(np.sum(input_array, axis=0)) # sum over all x. Result should be [y_bins x time_bins]
-
-            curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n / np.sum(curr_unit_marginal_y.p_x_given_n, axis=0, keepdims=True) # sum over all directions for each time_bin (so there's a normalized distribution at each timestep)
-
+                print(f'a_p_x_given_n.shape: {curr_array_shape}')
+            assert curr_array_shape[context_layout.context_dim_idx] == context_layout.n_contexts, f"expected n_contexts: {context_layout.n_contexts} at context_dim_idx: {context_layout.context_dim_idx}, but curr_array_shape: {curr_array_shape}, context_names: {context_layout.context_names}"
+            directional_marginal_p_x_given_n = cls._marginalize_p_x_given_n_over_context_groups_in_position_space(a_p_x_given_n, context_layout.context_dim_idx, context_layout.spatial_sum_axes, group_indices_list=[lr_context_indices, rl_context_indices])
+            curr_unit_marginal_y = DynamicContainer(p_x_given_n=directional_marginal_p_x_given_n, most_likely_positions_1D=None)
             if debug_print:
                 print(f'np.shape(curr_unit_marginal_y.p_x_given_n): {np.shape(curr_unit_marginal_y.p_x_given_n)}')
-            
-            ## Ensures that the marginal posterior is at least 2D:
-            # print(f"curr_unit_marginal_y.p_x_given_n.ndim: {curr_unit_marginal_y.p_x_given_n.ndim}")
-            # assert curr_unit_marginal_y.p_x_given_n.ndim >= 2
-            if curr_unit_marginal_y.p_x_given_n.ndim == 0:
-                curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n.reshape(1, 1)
-            elif curr_unit_marginal_y.p_x_given_n.ndim == 1:
-                curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n[:, np.newaxis]
-                if debug_print:
-                    print(f'\t added dimension to curr_posterior for marginal_y: {curr_unit_marginal_y.p_x_given_n.shape}')
             custom_curr_unit_marginal_list.append(curr_unit_marginal_y)
+
+        ## END for a_p_x_given_n in p_x_given_n_list...
+
         return custom_curr_unit_marginal_list
 
 
     @function_attributes(short_name=None, tags=['marginal'], input_requires=[], output_provides=[], uses=[], used_by=['determine_long_short_likelihoods', 'prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals'], creation_date='2025-05-02 17:30', related_items=[])
     @classmethod
-    def build_custom_marginal_over_long_short(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], debug_print=False) -> List[DynamicContainer]:
-        """ only works for the all-directional coder with the four items
-        
-        Usage:
-            from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_decoded_epoch_slices
+    def build_custom_marginal_over_long_short(cls, filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None, debug_print=False) -> List[DynamicContainer]:
+        """Marginalize pseudo2D/context posteriors over track-identity groups inferred from context names.
 
-            active_decoder = all_directional_pf1D_Decoder
-            laps_plot_tuple = plot_decoded_epoch_slices(global_any_laps_epochs_obj, laps_filter_epochs_decoder_result, global_pos_df=global_session.position.to_dataframe(), xbin=active_decoder.xbin,
-                                                        name='stacked_epoch_slices_matplotlib_subplots_LAPS',
-                                                        # active_marginal_fn = lambda filter_epochs_decoder_result: filter_epochs_decoder_result.marginal_y_list,
-                                                        active_marginal_fn = lambda filter_epochs_decoder_result: build_custom_marginal_over_long_short(filter_epochs_decoder_result),
-                                                        )
-                                    
-                                                        
-        0: LR
-        1: RL
-        
+        For KDiba linear-track 4-context decoders this yields [Long, Short]. Requires resolvable track-identity groups.
         """
-        p_x_given_n_list = cls.get_proper_p_x_given_n_list(filter_epochs_decoder_result)
-        
+        context_layout = cls._resolve_pseudo2D_context_layout(filter_epochs_decoder_result, context_names=context_names)
+        if context_layout.track_identity_group_indices is None:
+            raise ValueError(f"Cannot infer track-identity groups for context_names: {context_layout.context_names} (n_contexts={context_layout.n_contexts}).")
+        long_context_indices, short_context_indices = context_layout.track_identity_group_indices
         custom_curr_unit_marginal_list = []
-        
-        for a_p_x_given_n in p_x_given_n_list:
-            # an_array = all_directional_laps_filter_epochs_decoder_result.p_x_given_n_list[0] # .shape # (62, 4, 236)
+        for a_p_x_given_n in context_layout.p_x_given_n_list:
             curr_array_shape = np.shape(a_p_x_given_n)
             if debug_print:
                 print(f'a_p_x_given_n.shape: {curr_array_shape}')
-            # ['long_LR', 'long_RL', 'short_LR', 'short_RL']
-            # (['long', 'long', 'short', 'short'])
-            # (n_neurons, is_long, is_LR, pos_bins)
-            assert curr_array_shape[1] == 4, f"only works with the all-directional decoder with ['long_LR', 'long_RL', 'short_LR', 'short_RL'] "
-
-            # out_p_x_given_n = np.zeros((curr_array_shape[0], 2, curr_array_shape[-1]))
-            # out_p_x_given_n[:, 0, :] = (a_p_x_given_n[:, 0, :] + a_p_x_given_n[:, 2, :]) # LR_marginal = long_LR + short_LR
-            # out_p_x_given_n[:, 1, :] = (a_p_x_given_n[:, 1, :] + a_p_x_given_n[:, 3, :]) # RL_marginal = long_RL + short_RL
-
-            # Extract the Long/Short items
-            out_p_x_given_n = np.zeros((curr_array_shape[0], 2, curr_array_shape[-1]))
-            out_p_x_given_n[:, 0, :] = (a_p_x_given_n[:, 0, :] + a_p_x_given_n[:, 1, :]) # Long_marginal = long_LR + long_RL 
-            out_p_x_given_n[:, 1, :] = (a_p_x_given_n[:, 2, :] + a_p_x_given_n[:, 3, :]) # Short_marginal = short_LR + short_RL
-            # normalized_out_p_x_given_n = out_p_x_given_n / np.sum(out_p_x_given_n, axis=1) # , keepdims=True
-            normalized_out_p_x_given_n = out_p_x_given_n
-            # reshaped_p_x_given_n = np.reshape(a_p_x_given_n, (curr_array_shape[0], 2, 2, curr_array_shape[-1]))
-            # assert np.array_equiv(reshaped_p_x_given_n[:,0,0,:], a_p_x_given_n[:, 0, :]) # long_LR
-            # assert np.array_equiv(reshaped_p_x_given_n[:,1,0,:], a_p_x_given_n[:, 2, :]) # short_LR
-
-            # print(f'np.shape(reshaped_p_x_given_n): {np.shape(reshaped_p_x_given_n)}')
-
-            # input_array = a_p_x_given_n
-            # input_array = normalized_reshaped_p_x_given_n
-            input_array = normalized_out_p_x_given_n
-
+            assert curr_array_shape[context_layout.context_dim_idx] == context_layout.n_contexts, f"expected n_contexts: {context_layout.n_contexts} at context_dim_idx: {context_layout.context_dim_idx}, but curr_array_shape: {curr_array_shape}, context_names: {context_layout.context_names}"
+            track_identity_marginal_p_x_given_n = cls._marginalize_p_x_given_n_over_context_groups_in_position_space(a_p_x_given_n, context_layout.context_dim_idx, context_layout.spatial_sum_axes, group_indices_list=[long_context_indices, short_context_indices])
+            curr_unit_marginal_x = DynamicContainer(p_x_given_n=track_identity_marginal_p_x_given_n, most_likely_positions_1D=None)
             if debug_print:
-                print(f'np.shape(input_array): {np.shape(input_array)}')
-            # custom marginal over long/short, leaving only LR/RL:
-            curr_unit_marginal_x = DynamicContainer(p_x_given_n=None, most_likely_positions_1D=None)
-            curr_unit_marginal_x.p_x_given_n = input_array
-            
-            # Collapse the 2D position posterior into two separate 1D (X & Y) marginal posteriors. Be sure to re-normalize each marginal after summing
-            # curr_unit_marginal_y.p_x_given_n = np.squeeze(np.sum(input_array, 1)) # sum over all y. Result should be [x_bins x time_bins]
-            # curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n / np.sum(curr_unit_marginal_y.p_x_given_n, axis=0) # sum over all positions for each time_bin (so there's a normalized distribution at each timestep)
-        
-            # y-axis marginal:
-            curr_unit_marginal_x.p_x_given_n = np.squeeze(np.sum(input_array, axis=0)) # sum over all x. Result should be [y_bins x time_bins]
-            # curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n / np.sum(curr_unit_marginal_y.p_x_given_n, axis=1, keepdims=True) # sum over all positions for each time_bin (so there's a normalized distribution at each timestep)
-
-            curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n / np.sum(curr_unit_marginal_x.p_x_given_n, axis=0, keepdims=True) # sum over all directions for each time_bin (so there's a normalized distribution at each timestep)
-
-            # curr_unit_marginal_y.p_x_given_n = np.squeeze(np.sum(input_array, axis=1)) # sum over all x. Result should be [y_bins x time_bins]
-            # curr_unit_marginal_y.p_x_given_n = curr_unit_marginal_y.p_x_given_n / np.sum(curr_unit_marginal_y.p_x_given_n, axis=0) # sum over all positions for each time_bin (so there's a normalized distribution at each timestep)
-            if debug_print:
-                print(f'np.shape(curr_unit_marginal_y.p_x_given_n): {np.shape(curr_unit_marginal_x.p_x_given_n)}')
-            
-            ## Ensures that the marginal posterior is at least 2D:
-            # print(f"curr_unit_marginal_y.p_x_given_n.ndim: {curr_unit_marginal_y.p_x_given_n.ndim}")
-            # assert curr_unit_marginal_y.p_x_given_n.ndim >= 2
-            if curr_unit_marginal_x.p_x_given_n.ndim == 0:
-                curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n.reshape(1, 1)
-            elif curr_unit_marginal_x.p_x_given_n.ndim == 1:
-                curr_unit_marginal_x.p_x_given_n = curr_unit_marginal_x.p_x_given_n[:, np.newaxis]
-                if debug_print:
-                    print(f'\t added dimension to curr_posterior for marginal_y: {curr_unit_marginal_x.p_x_given_n.shape}')
+                print(f'np.shape(curr_unit_marginal_x.p_x_given_n): {np.shape(curr_unit_marginal_x.p_x_given_n)}')
             custom_curr_unit_marginal_list.append(curr_unit_marginal_x)
+        ## END for a_p_x_given_n in context_layout.p_x_given_n_list...
         return custom_curr_unit_marginal_list
-        
+
+
+    @classmethod
+    def _aggregate_per_timebin_marginal_over_epoch(cls, p_x_given_n: NDArray) -> NDArray:
+        """Equal-weight mean of finite time columns. (n_contexts, n_t) -> (n_contexts,). All-masked epoch is NaN, not 0."""
+        context_mass: NDArray = np.nansum(p_x_given_n, axis=-1)
+        total_mass: float = float(np.nansum(p_x_given_n))
+        if (not np.isfinite(total_mass)) or (total_mass == 0.0):
+            return np.full(np.shape(context_mass), np.nan, dtype=float)
+        return context_mass / total_mass
+
+
     # Higher-level likelihood access functions ___________________________________________________________________________ #
     @function_attributes(short_name=None, tags=['marginal', 'MAIN'], input_requires=[], output_provides=[], uses=['cls.build_custom_marginal_over_direction'], used_by=['DecodedFilterEpochsResult.perform_compute_marginals'], creation_date='2025-04-01 00:00', related_items=[])
     @classmethod
-    def determine_directional_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult]) -> DecodedMarginalResultTuple:
-        """ 
-
-        determine_directional_likelihoods
-
-        directional_marginals, directional_all_epoch_bins_marginal, most_likely_direction_from_decode, is_most_likely_direction_LR_dir = DirectionalPseudo2DDecodersResult.determine_directional_likelihoods(directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result)
-
-        0: LR
-        1: RL
-        
-        """
-        directional_marginals: List[DynamicContainer] = cls.build_custom_marginal_over_direction(all_directional_laps_filter_epochs_decoder_result)
+    def determine_directional_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None) -> DecodedMarginalResultTuple:
+        """Compute per-epoch direction marginals (e.g. [LR, RL]) from pseudo2D/context posteriors."""
+        directional_marginals: List[DynamicContainer] = cls.build_custom_marginal_over_direction(all_directional_laps_filter_epochs_decoder_result, context_names=context_names)
         if len(directional_marginals) == 0:
             raise ValueError(f'No values!')
-        
-        # gives the likelihood of [LR, RL] for each epoch using information from both Long/Short:
-        directional_all_epoch_bins_marginal = np.stack([np.sum(v.p_x_given_n, axis=-1)/np.sum(v.p_x_given_n, axis=(-2, -1)) for v in directional_marginals], axis=0) # sum over all time-bins within the epoch to reach a consensus
-        
-        # Compute the likelihood of [LR, RL] for each epoch using information from both Long/Short
-        # directional_all_epoch_bins_marginal = np.stack([
-        #     np.nansum(v.p_x_given_n, axis=-1) / np.maximum(np.nansum(v.p_x_given_n, axis=(-2, -1)), _prevent_div_by_zero_epsilon)
-        #     for v in directional_marginals
-        # ], axis=0)  # sum over all time-bins within the epoch to reach a consensus
-
-        # Find the indicies via this method:
-        most_likely_direction_from_decoder = np.argmax(directional_all_epoch_bins_marginal, axis=1) # consistent with 'lap_dir' columns. for LR_dir, values become more positive with time
-        is_most_likely_direction_LR_dir = np.logical_not(most_likely_direction_from_decoder) # consistent with 'is_LR_dir' column. for LR_dir, values become more positive with time
+        directional_all_epoch_bins_marginal = np.stack([cls._aggregate_per_timebin_marginal_over_epoch(v.p_x_given_n) for v in directional_marginals], axis=0)
+        most_likely_direction_from_decoder = np.argmax(directional_all_epoch_bins_marginal, axis=1)
+        is_most_likely_direction_LR_dir = np.logical_not(most_likely_direction_from_decoder)
         return directional_marginals, directional_all_epoch_bins_marginal, most_likely_direction_from_decoder, is_most_likely_direction_LR_dir
     
+
     @function_attributes(short_name=None, tags=['marginal', 'MAIN'], input_requires=[], output_provides=[], uses=['cls.build_custom_marginal_over_direction'], used_by=['DecodedFilterEpochsResult.perform_compute_marginals'], creation_date='2025-04-01 00:00', related_items=[])
     @classmethod
-    def determine_long_short_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult]) -> DecodedMarginalResultTuple:
-        """ 
-        
-        laps_track_identity_marginals = DirectionalPseudo2DDecodersResult.determine_long_short_likelihoods(directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result)
-        track_identity_marginals, track_identity_all_epoch_bins_marginal, most_likely_track_identity_from_decoder, is_most_likely_track_identity_Long = laps_track_identity_marginals
-        
-        0: Long
-        1: Short
-        
-        """
-        track_identity_marginals: List[DynamicContainer] = cls.build_custom_marginal_over_long_short(all_directional_laps_filter_epochs_decoder_result)
-        
-        # gives the likelihood of [LR, RL] for each epoch using information from both Long/Short:
-        track_identity_all_epoch_bins_marginal = np.stack([np.sum(v.p_x_given_n, axis=-1)/np.sum(v.p_x_given_n, axis=(-2, -1)) for v in track_identity_marginals], axis=0) # sum over all time-bins within the epoch to reach a consensus
-
-        # Find the indicies via this method:
-        most_likely_track_identity_from_decoder = np.argmax(track_identity_all_epoch_bins_marginal, axis=1) # consistent with 'lap_dir' columns. for LR_dir, values become more positive with time
-        is_most_likely_track_identity_Long = np.logical_not(most_likely_track_identity_from_decoder) # consistent with 'is_LR_dir' column. for LR_dir, values become more positive with time
+    def determine_long_short_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None) -> DecodedMarginalResultTuple:
+        """Compute per-epoch track-identity marginals (e.g. [Long, Short]) from pseudo2D/context posteriors."""
+        track_identity_marginals: List[DynamicContainer] = cls.build_custom_marginal_over_long_short(all_directional_laps_filter_epochs_decoder_result, context_names=context_names)
+        track_identity_all_epoch_bins_marginal = np.stack([cls._aggregate_per_timebin_marginal_over_epoch(v.p_x_given_n) for v in track_identity_marginals], axis=0)
+        most_likely_track_identity_from_decoder = np.argmax(track_identity_all_epoch_bins_marginal, axis=1)
+        is_most_likely_track_identity_Long = np.logical_not(most_likely_track_identity_from_decoder)
         return track_identity_marginals, track_identity_all_epoch_bins_marginal, most_likely_track_identity_from_decoder, is_most_likely_track_identity_Long
 
 
     @function_attributes(short_name=None, tags=['marginal', 'MAIN'], input_requires=[], output_provides=[], uses=['cls.build_custom_marginal_over_direction'], used_by=['DecodedFilterEpochsResult.perform_compute_marginals'], creation_date='2025-04-01 00:00', related_items=[])
     @classmethod
-    def determine_non_marginalized_decoder_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], debug_print=False) -> Tuple[List[DynamicContainer], NDArray[float], NDArray[int], pd.DataFrame]:
-        """ 
-        
-        non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df = DirectionalPseudo2DDecodersResult.determine_non_marginalized_decoder_likelihoods(directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result)
-        
-        
-        [(4, 47), (4, 31), (4, 33), ]
-        
-        """
-        non_marginalized_decoder_marginals: List[DynamicContainer] = cls.build_non_marginalized_raw_posteriors(all_directional_laps_filter_epochs_decoder_result, debug_print=debug_print) # each P-x[i].shape: (4, n_epoch_t_bins[i])
-        # gives the likelihood of [LR, RL] for each epoch using information from both Long/Short:
-        non_marginalized_decoder_all_epoch_bins_marginal = np.stack([np.sum(v.p_x_given_n, axis=-1)/np.sum(v.p_x_given_n, axis=(-2, -1)) for v in non_marginalized_decoder_marginals], axis=0) # sum over all time-bins within the epoch to reach a consensus .shape: (4, )
-
-        # non_marginalized_decoder_all_epoch_bins_marginal.shape: [n_epochs, 4]
-        most_likely_decoder_idxs = np.argmax(non_marginalized_decoder_all_epoch_bins_marginal, axis=1) # consistent with 'lap_dir' columns. for LR_dir, values become more positive with time | most_likely_decoder_idxs will always contain valid indices, not NaN.
-        # build the dataframe:
-        assert (np.shape(non_marginalized_decoder_all_epoch_bins_marginal)[1] == 4), f"shape of non_marginalized_decoder_all_epoch_bins_marginal must be 4 (corresponding to the 4 decoders) but instead np.shape(non_marginalized_decoder_all_epoch_bins_marginal): {np.shape(non_marginalized_decoder_all_epoch_bins_marginal)}"
-        non_marginalized_decoder_all_epoch_bins_decoder_probs_df: pd.DataFrame = pd.DataFrame(non_marginalized_decoder_all_epoch_bins_marginal, columns=['long_LR', 'long_RL', 'short_LR', 'short_RL'])
+    def determine_non_marginalized_decoder_likelihoods(cls, all_directional_laps_filter_epochs_decoder_result: Union[List[NDArray], List[DynamicContainer], NDArray, DecodedFilterEpochsResult], context_names: Optional[List[str]]=None, debug_print=False) -> Tuple[List[DynamicContainer], NDArray[float], NDArray[int], pd.DataFrame]:
+        """Compute per-epoch likelihoods for each context/decoder without marginalizing over context."""
+        context_layout = cls._resolve_pseudo2D_context_layout(all_directional_laps_filter_epochs_decoder_result, context_names=context_names)
+        non_marginalized_decoder_marginals: List[DynamicContainer] = cls.build_non_marginalized_raw_posteriors(all_directional_laps_filter_epochs_decoder_result, context_names=list(context_layout.context_names), debug_print=debug_print)
+        non_marginalized_decoder_all_epoch_bins_marginal = np.stack([cls._aggregate_per_timebin_marginal_over_epoch(v.p_x_given_n) for v in non_marginalized_decoder_marginals], axis=0)
+        most_likely_decoder_idxs = np.argmax(non_marginalized_decoder_all_epoch_bins_marginal, axis=1)
+        assert np.shape(non_marginalized_decoder_all_epoch_bins_marginal)[1] == context_layout.n_contexts, f"shape of non_marginalized_decoder_all_epoch_bins_marginal must match n_contexts ({context_layout.n_contexts}) but instead np.shape(non_marginalized_decoder_all_epoch_bins_marginal): {np.shape(non_marginalized_decoder_all_epoch_bins_marginal)}"
+        non_marginalized_decoder_all_epoch_bins_decoder_probs_df: pd.DataFrame = pd.DataFrame(non_marginalized_decoder_all_epoch_bins_marginal, columns=list(context_layout.context_names))
         return non_marginalized_decoder_marginals, non_marginalized_decoder_all_epoch_bins_marginal, most_likely_decoder_idxs, non_marginalized_decoder_all_epoch_bins_decoder_probs_df
 
 
@@ -4096,6 +4123,22 @@ class DirectionalDecodersContinuouslyDecodedResult(ComputedResult):
             return {k:v.get('pseudo2D', None) for k, v in self.continuously_decoded_result_cache_dict.items()}   
 
 
+    def get_continuously_decoded_dict(self, key: Union[float, DecodingContinuousCacheKey], slideby: Optional[float] = None) -> Optional[Dict[str, DecodedFilterEpochsResult]]:
+        """Lookup cached continuous decode dict by float W or (W, H) key."""
+        if self.continuously_decoded_result_cache_dict is None:
+            return None
+        ck: DecodingContinuousCacheKey = normalize_continuous_decoding_cache_lookup_key(key, slideby)
+        return self.continuously_decoded_result_cache_dict.get(ck, None)
+
+
+    def get_continuously_decoded_pseudo2D(self, key: Union[float, DecodingContinuousCacheKey], slideby: Optional[float] = None) -> Optional[DecodedFilterEpochsResult]:
+        """Lookup cached pseudo2D continuous decode by float W or (W, H) key."""
+        continuously_decoded_dict = self.get_continuously_decoded_dict(key, slideby=slideby)
+        if continuously_decoded_dict is None:
+            return None
+        return continuously_decoded_dict.get('pseudo2D', None)
+
+
     @function_attributes(short_name=None, tags=['pseudo2D', 'timeline-track', '1D', 'split-to-1D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-02-26 07:23', related_items=['pyphoplacecellanalysis.Analysis.Decoder.reconstruction.DecodedFilterEpochsResult.split_pseudo2D_result_to_1D_result'])
     def split_pseudo2D_continuous_result_to_1D_continuous_result(self, pseudo2D_decoder_names_list: Optional[str]=None, debug_print=False):
         """ Get 1D representations of the Pseudo2D track (4 decoders) so they can be plotted on seperate tracks and bin-debugged independently.
@@ -4193,15 +4236,15 @@ class DirectionalDecodersContinuouslyDecodedResult(ComputedResult):
                 
                 ## Copied from `pyphoplacecellanalysis.Analysis.Decoder.reconstruction.DecodedFilterEpochsResult.split_pseudo2D_result_to_1D_result`
                 # #TODO 2025-06-13 14:29: - [X] fix busted-up columns: ['most_likely_position_indicies_list', 'most_likely_positions'
-                output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies = np.squeeze(np.argmax(output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].p_x_given_n, axis=0))   # average along time dimension
+                _flat = np.asarray(np.squeeze(output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].p_x_given_n), dtype=float)
+                if np.ndim(_flat) < 2:
+                    _flat = _flat.reshape(-1, 1)
+                _flat_idxs, _ = BasePositionDecoder.perform_compute_most_likely_positions(_flat, original_position_data_shape=(_flat.shape[0],))
+                output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies = np.squeeze(_flat_idxs)
 
-                if (xbin_centers is not None) and (ybin_centers is not None):
-                    ## NOTE: I think 2D position decoding isn't implemented here.
-                    # much more efficient than the other implementation. Result is # (85844, 2)
-                    output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions = np.vstack((xbin_centers[output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies[0,:]], self.ybin_centers[output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies[1,:]])).T
-                elif (xbin_centers is not None):
-                    # 1D Decoder case:
-                    output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions = np.squeeze(xbin_centers[output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies])
+                if (xbin_centers is not None):
+                    # Split-to-1D posteriors are always 1D along position; map -1 → NaN via safe lookup:
+                    output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions = BasePositionDecoder.perform_lookup_most_likely_positions(output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_position_indicies, xbin_centers=xbin_centers, ybin_centers=None, ndim=1)
                 else:
                     output_pseudo2D_split_to_1D_continuous_results_dict[a_decoder_name].most_likely_positions = []
                 # #TODO 2025-06-13 14:30: - [ ] Finish recomputing marginals
@@ -4507,6 +4550,28 @@ class DecoderDecodedEpochsResult(ComputedResult):
 
 
     @classmethod
+    def _assign_boolean_column_from_loc_indicies(cls, a_df: pd.DataFrame, column_name: str, loc_indicies) -> int:
+        """Set `column_name` True at dataframe *index labels*.
+
+        `find_data_indicies_from_epoch_times` uses `.idxmin()`, which returns `.loc` labels, not positional `.iloc` rows.
+        After `dropna()` the frame can be shorter than those labels (e.g. label 676 vs 669 rows), so `.iloc` raises IndexError.
+        Returns the number of rows set to True.
+        """
+        a_df[column_name] = False
+        if loc_indicies is None:
+            return 0
+        loc_indicies = np.atleast_1d(loc_indicies)
+        loc_indicies = loc_indicies[pd.notna(loc_indicies)]
+        if len(loc_indicies) == 0:
+            return 0
+        match_mask = a_df.index.isin(loc_indicies)
+        n_set: int = int(np.count_nonzero(match_mask))
+        if n_set > 0:
+            a_df.loc[match_mask, column_name] = True
+        return n_set
+
+
+    @classmethod
     @function_attributes(short_name=None, tags=['user-annotations', 'column', 'epoch', 'is_valid_epoch'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-03-04 00:00', related_items=[])
     def try_add_is_epoch_boolean_column(cls, a_df: pd.DataFrame, any_good_selected_epoch_times: NDArray, new_column_name:str='is_valid_epoch', t_column_names=None, atol:float=0.01, not_found_action='skip_index', debug_print=False) -> bool:
         """ tries to add a 'new_column_name' column to the dataframe. 
@@ -4526,10 +4591,8 @@ class DecoderDecodedEpochsResult(ComputedResult):
             return False
 
         # print(f'\t succeded at getting indicies! for {a_df_name}. got {len(any_good_selected_epoch_indicies)} indicies!')
-        a_df[new_column_name] = False
-        # a_df[new_column_name].iloc[any_good_selected_epoch_indicies] = True
-        a_df[new_column_name].loc[any_good_selected_epoch_indicies] = True
-        # a_df[new_column_name].loc[a_df.index.to_numpy()[any_good_selected_epoch_indicies]] = True # IndexError: index 392 is out of bounds for axis 0 with size 390
+        # `.idxmin()` returns loc labels; do not use `.iloc` (IndexError after dropna, e.g. 676 vs 669 rows)
+        cls._assign_boolean_column_from_loc_indicies(a_df, column_name=new_column_name, loc_indicies=any_good_selected_epoch_indicies)
         return True
 
 
@@ -4891,8 +4954,11 @@ class DecoderDecodedEpochsResult(ComputedResult):
                         
                     if any_good_selected_epoch_indicies is not None:
                         print(f'\t succeded at getting {len(any_good_selected_epoch_indicies)} selected indicies (of {num_valid_epoch_times} user selections) for {a_df_name}. got {len(any_good_selected_epoch_indicies)} indicies!')
-                        a_df['is_user_annotated_epoch'] = False
-                        a_df['is_user_annotated_epoch'].iloc[any_good_selected_epoch_indicies] = True
+                        try:
+                            cls._assign_boolean_column_from_loc_indicies(a_df, column_name='is_user_annotated_epoch', loc_indicies=any_good_selected_epoch_indicies)
+                        except Exception as e:
+                            print(f'WARNING: trying to set is_user_annotated_epoch FAILED: {e}, leaving all False')
+                            a_df['is_user_annotated_epoch'] = False
                     else:
                         print(f'\t failed all methods for annotations')
 
@@ -4916,12 +4982,8 @@ class DecoderDecodedEpochsResult(ComputedResult):
                         
                     if any_good_selected_epoch_indicies is not None:
                         print(f'\t succeded at getting {len(any_good_selected_epoch_indicies)} selected indicies (of {num_valid_epoch_times} valid filter epoch times) for {a_df_name}. got {len(any_good_selected_epoch_indicies)} indicies!')
-                        a_df['is_valid_epoch'] = False
-
                         try:
-                            a_df['is_valid_epoch'].iloc[any_good_selected_epoch_indicies] = True
-                            # a_df['is_valid_epoch'].loc[any_good_selected_epoch_indicies] = True
-
+                            cls._assign_boolean_column_from_loc_indicies(a_df, column_name='is_valid_epoch', loc_indicies=any_good_selected_epoch_indicies)
                         except Exception as e:
                             print(f'WARNING: trying to get whether the epochs are valid FAILED probably, 2024-06-28 custom computed epochs thing: {e}, just setting all to True')
                             a_df['is_valid_epoch'] = True
@@ -5112,6 +5174,22 @@ def _workaround_validate_has_directional_decoded_epochs_heuristic_scoring(curr_a
     return True
 
 
+def _workaround_validate_has_spatial_subsequence_extraction(curr_active_pipeline, computation_filter_name='maze') -> bool:
+    """True when the spatial-subsequence and posterior-flow frames are stored (empty frames count; a missing attribute does not)."""
+    from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequencesResult
+
+    spatial_result = curr_active_pipeline.global_computation_results.computed_data.get('SpatialSubsequences', None)
+    if not isinstance(spatial_result, SpatialSubsequencesResult):
+        return False
+    if not isinstance(getattr(spatial_result, 'spatial_subsequences_df', None), pd.DataFrame):
+        return False
+    if not isinstance(getattr(spatial_result, 'spatial_subsequences_v2_df', None), pd.DataFrame):
+        return False
+    if not isinstance(getattr(spatial_result, 'posterior_flow_trajectories_df', None), pd.DataFrame):
+        return False
+    return True
+
+
 
 
 # ---------------------------------------------------------------------------- #
@@ -5158,6 +5236,7 @@ class MeasuredDecodedPositionComparison(UnpackableMixin, object):
     measured_positions_dfs_list: List[pd.DataFrame] = field()
     decoded_positions_df_list: List[pd.DataFrame] = field()
     decoded_measured_diff_df: pd.DataFrame = field()
+    decoded_measured_bin_diff_df: pd.DataFrame = field(factory=pd.DataFrame)  # long per-time-bin rows within test epochs (all bins; see is_valid)
     
 @define(slots=False)
 class CustomDecodeEpochsResult(UnpackableMixin):
@@ -5178,14 +5257,16 @@ class CustomDecodeEpochsResult(UnpackableMixin):
     
 
     @classmethod
-    def init_from_single_decoder_decoding_result_and_measured_pos_df(cls, a_decoder_decoding_result: DecodedFilterEpochsResult, global_measured_position_df: pd.DataFrame, pfND_Decoder: Optional[BasePositionDecoder]=None, debug_print:bool=False) -> "CustomDecodeEpochsResult":
+    def init_from_single_decoder_decoding_result_and_measured_pos_df(cls, a_decoder_decoding_result: DecodedFilterEpochsResult, global_measured_position_df: pd.DataFrame, pfND_Decoder: Optional[BasePositionDecoder]=None, debug_print:bool=False, measured_pos_column_name: str = 'lin_pos', is_time_bin_active_list: Optional[List[NDArray]]=None) -> "CustomDecodeEpochsResult":
         """ compare the decoded most-likely-positions and the measured positions interpolated to the same time bins.
         
          all_directional_laps_filter_epochs_decoder_custom_result: CustomDecodeEpochsResult = CustomDecodeEpochsResult.init_from_single_decoder_decoding_result_and_measured_pos_df(a_decoder_decoding_result=deepcopy(all_directional_laps_filter_epochs_decoder_result), global_measured_position_df=deepcopy(curr_active_pipeline.sess.position.to_dataframe()).dropna(subset=['lap']))
          all_directional_laps_filter_epochs_decoder_custom_result
+
+        is_time_bin_active_list: optional per-epoch boolean masks from spike-count masking; when provided, only active (non-masked) bins enter median abs-error terms.
         """
         # all_directional_laps_filter_epochs_decoder_custom_result: MeasuredDecodedPositionComparison = cls.build_single_measured_decoded_position_comparison(a_decoder_decoding_result=deepcopy(all_directional_laps_filter_epochs_decoder_result), global_measured_position_df=deepcopy(curr_active_pipeline.sess.position.to_dataframe()).dropna(subset=['lap']))
-        a_custom_decoder_decoding_result = cls(measured_decoded_position_comparion=cls.build_single_measured_decoded_position_comparison(a_decoder_decoding_result=a_decoder_decoding_result, global_measured_position_df=global_measured_position_df),
+        a_custom_decoder_decoding_result = cls(measured_decoded_position_comparion=cls.build_single_measured_decoded_position_comparison(a_decoder_decoding_result=a_decoder_decoding_result, global_measured_position_df=global_measured_position_df, measured_pos_column_name=measured_pos_column_name, is_time_bin_active_list=is_time_bin_active_list),
                                                                                                  decoder_result=a_decoder_decoding_result,
                                                                                                  epochs_bin_by_bin_performance_analysis_df=None,
         )
@@ -5205,24 +5286,36 @@ class CustomDecodeEpochsResult(UnpackableMixin):
         
 
     @classmethod
-    def build_single_measured_decoded_position_comparison(cls, a_decoder_decoding_result: DecodedFilterEpochsResult, global_measured_position_df: pd.DataFrame, should_drop_epochs_with_no_valid_timebins: bool = True) -> MeasuredDecodedPositionComparison:
+    def build_single_measured_decoded_position_comparison(cls, a_decoder_decoding_result: DecodedFilterEpochsResult, global_measured_position_df: pd.DataFrame, should_drop_epochs_with_no_valid_timebins: bool = True, measured_pos_column_name: str = 'lin_pos', is_time_bin_active_list: Optional[List[NDArray]]=None) -> MeasuredDecodedPositionComparison:
         """ compare the decoded most-likely-positions and the measured positions interpolated to the same time bins.
 
-        When the decoder produces multi-dimensional positions (2D or higher, e.g. ``pf2D_Decoder``), adds ``sq_err_2D`` / ``err_cm_2D``: RMSE of Euclidean distance in ``(x, y)`` vs interpolated measured ``x`` and ``y``. ``sq_err`` / ``err_cm`` remain x-marginal vs measured ``x`` for backward compatibility.
+        measured_pos_column_name (str): measured 1D position column used for the primary ``abs_err_cm_median`` metric (default ``'x'``). Pass ``'lin_pos'`` to compare against linearized position instead; falls back to ``'x'`` if the column is missing or all-NaN.
 
-        When ``lin_pos`` is present and the decoder produces native 1D positions (e.g. ``pf1D_Decoder``), also compares decoded positions to measured ``lin_pos`` and adds ``sq_err_1D`` / ``err_cm_1D`` columns.
+        When the decoder produces multi-dimensional positions (2D or higher, e.g. ``pf2D_Decoder``), adds ``abs_err_cm_2D_median``: median Euclidean absolute error in ``(x, y)`` vs interpolated measured ``x`` and ``y``. Primary ``abs_err_cm_median`` is x-marginal vs measured ``measured_pos_column_name``.
+
+        When ``lin_pos`` is present and the decoder produces native 1D positions (e.g. ``pf1D_Decoder``), also compares decoded positions to measured ``lin_pos`` and adds ``abs_err_cm_1D_median``.
+
+        Epoch aggregates are median absolute decoding error (cm) over valid time bins only: ``abs_err_cm_median``, plus ``abs_err_cm_2D_median`` / ``abs_err_cm_1D_median`` when those comparisons are computed.
+
+        is_time_bin_active_list: optional per-epoch boolean masks (same convention as spike-count masking). Masked / inactive bins are excluded from all error terms — only non-masked bins with finite decoded+measured positions contribute to median abs-error aggregates. Also writes ``n_valid_timebins`` / ``n_total_timebins`` on each epoch row.
         
         """
-        from sklearn.metrics import mean_squared_error
-
         decoded_time_bin_centers_list = deepcopy([a_cont.centers for a_cont in a_decoder_decoding_result.time_bin_containers]) # this is NOT the same for all decoders because they could have different numbers of test laps because different directions/configs might have different numbers of general laps
 
         should_compute_1D_lin_pos_comparison = ('lin_pos' in global_measured_position_df.columns) and global_measured_position_df['lin_pos'].notna().any()
-        additional_interp_column_names = ['lin_pos'] if should_compute_1D_lin_pos_comparison else None
+        assert (should_compute_1D_lin_pos_comparison == True), f"should_compute_1D_lin_pos_comparison is not True, BADNEWS 2026-11-25"
+
+        if (measured_pos_column_name != 'x') and ((measured_pos_column_name not in global_measured_position_df.columns) or (not global_measured_position_df[measured_pos_column_name].notna().any())):
+            # print(f"WARN: measured_pos_column_name: '{measured_pos_column_name}' missing or all-NaN in global_measured_position_df, falling back to 'x'.")
+            raise ValueError(f"FATAL: measured_pos_column_name: '{measured_pos_column_name}' missing or all-NaN in global_measured_position_df, falling back to 'x'.")
+            # measured_pos_column_name = 'x'
+
+        additional_interp_column_names = list(dict.fromkeys((['lin_pos'] if should_compute_1D_lin_pos_comparison else []) + ([measured_pos_column_name] if measured_pos_column_name != 'x' else []))) or None
 
         measured_positions_dfs_list = []
         decoded_positions_df_list = [] # one per epoch
         decoded_measured_diff_rows = [] # one per epoch
+        decoded_measured_bin_diff_rows = [] # one per time bin within each test epoch
 
         for epoch_idx, a_sample_times in enumerate(decoded_time_bin_centers_list):
             interpolated_measured_df = TrainTestLapsSplitting.interpolate_positions(global_measured_position_df, a_sample_times, additional_interp_column_names=additional_interp_column_names)
@@ -5236,29 +5329,77 @@ class CustomDecodeEpochsResult(UnpackableMixin):
             if not is_native_1D_decode:
                 assert np.ndim(decoded_positions) < 2, f" the new decoded positions should now be 1D but instead: np.ndim(decoded_positions): {np.ndim(decoded_positions)}, and np.shape(decoded_positions): {np.shape(decoded_positions)}"
             assert len(a_sample_times) == len(decoded_positions), f"len(a_sample_times): {len(a_sample_times)} == len(decoded_positions): {len(decoded_positions)}"
-            
+            decoded_positions = np.asarray(decoded_positions, dtype=float).reshape(-1)
 
-            interpolated_measured_x = interpolated_measured_df['x'].to_numpy()
+            interpolated_measured_x = interpolated_measured_df[measured_pos_column_name].to_numpy(dtype=float)
 
-            timebin_is_valid_for_both: NDArray = np.logical_and(np.isfinite(decoded_positions), np.isfinite(interpolated_measured_x)) # bool array of valid indicies for both
+            ## Only non-masked bins with finite decoded+measured positions enter error terms (same gate as PBE leave-one-out position performance):
+            timebin_is_finite: NDArray = np.logical_and(np.isfinite(decoded_positions), np.isfinite(interpolated_measured_x))
+            if is_time_bin_active_list is not None:
+                is_time_bin_active = np.asarray(is_time_bin_active_list[epoch_idx]).astype(bool)
+                assert len(is_time_bin_active) == len(a_sample_times), f"Epoch[{epoch_idx}]: len(is_time_bin_active): {len(is_time_bin_active)} != len(a_sample_times): {len(a_sample_times)}"
+            else:
+                is_time_bin_active = np.ones(len(a_sample_times), dtype=bool)
+            timebin_is_valid_for_both: NDArray = np.logical_and(timebin_is_finite, is_time_bin_active)
             num_valid_timebins = np.sum(timebin_is_valid_for_both)
+            n_total_timebins: int = int(len(a_sample_times))
             
             a_valid_sample_times = a_sample_times[timebin_is_valid_for_both]
             a_valid_decoded_positions = decoded_positions[timebin_is_valid_for_both]
             a_valid_interpolated_measured_x = interpolated_measured_x[timebin_is_valid_for_both]
             assert len(a_valid_sample_times) == len(a_valid_decoded_positions), f"len(a_valid_sample_times): {len(a_valid_sample_times)} == len(a_valid_decoded_positions): {len(a_valid_decoded_positions)}"
             
-            ## one for each decoder:
-            # test_decoded_positions_df = pd.DataFrame({'t':a_sample_times, 'x':decoded_positions, 'is_timebin_valid_for_both': timebin_is_valid_for_both})
-
-            ## only get valid bins: do we need all bins?
+            ## only get valid bins for legacy decoded_positions_df_list:
             test_decoded_positions_df = pd.DataFrame({'t':a_valid_sample_times, 'x':a_valid_decoded_positions})
             center_epoch_time = np.mean(a_sample_times)
 
             decoded_positions_df_list.append(test_decoded_positions_df)
-            # compute the diff error:
-            # mean_squared_error(y_true, y_pred)
-            
+
+            ## Epoch identity for epoch + per-bin rows:
+            epoch_identity = {}
+            try:
+                _epochs_df = ensure_dataframe(a_decoder_decoding_result.active_filter_epochs)
+                if (0 <= int(epoch_idx) < len(_epochs_df)):
+                    _epoch_row = _epochs_df.iloc[int(epoch_idx)]
+                    if 'lap_id' in _epochs_df.columns:
+                        epoch_identity['lap_id'] = _epoch_row['lap_id']
+                    elif 'lap_idx' in _epochs_df.columns:
+                        epoch_identity['lap_id'] = int(_epoch_row['lap_idx']) + 1
+                    if 'start' in _epochs_df.columns:
+                        epoch_identity['start'] = float(_epoch_row['start'])
+                    if 'stop' in _epochs_df.columns:
+                        epoch_identity['stop'] = float(_epoch_row['stop'])
+                    elif 'end' in _epochs_df.columns:
+                        epoch_identity['stop'] = float(_epoch_row['end'])
+            except Exception:
+                pass
+
+            ## Per-bin long rows (all bins in this test epoch; is_valid marks those entering epoch aggregates):
+            abs_err_all = np.abs(decoded_positions - interpolated_measured_x)
+            abs_err_all = np.where(timebin_is_finite, abs_err_all, np.nan)
+            interpolated_measured_lin_pos = None
+            abs_err_1D_all = None
+            if should_compute_1D_lin_pos_comparison and is_native_1D_decode and ('lin_pos' in interpolated_measured_df.columns):
+                interpolated_measured_lin_pos = interpolated_measured_df['lin_pos'].to_numpy(dtype=float)
+                _finite_1D = np.logical_and(np.isfinite(decoded_positions), np.isfinite(interpolated_measured_lin_pos))
+                abs_err_1D_all = np.where(_finite_1D, np.abs(decoded_positions - interpolated_measured_lin_pos), np.nan)
+            for bin_i in range(n_total_timebins):
+                bin_row = {
+                    't': float(a_sample_times[bin_i]),
+                    'time_bin_index': int(bin_i),
+                    'epoch_idx': int(epoch_idx),
+                    'measured': float(interpolated_measured_x[bin_i]) if np.isfinite(interpolated_measured_x[bin_i]) else np.nan,
+                    'decoded': float(decoded_positions[bin_i]) if np.isfinite(decoded_positions[bin_i]) else np.nan,
+                    'abs_err_cm': float(abs_err_all[bin_i]) if np.isfinite(abs_err_all[bin_i]) else np.nan,
+                    'is_valid': bool(timebin_is_valid_for_both[bin_i]),
+                    'is_active': bool(is_time_bin_active[bin_i]),
+                }
+                bin_row.update(epoch_identity)
+                if interpolated_measured_lin_pos is not None:
+                    bin_row['measured_lin_pos'] = float(interpolated_measured_lin_pos[bin_i]) if np.isfinite(interpolated_measured_lin_pos[bin_i]) else np.nan
+                    bin_row['abs_err_cm_1D'] = float(abs_err_1D_all[bin_i]) if (abs_err_1D_all is not None and np.isfinite(abs_err_1D_all[bin_i])) else np.nan
+                decoded_measured_bin_diff_rows.append(bin_row)
+            ## END for bin_i in range(n_total_timebins)...
 
             if (num_valid_timebins == 0):
                 print(f'WARN: encountered epoch[{epoch_idx}] with no valid timebins.')
@@ -5268,60 +5409,58 @@ class CustomDecodeEpochsResult(UnpackableMixin):
                 else:
                     print(f'\tfilling with NaN and continuing.')
                     ## have to fill with something!
-                    test_decoded_measured_diff: float = np.nan
-                    test_decoded_measured_diff_cm: float = np.nan
+                    abs_err_cm_median: float = np.nan
                     
             else:
-                ## has some timebins that are valid:
+                ## has some timebins that are valid — median abs error over non-NaN/active bins only:
+                abs_errs = np.abs(a_valid_decoded_positions - a_valid_interpolated_measured_x)
+                abs_err_cm_median = float(np.median(abs_errs))
 
-                # test_decoded_measured_diff_df = (interpolated_measured_df[['x']] - pd.DataFrame({'x':v.most_likely_positions_list[epoch_idx]})) ## error at each point
-                # test_decoded_measured_diff: float = mean_squared_error(interpolated_measured_df['x'].to_numpy(), decoded_positions) # single float error
-                test_decoded_measured_diff: float = mean_squared_error(a_valid_interpolated_measured_x, a_valid_decoded_positions) # single float error
-                test_decoded_measured_diff_cm: float = np.sqrt(test_decoded_measured_diff)
-
-            diff_row = {'t': center_epoch_time, 'sq_err': test_decoded_measured_diff, 'err_cm': test_decoded_measured_diff_cm}
+            diff_row = {'t': center_epoch_time, 'abs_err_cm_median': abs_err_cm_median, 'n_valid_timebins': int(num_valid_timebins), 'n_total_timebins': n_total_timebins}
+            diff_row.update(epoch_identity)
             if is_multi_dimensional_decode:
                 decoded_xy = raw_decoded_positions_arr if raw_decoded_positions_arr.ndim >= 2 else raw_decoded_positions_arr.reshape(-1, 1)
                 if decoded_xy.shape[0] != len(a_sample_times) and decoded_xy.shape[1] == len(a_sample_times) and decoded_xy.shape[0] >= 2:
                     decoded_xy = decoded_xy.T
+                interpolated_measured_raw_x = interpolated_measured_df['x'].to_numpy() # 2D Euclidean error always uses raw measured 'x', regardless of measured_pos_column_name
                 interpolated_measured_y = interpolated_measured_df['y'].to_numpy()
                 n_spatial_dims = min(decoded_xy.shape[-1], 2)
-                timebin_is_valid_for_2D: NDArray = np.all(np.isfinite(decoded_xy[:, :n_spatial_dims]), axis=1) & np.isfinite(interpolated_measured_x) & np.isfinite(interpolated_measured_y)
+                timebin_is_valid_for_2D: NDArray = np.all(np.isfinite(decoded_xy[:, :n_spatial_dims]), axis=1) & np.isfinite(interpolated_measured_raw_x) & np.isfinite(interpolated_measured_y)
+                if is_time_bin_active_list is not None:
+                    timebin_is_valid_for_2D = np.logical_and(timebin_is_valid_for_2D, is_time_bin_active)
                 num_valid_timebins_2D = np.sum(timebin_is_valid_for_2D)
                 if num_valid_timebins_2D == 0:
-                    diff_row['sq_err_2D'] = np.nan
-                    diff_row['err_cm_2D'] = np.nan
+                    diff_row['abs_err_cm_2D_median'] = np.nan
                 else:
-                    dx = decoded_xy[timebin_is_valid_for_2D, 0] - interpolated_measured_x[timebin_is_valid_for_2D]
+                    dx = decoded_xy[timebin_is_valid_for_2D, 0] - interpolated_measured_raw_x[timebin_is_valid_for_2D]
                     dy = decoded_xy[timebin_is_valid_for_2D, 1] - interpolated_measured_y[timebin_is_valid_for_2D]
-                    sq_err_per_bin = dx ** 2 + dy ** 2
-                    test_decoded_measured_diff_2D: float = float(np.mean(sq_err_per_bin))
-                    diff_row['sq_err_2D'] = test_decoded_measured_diff_2D
-                    diff_row['err_cm_2D'] = float(np.sqrt(test_decoded_measured_diff_2D))
+                    abs_err_per_bin_2D = np.sqrt(dx ** 2 + dy ** 2)
+                    diff_row['abs_err_cm_2D_median'] = float(np.median(abs_err_per_bin_2D))
             if should_compute_1D_lin_pos_comparison and is_native_1D_decode:
-                interpolated_measured_lin_pos = interpolated_measured_df['lin_pos'].to_numpy()
+                if interpolated_measured_lin_pos is None:
+                    interpolated_measured_lin_pos = interpolated_measured_df['lin_pos'].to_numpy()
                 timebin_is_valid_for_both_1D: NDArray = np.logical_and(np.isfinite(decoded_positions), np.isfinite(interpolated_measured_lin_pos))
+                if is_time_bin_active_list is not None:
+                    timebin_is_valid_for_both_1D = np.logical_and(timebin_is_valid_for_both_1D, is_time_bin_active)
                 num_valid_timebins_1D = np.sum(timebin_is_valid_for_both_1D)
                 if num_valid_timebins_1D == 0:
-                    diff_row['sq_err_1D'] = np.nan
-                    diff_row['err_cm_1D'] = np.nan
+                    diff_row['abs_err_cm_1D_median'] = np.nan
                 else:
                     a_valid_interpolated_measured_lin_pos = interpolated_measured_lin_pos[timebin_is_valid_for_both_1D]
                     a_valid_decoded_positions_1D = decoded_positions[timebin_is_valid_for_both_1D]
-                    test_decoded_measured_diff_1D: float = mean_squared_error(a_valid_interpolated_measured_lin_pos, a_valid_decoded_positions_1D)
-                    diff_row['sq_err_1D'] = test_decoded_measured_diff_1D
-                    diff_row['err_cm_1D'] = np.sqrt(test_decoded_measured_diff_1D)
+                    abs_errs_1D = np.abs(a_valid_decoded_positions_1D - a_valid_interpolated_measured_lin_pos)
+                    diff_row['abs_err_cm_1D_median'] = float(np.median(abs_errs_1D))
             decoded_measured_diff_rows.append(diff_row)
 
-            ## END FOR
+        ## END for epoch_idx, a_sample_times in enumerate(decoded_time_bin_centers_list)...
         decoded_measured_diff_df: pd.DataFrame = pd.DataFrame(decoded_measured_diff_rows)
+        decoded_measured_bin_diff_df: pd.DataFrame = pd.DataFrame(decoded_measured_bin_diff_rows)
 
-        # return measured_positions_dfs_list, decoded_positions_df_list, decoded_measured_diff_df
-        return MeasuredDecodedPositionComparison(measured_positions_dfs_list, decoded_positions_df_list, decoded_measured_diff_df)
+        return MeasuredDecodedPositionComparison(measured_positions_dfs_list, decoded_positions_df_list, decoded_measured_diff_df, decoded_measured_bin_diff_df)
 
 
     @classmethod
-    def build_measured_decoded_position_comparison(cls, test_laps_decoder_results_dict: Dict[str, DecodedFilterEpochsResult], global_measured_position_df: pd.DataFrame):
+    def build_measured_decoded_position_comparison(cls, test_laps_decoder_results_dict: Dict[str, DecodedFilterEpochsResult], global_measured_position_df: pd.DataFrame, measured_pos_column_name: str = 'lin_pos'):
         """ compare the decoded most-likely-positions and the measured positions interpolated to the same time bins.
         
         from sklearn.metrics import mean_squared_error
@@ -5340,7 +5479,7 @@ class CustomDecodeEpochsResult(UnpackableMixin):
 
         for k, a_decoder_decoding_result in test_laps_decoder_results_dict.items():
             # Using `build_single_measured_decoded_position_comparison`
-            measured_positions_dfs_list, decoded_positions_df_list, decoded_measured_diff_df = cls.build_single_measured_decoded_position_comparison(a_decoder_decoding_result, global_measured_position_df=global_measured_position_df)
+            measured_positions_dfs_list, decoded_positions_df_list, decoded_measured_diff_df, _decoded_measured_bin_diff_df = cls.build_single_measured_decoded_position_comparison(a_decoder_decoding_result, global_measured_position_df=global_measured_position_df, measured_pos_column_name=measured_pos_column_name)
             test_measured_positions_dfs_dict[k] = measured_positions_dfs_list
             test_decoded_positions_df_dict[k] = decoded_positions_df_list
             test_decoded_measured_diff_df_dict[k] = decoded_measured_diff_df
@@ -5391,7 +5530,7 @@ class CustomDecodeEpochsResult(UnpackableMixin):
 
         measured_decoded_position_comparion: MeasuredDecodedPositionComparison = deepcopy(test_all_directional_laps_decoder_result.measured_decoded_position_comparion) ## provides actual measured positions at each of these bins
         
-        active_filter_epochs: pd.DataFrame = deepcopy(all_directional_laps_filter_epochs_decoder_result.active_filter_epochs)
+        active_filter_epochs: pd.DataFrame = ensure_dataframe(all_directional_laps_filter_epochs_decoder_result.active_filter_epochs)
 
         Assert.same_length(active_filter_epochs, measured_decoded_position_comparion.measured_positions_dfs_list)
         Assert.same_length(active_filter_epochs, measured_decoded_position_comparion.decoded_positions_df_list)
@@ -5489,7 +5628,7 @@ class CustomDecodeEpochsResult(UnpackableMixin):
                 _position_col_names.extend(['binned_x_decode'])
         
         # Add ground-truth/performance comparisons ___________________________________________________________________________ #
-        epochs_track_identity_marginal_df['is_Long'] = (epochs_track_identity_marginal_df['lap_dir'] > 0)
+        epochs_track_identity_marginal_df['is_Long'] = (epochs_track_identity_marginal_df['maze_id'] == 0)
         # if epochs_track_identity_marginal_df['is_Long'] assign epochs_track_identity_marginal_df['P_Long'], else assign assign epochs_track_identity_marginal_df['P_Short']
         # epochs_track_identity_marginal_df['estimation_correctness_track_ID'] = epochs_track_identity_marginal_df['P_Long'] * epochs_track_identity_marginal_df['is_Long'].astype(float)
         epochs_track_identity_marginal_df['estimation_correctness_track_ID'] = np.where(
@@ -5575,20 +5714,48 @@ class CustomDecodeEpochsResult(UnpackableMixin):
         
 
 
-@function_attributes(short_name='custom_decode_epochs', tags=['USEFUL', 'decode', 'pure'], input_requires=[], output_provides=[], uses=[], used_by=['_do_custom_decode_epochs_dict', '_do_train_test_split_decode_and_evaluate'], creation_date='2024-04-05 11:59', related_items=[])
-def _do_custom_decode_epochs(global_spikes_df: pd.DataFrame,  global_measured_position_df: pd.DataFrame, pfND_Decoder: BasePositionDecoder, epochs_to_decode_df: pd.DataFrame, decoding_time_bin_size: float, debug_print=False, **kwargs) -> CustomDecodeEpochsResult: #Tuple[MeasuredDecodedPositionComparison, DecodedFilterEpochsResult]:
+@function_attributes(short_name='custom_decode_epochs', tags=['USEFUL', 'decode', 'pure'], input_requires=[], output_provides=[], uses=['DecodedFilterEpochsResult.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin'], used_by=['_do_custom_decode_epochs_dict', '_do_train_test_split_decode_and_evaluate'], creation_date='2024-04-05 11:59', related_items=[])
+def _do_custom_decode_epochs(global_spikes_df: pd.DataFrame, global_measured_position_df: pd.DataFrame, pfND_Decoder: BasePositionDecoder, epochs_to_decode_df: pd.DataFrame, decoding_time_bin_size: float,
+                             debug_print=False, measured_pos_column_name: str = 'lin_pos',
+                             should_mask_by_required_spike_counts: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1, masked_bin_fill_mode: str = 'nan_filled',
+                             **kwargs) -> CustomDecodeEpochsResult: #Tuple[MeasuredDecodedPositionComparison, DecodedFilterEpochsResult]:
     """
     Do a single position decoding using a single decoder for a single set of epochs
+
+    measured_pos_column_name (str): measured 1D position column used for the primary ``abs_err_cm_median`` comparison metric (default ``'x'``; pass ``'lin_pos'`` for linearized position).
+
+    should_mask_by_required_spike_counts (bool): when True (default), low-firing time bins are masked the same way as PBE leave-one-out / directional decoder spike-count filtering
+        via ``mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin``. ``min_num_unique_active_neurons_per_time_bin`` is the minimum number of firing aclus per bin (default 1).
+        ``masked_bin_fill_mode='nan_filled'`` so NaN bins drop out of position-error metrics.
     
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _do_custom_decode_epochs
     
     """
     ## INPUTS: global_spikes_df, train_lap_specific_pf1D_Decoder_dict, test_epochs_dict, laps_decoding_time_bin_size
-    decoder_result: DecodedFilterEpochsResult = pfND_Decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(epochs_to_decode_df), decoding_time_bin_size=decoding_time_bin_size, debug_print=debug_print)
+    decoder_result: DecodedFilterEpochsResult = pfND_Decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(epochs_to_decode_df), decoding_time_bin_size=decoding_time_bin_size, debug_print=False) # never forward high-level debug_print into per-epoch decode (dumps posteriors / shapes per epoch)
+    ## Mask low-firing bins (insufficient unique aclus / spikes) so they don't confound lap position-decoding performance — same gate as PBEs:
+    ## Clip spikes to filter_epochs first so overhanging spanning bins past epoch.stop (which decode_specific_epochs also clips) cannot be marked active by post-epoch spikes.
+    is_time_bin_active_list: Optional[List[NDArray]] = None
+    if should_mask_by_required_spike_counts:
+        filter_epochs_df: pd.DataFrame = ensure_dataframe(decoder_result.filter_epochs).reset_index(drop=True)
+        clipped_global_spikes_df: pd.DataFrame = deepcopy(global_spikes_df)
+        if (len(clipped_global_spikes_df) > 0) and (len(filter_epochs_df) > 0):
+            clipped_global_spikes_df = add_epochs_id_identity(clipped_global_spikes_df, filter_epochs_df, epoch_id_key_name='_custom_decode_temp_epoch_id', epoch_label_column_name=None, no_interval_fill_value=-1)
+            clipped_global_spikes_df = clipped_global_spikes_df[clipped_global_spikes_df['_custom_decode_temp_epoch_id'] != -1].drop(columns=['_custom_decode_temp_epoch_id'])
+        elif len(filter_epochs_df) == 0:
+            clipped_global_spikes_df = clipped_global_spikes_df.iloc[0:0].copy()
+        decoder_result, _mask_index_tuple = decoder_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=clipped_global_spikes_df,
+                                                                                                                                         min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active,
+                                                                                                                                         min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin,
+                                                                                                                                         masked_bin_fill_mode=masked_bin_fill_mode,
+                                                                                                                                         included_neuron_ids=pfND_Decoder.neuron_IDs)
+        is_time_bin_active_list, _inactive_mask_list, _all_time_bin_indicies_list, _last_valid_indices_list = _mask_index_tuple ## only non-masked bins should enter position-error terms
     # Interpolated measured position DataFrame - looks good
     ## INPUTS: test_all_directional_decoder_result, all_directional_pf1D_Decoder
     test_all_directional_decoder_result: CustomDecodeEpochsResult = CustomDecodeEpochsResult.init_from_single_decoder_decoding_result_and_measured_pos_df(decoder_result, global_measured_position_df=global_measured_position_df,
                                                                                                                                                             pfND_Decoder=deepcopy(pfND_Decoder), debug_print=debug_print,
+                                                                                                                                                            measured_pos_column_name=measured_pos_column_name,
+                                                                                                                                                            is_time_bin_active_list=is_time_bin_active_list,
                                                                                                                                                           )
     # epochs_bin_by_bin_performance_analysis_df = test_all_directional_decoder_result.epochs_bin_by_bin_performance_analysis_df ## UNPACK WITH: 
     
@@ -5661,8 +5828,15 @@ def _do_custom_decode_epochs_dict(global_spikes_df: pd.DataFrame, global_measure
 
 @function_attributes(short_name=None, tags=['TrainTestSplit', 'decode'], input_requires=[], output_provides=[],
                       uses=['_do_custom_decode_epochs', 'get_proper_global_spikes_df', '_check_result_laps_epochs_df_performance', 'DirectionalPseudo2DDecodersResult'], used_by=['_perform_run_rigorous_decoder_performance_assessment'], creation_date='2024-10-08 02:35', related_items=[])
-def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_decoding_time_bin_size: float=1.5, force_recompute_directional_train_test_split_result: bool=False, compute_separate_decoder_results: bool=True, included_neuron_IDs=None, debug_print=False):
-    """ 
+def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_decoding_time_bin_size: float=1.5, force_recompute_directional_train_test_split_result: bool=False, compute_separate_decoder_results: bool=True, included_neuron_IDs=None, measured_pos_column_name: str = 'lin_pos',
+                                            should_mask_by_required_spike_counts: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1, masked_bin_fill_mode: str = 'nan_filled',
+                                            train_test_split_computation_kwargs: Optional[Dict[str, Any]] = None, debug_print=False):
+    """
+    measured_pos_column_name (str): measured 1D position column used for the primary ``abs_err_cm_median`` comparison metric (default ``'x'``; pass ``'lin_pos'`` for linearized position).
+
+    Low-firing bin masking kwargs (`should_mask_by_required_spike_counts`, `min_num_unique_active_neurons_per_time_bin`, ...) are forwarded to ``_do_custom_decode_epochs`` (default min aclus = 1).
+    ``train_test_split_computation_kwargs``: optional kwargs for ``directional_train_test_split`` when recomputing (e.g. ``should_filter_inactive_bins_before_split``).
+
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import _do_train_test_split_decode_and_evaluate
 
     # active_laps_decoding_time_bin_size: float = 0.25
@@ -5694,12 +5868,22 @@ def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_d
         return epochs_df
         
 
+    _tt_comp_kwargs: Dict[str, Any] = dict(train_test_split_computation_kwargs or {})
+    if 'laps_decoding_time_bin_size' not in _tt_comp_kwargs:
+        _tt_comp_kwargs['laps_decoding_time_bin_size'] = float(active_laps_decoding_time_bin_size)
     directional_train_test_split_result: TrainTestSplitResult = curr_active_pipeline.global_computation_results.computed_data.get('TrainTestSplit', None)
+    if (not force_recompute_directional_train_test_split_result) and (_tt_comp_kwargs):
+        _needs_recompute, _resolved_kwargs = TrainTestLapsSplitting.resolve_needs_train_test_split_recompute(curr_active_pipeline, requested=_tt_comp_kwargs)
+        if _needs_recompute:
+            force_recompute_directional_train_test_split_result = True
+            _tt_comp_kwargs = _resolved_kwargs
+            if debug_print:
+                print(f"'TrainTestSplit' settings mismatch vs requested {_tt_comp_kwargs}; will recompute.")
     if (directional_train_test_split_result is None) or force_recompute_directional_train_test_split_result:
         ## recompute
         if debug_print:
-            print(f"'TrainTestSplit' not computed, recomputing...")
-        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_train_test_split'], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+            print(f"'TrainTestSplit' not computed or force_recompute, recomputing with kwargs={_tt_comp_kwargs}...")
+        curr_active_pipeline.perform_specific_computation(computation_functions_name_includelist=['directional_train_test_split'], computation_kwargs_list=[dict(_tt_comp_kwargs)], enabled_filter_names=None, fail_on_exception=True, debug_print=False)
         directional_train_test_split_result: TrainTestSplitResult = curr_active_pipeline.global_computation_results.computed_data['TrainTestSplit']
         assert directional_train_test_split_result is not None, f"faiiled even after recomputation"
         if debug_print:
@@ -5714,10 +5898,30 @@ def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_d
     train_epochs_dict: Dict[types.DecoderName, pd.DataFrame] = directional_train_test_split_result.train_epochs_dict
     train_lap_specific_pfND_Decoder_dict: Dict[types.DecoderName, BasePositionDecoder] = directional_train_test_split_result.train_lap_specific_pf1D_Decoder_dict
 
+    if curr_active_pipeline.is_kdiba_session() and (train_lap_specific_pfND_Decoder_dict is not None):
+        gcr = curr_active_pipeline.global_computation_results
+        directional_laps_results = gcr.computed_data.get('DirectionalLaps', None) if (gcr is not None) else None
+        if directional_laps_results is not None:
+            rank_order_results = gcr.computed_data.get('RankOrder', None)
+            min_fr = rank_order_results.minimum_inclusion_fr_Hz if (rank_order_results is not None) else gcr.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
+            inc_qclu = rank_order_results.included_qclu_values if (rank_order_results is not None) else gcr.computation_config.rank_order_shuffle_analysis.included_qclu_values
+            tmpl_decoders = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=min_fr, included_qclu_values=inc_qclu).get_decoders_dict()
+            cleaned_decoders_dict: Dict[types.DecoderName, BasePositionDecoder] = {}
+            for dec_name, a_dec in train_lap_specific_pfND_Decoder_dict.items():
+                if (dec_name in tmpl_decoders) and (a_dec is not None) and (getattr(a_dec, 'neuron_IDs', None) is not None) and (getattr(tmpl_decoders[dec_name], 'neuron_IDs', None) is not None):
+                    allowed_ids = np.asarray(tmpl_decoders[dec_name].neuron_IDs)
+                    curr_ids = np.asarray(a_dec.neuron_IDs)
+                    keep_ids = allowed_ids[np.isin(allowed_ids, curr_ids)]
+                    if not np.array_equal(curr_ids, keep_ids):
+                        a_dec = a_dec.get_by_id(keep_ids)
+                cleaned_decoders_dict[dec_name] = a_dec
+            ## END for dec_name, a_dec in train_lap_specific_pfND_Decoder_dict.items()...
+
+            train_lap_specific_pfND_Decoder_dict = cleaned_decoders_dict
 
     if included_neuron_IDs is not None:
-        _alt_directional_train_test_split_result = directional_train_test_split_result.sliced_by_neuron_id(included_neuron_ids=included_neuron_IDs)
-        train_lap_specific_pfND_Decoder_dict: Dict[types.DecoderName, BasePositionDecoder] = _alt_directional_train_test_split_result.train_lap_specific_pf1D_Decoder_dict
+        req_ids = np.atleast_1d(np.asarray(included_neuron_IDs))
+        train_lap_specific_pfND_Decoder_dict = {k: v.get_by_id(req_ids[np.isin(req_ids, np.asarray(v.neuron_IDs))]) for k, v in train_lap_specific_pfND_Decoder_dict.items()}
         
 
     # OUTPUTS: train_test_split_laps_df_dict
@@ -5746,7 +5950,9 @@ def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_d
                                                                                                                                         pfND_Decoder_dict=train_lap_specific_pfND_Decoder_dict,
                                                                                                                                         epochs_to_decode_dict=deepcopy(test_epochs_dict), 
                                                                                                                                         decoding_time_bin_size=active_laps_decoding_time_bin_size,
-                                                                                                                                        decoder_and_epoch_keys_independent=False, debug_print=debug_print)
+                                                                                                                                        decoder_and_epoch_keys_independent=False, measured_pos_column_name=measured_pos_column_name,
+                                                                                                                                        should_mask_by_required_spike_counts=should_mask_by_required_spike_counts, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active,
+                                                                                                                                        min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin, masked_bin_fill_mode=masked_bin_fill_mode, debug_print=debug_print)
         train_decoded_results_dict: Dict[types.DecoderName, DecodedFilterEpochsResult] = {k:v.decoder_result for k, v in test_decoder_results_dict.items()}
         # weighted_corr_data_dict = compute_weighted_correlations(train_decoded_results_dict, debug_print=True)
         # # weighted_corr_data_dict
@@ -5762,7 +5968,9 @@ def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_d
     ## Decoding of the test epochs (what matters) for `all_directional_pf1D_Decoder`:
     test_all_directional_decoder_result: CustomDecodeEpochsResult = _do_custom_decode_epochs(global_spikes_df=get_proper_global_spikes_df(curr_active_pipeline), global_measured_position_df=deepcopy(curr_active_pipeline.sess.position.to_dataframe()).dropna(subset=['lap']),
                                                             pfND_Decoder=all_directional_pf1D_Decoder, epochs_to_decode_df=deepcopy(all_test_epochs_df),
-                                                            decoding_time_bin_size=active_laps_decoding_time_bin_size, debug_print=debug_print)
+                                                            decoding_time_bin_size=active_laps_decoding_time_bin_size, measured_pos_column_name=measured_pos_column_name,
+                                                            should_mask_by_required_spike_counts=should_mask_by_required_spike_counts, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active,
+                                                            min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin, masked_bin_fill_mode=masked_bin_fill_mode, debug_print=debug_print)
     all_directional_laps_filter_epochs_decoder_result: DecodedFilterEpochsResult = test_all_directional_decoder_result.decoder_result
     ## INPUTS: test_all_directional_decoder_result
     (laps_directional_marginals_tuple, laps_track_identity_marginals_tuple, laps_non_marginalized_decoder_marginals_tuple), laps_marginals_df = all_directional_laps_filter_epochs_decoder_result.compute_marginals(epoch_idx_col_name='lap_idx', epoch_start_t_col_name='lap_start_t',
@@ -5780,7 +5988,7 @@ def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_d
         laps_marginals_df['is_most_likely_direction_LR'] = (laps_marginals_df['P_LR'] >= 0.5)
 
     ## Uses only 'result_laps_epochs_df'
-    complete_decoded_context_correctness_tuple = LapDecodingGroundTruth._check_result_laps_epochs_df_performance(laps_marginals_df)
+    complete_decoded_context_correctness_tuple = LapDecodingGroundTruth._check_result_laps_epochs_df_performance(laps_marginals_df) ## #TODO 2026-11-23 19:47: - [ ] this is only context-decoding performance, we also need position decoding performance given the correct context.
 
     ## reverse update:
     # test_all_directional_decoder_result.decoder_result = all_directional_laps_filter_epochs_decoder_result
@@ -5794,6 +6002,106 @@ def _do_train_test_split_decode_and_evaluate(curr_active_pipeline, active_laps_d
     
     ## OUTPUTS: all_directional_pf1D_Decoder
     return complete_decoded_context_correctness_tuple, laps_marginals_df, all_directional_pf1D_Decoder, all_test_epochs_df, test_all_directional_decoder_result, all_directional_laps_filter_epochs_decoder_result, _out_separate_decoder_results
+
+
+
+@function_attributes(short_name=None, tags=['TrainTestSplit', 'position', 'error', 'CSV', 'KDIBA'], input_requires=[], output_provides=[], uses=['_do_train_test_split_decode_and_evaluate'], used_by=['export_kdiba_train_test_position_error_csvs'], creation_date='2026-11-20 17:50', related_items=[])
+def compute_kdiba_train_test_position_error_dfs(curr_active_pipeline, active_laps_decoding_time_bin_size: float = 0.075, force_recompute_directional_train_test_split_result: bool = False,
+                                                should_mask_by_required_spike_counts: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1, masked_bin_fill_mode: str = 'nan_filled',
+                                                train_test_split_computation_kwargs: Optional[Dict[str, Any]] = None, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Ensure TrainTestSplit, decode held-out test lap segments, return (train_test_pos_err_df, train_test_pos_err_agg_df, train_test_pos_err_bins_df).
+
+    ``train_test_pos_err_df``: per-epoch rows with ``decoder_name``, ``session_name``, ``time_bin_size``, ``t``, ``abs_err_cm_median`` (+ optional ``abs_err_cm_1D_median``/``abs_err_cm_2D_median``; ``lap_id``/``start``/``stop`` when present on test epochs).
+    ``train_test_pos_err_agg_df``: per-``decoder_name`` mean/median of epoch-level median abs-error columns and counts for session QC.
+    ``train_test_pos_err_bins_df``: long per-time-bin rows within each held-out test epoch (all bins; ``is_valid`` / ``is_active`` mark those entering epoch aggregates).
+    Low-firing masking kwargs are forwarded to ``_do_train_test_split_decode_and_evaluate`` (default ``min_num_unique_active_neurons_per_time_bin=1``).
+    ``train_test_split_computation_kwargs``: optional split settings for mismatch-driven recompute of ``TrainTestSplit``.
+    """
+    _out = _do_train_test_split_decode_and_evaluate(curr_active_pipeline=curr_active_pipeline, active_laps_decoding_time_bin_size=float(active_laps_decoding_time_bin_size), force_recompute_directional_train_test_split_result=force_recompute_directional_train_test_split_result, compute_separate_decoder_results=True, included_neuron_IDs=None,
+                                                   should_mask_by_required_spike_counts=should_mask_by_required_spike_counts, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active,
+                                                   min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin, masked_bin_fill_mode=masked_bin_fill_mode,
+                                                   train_test_split_computation_kwargs=train_test_split_computation_kwargs, debug_print=debug_print)
+    _out_separate_decoder_results = _out[-1]
+    assert _out_separate_decoder_results is not None, "compute_separate_decoder_results=True but _out_separate_decoder_results is None"
+    _test_decoder_results_dict, _train_decoded_results_dict, train_decoded_measured_diff_df_dict = _out_separate_decoder_results
+    session_name: str = str(curr_active_pipeline.session_name)
+    tbin: float = float(active_laps_decoding_time_bin_size)
+    per_decoder_dfs: List[pd.DataFrame] = []
+    for decoder_name, a_diff_df in train_decoded_measured_diff_df_dict.items():
+        a_df = deepcopy(a_diff_df)
+        a_df['decoder_name'] = str(decoder_name)
+        a_df['session_name'] = session_name
+        a_df['time_bin_size'] = tbin
+        per_decoder_dfs.append(a_df)
+    ## END for decoder_name, a_diff_df in train_decoded_measured_diff_df_dict.items()...
+
+    assert len(per_decoder_dfs) > 0, "train_decoded_measured_diff_df_dict was empty"
+    train_test_pos_err_df: pd.DataFrame = pd.concat(per_decoder_dfs, axis='index', ignore_index=True)
+
+    per_decoder_bin_dfs: List[pd.DataFrame] = []
+    for decoder_name, a_custom_result in _test_decoder_results_dict.items():
+        a_bin_df = deepcopy(a_custom_result.measured_decoded_position_comparion.decoded_measured_bin_diff_df)
+        if (a_bin_df is None) or (len(a_bin_df) == 0):
+            continue
+        a_bin_df['decoder_name'] = str(decoder_name)
+        a_bin_df['session_name'] = session_name
+        a_bin_df['time_bin_size'] = tbin
+        per_decoder_bin_dfs.append(a_bin_df)
+    ## END for decoder_name, a_custom_result in _test_decoder_results_dict.items()...
+    if len(per_decoder_bin_dfs) > 0:
+        train_test_pos_err_bins_df: pd.DataFrame = pd.concat(per_decoder_bin_dfs, axis='index', ignore_index=True)
+    else:
+        train_test_pos_err_bins_df = pd.DataFrame()
+
+    agg_kwargs = dict(abs_err_cm_median_mean=('abs_err_cm_median', 'mean'), abs_err_cm_median_median=('abs_err_cm_median', 'median'),
+                      n_epochs=('abs_err_cm_median', 'count'))
+    if 'abs_err_cm_2D_median' in train_test_pos_err_df.columns:
+        agg_kwargs.update(abs_err_cm_2D_median_mean=('abs_err_cm_2D_median', 'mean'), abs_err_cm_2D_median_median=('abs_err_cm_2D_median', 'median'))
+    if 'abs_err_cm_1D_median' in train_test_pos_err_df.columns:
+        agg_kwargs.update(abs_err_cm_1D_median_mean=('abs_err_cm_1D_median', 'mean'), abs_err_cm_1D_median_median=('abs_err_cm_1D_median', 'median'))
+    train_test_pos_err_agg_df: pd.DataFrame = train_test_pos_err_df.groupby(['decoder_name'], dropna=False).agg(**agg_kwargs).reset_index()
+    train_test_pos_err_agg_df['session_name'] = session_name
+    train_test_pos_err_agg_df['time_bin_size'] = tbin
+    return train_test_pos_err_df, train_test_pos_err_agg_df, train_test_pos_err_bins_df
+
+
+
+@function_attributes(short_name=None, tags=['TrainTestSplit', 'position', 'error', 'CSV', 'KDIBA', 'export'], input_requires=[], output_provides=[], uses=['compute_kdiba_train_test_position_error_dfs', 'build_complete_session_identifier_filename_string'], used_by=['generalized_decode_epochs_dict_and_export_results_completion_function'], creation_date='2026-11-20 17:50', related_items=[])
+def export_kdiba_train_test_position_error_csvs(curr_active_pipeline, parent_output_path: Path, active_laps_decoding_time_bin_size: float = 0.025, output_date_str: Optional[str] = None, force_recompute_directional_train_test_split_result: bool = False,
+                                                should_mask_by_required_spike_counts: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1, masked_bin_fill_mode: str = 'nan_filled',
+                                                train_test_split_computation_kwargs: Optional[Dict[str, Any]] = None, debug_print: bool = False) -> Tuple[Dict[str, Path], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Compute held-out lap position errors and write parseable collected_outputs CSVs.
+
+    Filenames: ``*(train_test_pos_err)_tbin-{size}.csv`` (per-bin long table) and ``*(train_test_pos_err_agg)_tbin-{size}.csv`` (epoch aggregates).
+    Low-firing masking kwargs are forwarded to ``compute_kdiba_train_test_position_error_dfs`` (default ``min_num_unique_active_neurons_per_time_bin=1``).
+    ``train_test_split_computation_kwargs``: optional split settings for mismatch-driven recompute of ``TrainTestSplit``.
+
+    Returns ``(out_paths, train_test_pos_err_df, train_test_pos_err_agg_df, train_test_pos_err_bins_df)``.
+    Non-agg CSV is written from ``train_test_pos_err_bins_df``; epoch DF is still returned for figure metrics.
+    """
+    parent_output_path = Path(parent_output_path).resolve()
+    parent_output_path.mkdir(parents=True, exist_ok=True)
+    if output_date_str is None:
+        output_date_str = get_now_rounded_time_str(rounded_minutes=10)
+    train_test_pos_err_df, train_test_pos_err_agg_df, train_test_pos_err_bins_df = compute_kdiba_train_test_position_error_dfs(curr_active_pipeline=curr_active_pipeline, active_laps_decoding_time_bin_size=float(active_laps_decoding_time_bin_size), force_recompute_directional_train_test_split_result=force_recompute_directional_train_test_split_result,
+                                                                                                   should_mask_by_required_spike_counts=should_mask_by_required_spike_counts, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active,
+                                                                                                   min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin, masked_bin_fill_mode=masked_bin_fill_mode,
+                                                                                                   train_test_split_computation_kwargs=train_test_split_computation_kwargs, debug_print=debug_print)
+    tbin_str: str = str(float(active_laps_decoding_time_bin_size))
+    out_paths: Dict[str, Path] = {}
+    for file_type_key, export_df in (('train_test_pos_err', train_test_pos_err_bins_df), ('train_test_pos_err_agg', train_test_pos_err_agg_df)):
+        data_identifier_str: str = f'({file_type_key})_tbin-{tbin_str}'
+        out_path, _out_filename, _out_basename = curr_active_pipeline.build_complete_session_identifier_filename_string(output_date_str=output_date_str, data_identifier_str=data_identifier_str, parent_output_path=parent_output_path, out_extension='.csv')
+        export_df.to_csv(out_path, index=False)
+        out_paths[file_type_key] = Path(out_path).resolve()
+        print(f'exported {file_type_key} CSV: {out_paths[file_type_key]}')
+        try:
+            curr_active_pipeline.register_output_file(output_path=out_paths[file_type_key], output_metadata=dict(kind=file_type_key, time_bin_size=float(active_laps_decoding_time_bin_size), source_fn='export_kdiba_train_test_position_error_csvs'))
+        except Exception as e:
+            print(f'WARN: register_output_file failed for {out_paths[file_type_key]}: {e}')
+    ## END for file_type_key, export_df in (('train_test_pos_err', train_test_pos_err_bins_df), ('train_test_pos_err_agg', train_test_pos_err_agg_df))...
+
+    return out_paths, train_test_pos_err_df, train_test_pos_err_agg_df, train_test_pos_err_bins_df
 
 
 
@@ -5865,6 +6173,12 @@ class TrainTestSplitResult(ComputedResult):
 
     training_data_portion: float = serialized_attribute_field(default=None, is_computable=False, repr=True)
     test_data_portion: float = serialized_attribute_field(default=None, is_computable=False, repr=False)
+    ## Settings used to build this split (for mismatch-driven recompute):
+    laps_decoding_time_bin_size: Optional[float] = serialized_attribute_field(default=None, is_computable=False, repr=True)
+    should_filter_inactive_bins_before_split: Optional[bool] = serialized_attribute_field(default=None, is_computable=False, repr=True)
+    min_num_spikes_per_bin_to_be_considered_active: Optional[int] = serialized_attribute_field(default=None, is_computable=False, repr=False)
+    min_num_unique_active_neurons_per_time_bin: Optional[int] = serialized_attribute_field(default=None, is_computable=False, repr=False)
+    train_test_full_lap: Optional[bool] = serialized_attribute_field(default=None, is_computable=False, repr=False)
 
     test_epochs_dict: Dict[types.DecoderName, pd.DataFrame] = serialized_field(default=None)
     train_epochs_dict: Dict[types.DecoderName, pd.DataFrame] = serialized_field(default=None)
@@ -5877,9 +6191,10 @@ class TrainTestSplitResult(ComputedResult):
         
         """
         _obj = deepcopy(self) # temporary copy of the object
-        _obj.train_lap_specific_pf1D_Decoder_dict = {k:v.get_by_id(included_neuron_ids) for k, v in _obj.train_lap_specific_pf1D_Decoder_dict.items()}
+        req_ids = np.atleast_1d(np.asarray(included_neuron_ids))
+        _obj.train_lap_specific_pf1D_Decoder_dict = {k:v.get_by_id(req_ids[np.isin(req_ids, np.asarray(v.neuron_IDs))]) for k, v in _obj.train_lap_specific_pf1D_Decoder_dict.items()}
         if _obj.train_lap_specific_lin_pos_Decoder_dict is not None:
-            _obj.train_lap_specific_lin_pos_Decoder_dict = {k:v.get_by_id(included_neuron_ids) for k, v in _obj.train_lap_specific_lin_pos_Decoder_dict.items()}
+            _obj.train_lap_specific_lin_pos_Decoder_dict = {k:v.get_by_id(req_ids[np.isin(req_ids, np.asarray(v.neuron_IDs))]) for k, v in _obj.train_lap_specific_lin_pos_Decoder_dict.items()}
         return _obj
     
 
@@ -5936,16 +6251,170 @@ class TrainTestLapsSplitting:
 
         """
         ## NOTE: they currently only decode the correct test epochs, as in the test epochs corresponding to their train epochs and not others:
-        test_laps_decoder_results_dict: Dict[str, DecodedFilterEpochsResult] = {k:v.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(test_epochs_dict[k]), decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False) for k,v in train_lap_specific_pf1D_Decoder_dict.items()}
+        from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import is_clusterless_position_decoder
+
+        test_laps_decoder_results_dict: Dict[str, DecodedFilterEpochsResult] = {}
+        for k, v in train_lap_specific_pf1D_Decoder_dict.items():
+            active_spikes_df = None if is_clusterless_position_decoder(v) else deepcopy(global_spikes_df)
+            test_laps_decoder_results_dict[k] = v.decode_specific_epochs(spikes_df=active_spikes_df, filter_epochs=deepcopy(test_epochs_dict[k]), decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False)
         return test_laps_decoder_results_dict
 
-    @function_attributes(short_name=None, tags=['split', 'train-test'], input_requires=[], output_provides=[], uses=['split_laps_training_and_test'], used_by=['_split_train_test_laps_data'], creation_date='2024-03-29 22:14', related_items=[])
+
     @classmethod
-    def compute_train_test_split_laps_decoders(cls, directional_laps_results: DirectionalLapsResult, track_templates: TrackTemplates, training_data_portion: float=5.0/6.0,
-                                            debug_output_hdf5_file_path=None, debug_plot: bool = False, debug_print: bool = False) -> TrainTestSplitResult: #Tuple[Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]], Dict[str, BasePositionDecoder], Dict[str, DynamicContainer]]:
+    def _subfn_merge_contiguous_labeled_bins_to_epochs(cls, bin_starts: NDArray, bin_stops: NDArray, is_test: NDArray, identity_values: Dict[str, Any]) -> Tuple[List[dict], List[dict]]:
+        """Merge contiguous active bins sharing the same train/test label into epoch rows."""
+        train_rows: List[dict] = []
+        test_rows: List[dict] = []
+        if len(bin_starts) == 0:
+            return train_rows, test_rows
+        run_start_t: float = float(bin_starts[0])
+        run_stop_t: float = float(bin_stops[0])
+        run_is_test: bool = bool(is_test[0])
+        for i in range(1, len(bin_starts)):
+            same_label: bool = (bool(is_test[i]) == run_is_test)
+            contiguous: bool = np.isclose(float(bin_starts[i]), run_stop_t)
+            if same_label and contiguous:
+                run_stop_t = float(bin_stops[i])
+            else:
+                row = {'start': run_start_t, 'stop': run_stop_t, 'duration': float(run_stop_t - run_start_t), **identity_values}
+                (test_rows if run_is_test else train_rows).append(row)
+                run_start_t = float(bin_starts[i])
+                run_stop_t = float(bin_stops[i])
+                run_is_test = bool(is_test[i])
+            ## END if same_label and contiguous...
+        ## END for i in range(1, len(bin_starts))...
+        row = {'start': run_start_t, 'stop': run_stop_t, 'duration': float(run_stop_t - run_start_t), **identity_values}
+        (test_rows if run_is_test else train_rows).append(row)
+        return train_rows, test_rows
+
+
+    @classmethod
+    def _subfn_build_lap_time_bin_edges(cls, lap_start: float, lap_stop: float, time_bin_size: float) -> Optional[NDArray]:
+        """Non-overlapping decoding-style edges covering [lap_start, lap_stop]. Returns None if no valid bins."""
+        lap_start_f, lap_stop_f = float(lap_start), float(lap_stop)
+        if (not np.isfinite(lap_start_f)) or (not np.isfinite(lap_stop_f)) or (lap_stop_f <= lap_start_f) or (float(time_bin_size) <= 0):
+            return None
+        edges = np.arange(lap_start_f, lap_stop_f, float(time_bin_size), dtype=float)
+        if len(edges) == 0:
+            return None
+        if (len(edges) == 1) or (edges[-1] < (lap_stop_f - 1e-12)):
+            edges = np.append(edges, lap_stop_f)
+        if len(edges) < 2:
+            return None
+        return edges
+
+
+    @function_attributes(short_name=None, tags=['split', 'train-test', 'active-bins', 'low-firing'], input_requires=[], output_provides=[], uses=['compute_unit_time_binned_spike_counts_and_mask'], used_by=['compute_train_test_split_laps_decoders'], creation_date='2026-11-24 14:30', related_items=[])
+    @classmethod
+    def split_laps_active_bins_into_train_test(cls, laps_df: pd.DataFrame, spikes_df: pd.DataFrame, time_bin_size: float, training_data_portion: float = 0.9,
+                                               group_column_name: str = 'lap_id', additional_epoch_identity_column_names: Optional[List[str]] = None,
+                                               train_test_full_lap: bool = False, min_num_spikes_per_bin_to_be_considered_active: int = 1,
+                                               min_num_unique_active_neurons_per_time_bin: int = 1, included_neuron_ids: Optional[NDArray] = None, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Drop low-firing bins first, then hold out ~``1 - training_data_portion`` of remaining **active** bins as test.
+
+        For ``train_test_full_lap=False``: per-lap random active-bin holdout (bin-count fraction).
+        For ``train_test_full_lap=True``: hold out whole laps by count, then restrict train/test epochs to that lap's active bins only.
+        """
+        from neuropy.core.epoch import ensure_dataframe
+        laps_df = ensure_dataframe(deepcopy(laps_df))
+        if additional_epoch_identity_column_names is None:
+            additional_epoch_identity_column_names = [c for c in ['label', 'lap_id', 'lap_dir'] if c in laps_df.columns]
+        else:
+            additional_epoch_identity_column_names = [c for c in additional_epoch_identity_column_names if c in laps_df.columns]
+        if group_column_name not in laps_df.columns:
+            raise KeyError(f'split_laps_active_bins_into_train_test requires column {group_column_name!r} on laps_df; columns={list(laps_df.columns)}')
+        test_data_portion: float = 1.0 - float(training_data_portion)
+        stop_col: str = 'stop' if ('stop' in laps_df.columns) else 'end'
+
+        ## Per-lap active bin edges (shared by both modes):
+        lap_active_bins: Dict[Any, Dict[str, Any]] = {}
+        for epoch_id, group in laps_df.groupby(group_column_name, sort=False):
+            lap_start = float(group['start'].min())
+            lap_stop = float(group[stop_col].max())
+            identity_values = {c: group[c].to_numpy()[0] for c in additional_epoch_identity_column_names}
+            edges = cls._subfn_build_lap_time_bin_edges(lap_start, lap_stop, time_bin_size=float(time_bin_size))
+            if edges is None:
+                if debug_print:
+                    print(f'\tlap_id={epoch_id}: no valid time bins; skipping')
+                continue
+            _counts, _units, (is_time_bin_active, _inactive_mask, _mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask(time_bin_edges=edges, included_neuron_ids=included_neuron_ids, min_num_spikes_per_bin_to_be_considered_active=int(min_num_spikes_per_bin_to_be_considered_active), min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin)
+            active_idxs = np.flatnonzero(np.asarray(is_time_bin_active, dtype=bool))
+            if len(active_idxs) == 0:
+                if debug_print:
+                    print(f'\tlap_id={epoch_id}: zero active bins; skipping')
+                continue
+            bin_starts = edges[:-1][active_idxs]
+            bin_stops = edges[1:][active_idxs]
+            lap_active_bins[epoch_id] = dict(bin_starts=bin_starts, bin_stops=bin_stops, identity_values=identity_values, n_active=int(len(active_idxs)))
+        ## END for epoch_id, group in laps_df.groupby(group_column_name, sort=False)...
+
+        train_rows: List[dict] = []
+        test_rows: List[dict] = []
+        unique_lap_ids = list(lap_active_bins.keys())
+        n_laps_active: int = len(unique_lap_ids)
+        if n_laps_active == 0:
+            empty_cols = ['start', 'stop', 'duration', *additional_epoch_identity_column_names]
+            return pd.DataFrame(columns=empty_cols), pd.DataFrame(columns=empty_cols)
+
+        if train_test_full_lap:
+            if n_laps_active <= 1:
+                test_lap_ids = set()
+                train_lap_ids = set(unique_lap_ids)
+            else:
+                n_test: int = int(np.round(n_laps_active * test_data_portion))
+                n_test = min(max(n_test, 1), n_laps_active - 1)
+                chosen_idxs = np.random.choice(n_laps_active, size=n_test, replace=False)
+                test_lap_ids = {unique_lap_ids[int(i)] for i in chosen_idxs}
+                train_lap_ids = set(unique_lap_ids) - test_lap_ids
+            if debug_print:
+                print(f'train_test_full_lap=True (active-bin restricted): n_laps_active={n_laps_active}, n_test_laps={len(test_lap_ids)}, n_train_laps={len(train_lap_ids)}')
+            for epoch_id, info in lap_active_bins.items():
+                is_test_arr = np.full(info['n_active'], fill_value=(epoch_id in test_lap_ids), dtype=bool)
+                _tr, _te = cls._subfn_merge_contiguous_labeled_bins_to_epochs(info['bin_starts'], info['bin_stops'], is_test=is_test_arr, identity_values=info['identity_values'])
+                train_rows.extend(_tr)
+                test_rows.extend(_te)
+            ## END for epoch_id, info in lap_active_bins.items()...
+        else:
+            for epoch_id, info in lap_active_bins.items():
+                n_active: int = int(info['n_active'])
+                full_width_local_idxs = np.flatnonzero(np.isclose(info['bin_stops'] - info['bin_starts'], float(time_bin_size), rtol=0.0, atol=1e-9))
+                is_test_arr = np.zeros(n_active, dtype=bool)
+                if len(full_width_local_idxs) >= 2:
+                    ## Restrict held-out test selection to full-width bins; any trailing < dt sliver stays in train:
+                    n_eligible: int = int(len(full_width_local_idxs))
+                    n_test: int = int(np.round(n_eligible * test_data_portion))
+                    n_test = min(max(n_test, 1), n_eligible - 1)
+                    test_local_idxs = np.random.choice(full_width_local_idxs, size=n_test, replace=False)
+                    is_test_arr[np.asarray(test_local_idxs, dtype=int)] = True
+                _tr, _te = cls._subfn_merge_contiguous_labeled_bins_to_epochs(info['bin_starts'], info['bin_stops'], is_test=is_test_arr, identity_values=info['identity_values'])
+                train_rows.extend(_tr)
+                test_rows.extend(_te)
+            ## END for epoch_id, info in lap_active_bins.items()...
+            if debug_print:
+                print(f'train_test_full_lap=False (active-bin holdout): n_laps_active={n_laps_active}, n_train_epochs={len(train_rows)}, n_test_epochs={len(test_rows)}')
+        ## END if train_test_full_lap...
+
+        empty_cols = ['start', 'stop', 'duration', *additional_epoch_identity_column_names]
+        epochs_training_df = pd.DataFrame(train_rows) if (len(train_rows) > 0) else pd.DataFrame(columns=empty_cols)
+        epochs_test_df = pd.DataFrame(test_rows) if (len(test_rows) > 0) else pd.DataFrame(columns=empty_cols)
+        epochs_training_df = epochs_training_df.reset_index(drop=True)
+        epochs_test_df = epochs_test_df.reset_index(drop=True)
+        return epochs_training_df, epochs_test_df
+
+
+    @function_attributes(short_name=None, tags=['split', 'train-test'], input_requires=[], output_provides=[], uses=['split_laps_active_bins_into_train_test', 'split_into_training_and_test'], used_by=['_split_train_test_laps_data'], creation_date='2024-03-29 22:14', related_items=[])
+    @classmethod
+    def compute_train_test_split_laps_decoders(cls, directional_laps_results: DirectionalLapsResult, track_templates: TrackTemplates, training_data_portion: float=9.0/10.0,
+                                            train_test_full_lap: bool = False, debug_output_hdf5_file_path=None, debug_plot: bool = False, debug_print: bool = False,
+                                            spikes_df: Optional[pd.DataFrame] = None, laps_decoding_time_bin_size: float = 0.025,
+                                            should_filter_inactive_bins_before_split: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1,
+                                            min_num_unique_active_neurons_per_time_bin: Optional[int] = 1, included_neuron_ids: Optional[NDArray] = None) -> TrainTestSplitResult: #Tuple[Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]], Dict[str, BasePositionDecoder], Dict[str, DynamicContainer]]:
         """ 
         ## Split the lap epochs into training and test periods.
-        ##### Ideally we could test the lap decoding error by sampling randomly from the time bins and omitting 1/6 of time bins from the placefield building (effectively the training data). These missing bins will be used as the "test data" and the decoding error will be computed by decoding them and subtracting the actual measured position during these bins.
+        ##### Ideally we could test the lap decoding error by sampling randomly from the time bins and omitting 1/10 of time bins from the placefield building (effectively the training data). These missing bins will be used as the "test data" and the decoding error will be computed by decoding them and subtracting the actual measured position during these bins.
+
+        When ``should_filter_inactive_bins_before_split=True`` and ``spikes_df`` is provided: drop low-firing bins first, then hold out active bins (default).
+        train_test_full_lap (bool): if True, hold out whole laps as test (~``1 - training_data_portion`` of lap count); if False (default), leave out a fraction of active bins within each lap.
 
         ## Get custom decoder that is only trained on a portion of the laps
         ## Build the `BasePositionDecoder` for each of the four templates analagous to what is done in `_long_short_decoding_analysis_from_decoders`:
@@ -5960,8 +6429,8 @@ class TrainTestLapsSplitting:
 
         Usage:
 
-            training_data_portion: float = 5.0/6.0
-            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
+            training_data_portion: float = 9.0/10.0
+            test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
             print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
             decoders_dict = deepcopy(track_templates.get_decoders_dict())
             (train_test_split_laps_df_dict, train_test_split_laps_epoch_obj_dict), (split_train_test_lap_specific_pf1D_Decoder_dict, split_train_test_lap_specific_pf1D_dict, split_train_test_lap_specific_configs) = compute_train_test_split_laps_decoders(directional_laps_results, track_templates)
@@ -5987,7 +6456,7 @@ class TrainTestLapsSplitting:
         from neuropy.analyses.placefields import PfND
         from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder
 
-        test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
+        test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
 
         if debug_print:
             print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
@@ -6034,9 +6503,21 @@ class TrainTestLapsSplitting:
             # type(a_config['pf_params'].computation_epochs) # Epoch
             # a_config['pf_params'].computation_epochs
             a_laps_df: pd.DataFrame = ensure_dataframe(deepcopy(a_config['pf_params'].computation_epochs))
-            # ensure non-overlapping first:
-            a_laps_training_df, a_laps_test_df = a_laps_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name ='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, debug_print=False) # a_laps_training_df, a_laps_test_df both comeback good here.
-            
+            ## Prefer active-bin-first split (drop low-firing bins, then hold out active bins) when spikes_df is available:
+            _use_active_bin_split: bool = bool(should_filter_inactive_bins_before_split) and (spikes_df is not None)
+            if _use_active_bin_split:
+                a_laps_training_df, a_laps_test_df = cls.split_laps_active_bins_into_train_test(laps_df=a_laps_df, spikes_df=spikes_df, time_bin_size=float(laps_decoding_time_bin_size), training_data_portion=float(training_data_portion),
+                                                                                               group_column_name='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], train_test_full_lap=train_test_full_lap,
+                                                                                               min_num_spikes_per_bin_to_be_considered_active=int(min_num_spikes_per_bin_to_be_considered_active),
+                                                                                               min_num_unique_active_neurons_per_time_bin=(1 if min_num_unique_active_neurons_per_time_bin is None else int(min_num_unique_active_neurons_per_time_bin)),
+                                                                                               included_neuron_ids=included_neuron_ids, debug_print=bool(debug_print))
+            else:
+                if bool(should_filter_inactive_bins_before_split) and (spikes_df is None) and debug_print:
+                    print(f'WARN: compute_train_test_split_laps_decoders: should_filter_inactive_bins_before_split=True but spikes_df is None; falling back to duration-based split for {a_modern_name}')
+                a_laps_training_df, a_laps_test_df = a_laps_df.epochs.split_into_training_and_test(training_data_portion=training_data_portion, group_column_name='lap_id', additional_epoch_identity_column_names=['label', 'lap_id', 'lap_dir'], skip_get_non_overlapping=False, train_test_full_lap=train_test_full_lap, time_bin_size=float(laps_decoding_time_bin_size), debug_print=False)
+            ## END if _use_active_bin_split...
+            assert len(a_laps_training_df) > 0, f'compute_train_test_split_laps_decoders: empty training epochs for decoder {a_modern_name!r} after split (active-bin filter may have removed all bins).'
+
             if debug_output_hdf5_file_path is not None:
                 # Write out to HDF5 file:
                 a_possible_hdf5_file_output_prefix: str = 'provided'
@@ -6083,13 +6564,10 @@ class TrainTestLapsSplitting:
             a_config_copy = deepcopy(a_config)
             a_config_copy['pf_params'].computation_epochs = curr_lap_period_epoch_obj
             split_train_test_lap_specific_configs[a_lap_period_description] = a_config_copy
-            curr_pf1D = a_1D_decoder.pf
-            ## Restrict the PfNDs:
-            lap_filtered_curr_pf1D: PfND = curr_pf1D.replacing_computation_epochs(deepcopy(curr_lap_period_epoch_obj))
+            ## Restrict the PfNDs and apply to the decoder (preserving exact curated TrackTemplates neuron_IDs and decoder scalar config without mutating pf.spikes_df or pf.config.frate_thresh):
+            a_sliced_pf1D_Decoder: BasePositionDecoder = deepcopy(a_1D_decoder).replacing_computation_epochs(deepcopy(curr_lap_period_epoch_obj), preserve_source_neuron_IDs=True)
+            lap_filtered_curr_pf1D: PfND = a_sliced_pf1D_Decoder.pf
             split_train_test_lap_specific_pf1D_dict[a_lap_period_description] = lap_filtered_curr_pf1D
-
-            ## apply the lap_filtered_curr_pf1D to the decoder:
-            a_sliced_pf1D_Decoder: BasePositionDecoder = BasePositionDecoder(lap_filtered_curr_pf1D, setup_on_init=True, post_load_on_init=True, debug_print=False)
             split_train_test_lap_specific_pf1D_Decoder_dict[a_lap_period_description] = a_sliced_pf1D_Decoder
         ## ENDFOR a_modern_name in modern_names_list
             
@@ -6127,11 +6605,126 @@ class TrainTestLapsSplitting:
             # print(f'\t_written_HDF5_manifest_keys: {",\n".join(_written_HDF5_manifest_keys)}')
             
         return TrainTestSplitResult(is_global=True, training_data_portion=training_data_portion, test_data_portion=test_data_portion,
+                             laps_decoding_time_bin_size=float(laps_decoding_time_bin_size), should_filter_inactive_bins_before_split=bool(should_filter_inactive_bins_before_split),
+                             min_num_spikes_per_bin_to_be_considered_active=int(min_num_spikes_per_bin_to_be_considered_active),
+                             min_num_unique_active_neurons_per_time_bin=(None if min_num_unique_active_neurons_per_time_bin is None else int(min_num_unique_active_neurons_per_time_bin)),
+                             train_test_full_lap=bool(train_test_full_lap),
                              test_epochs_dict=test_epochs_dict, train_epochs_dict=train_epochs_dict,
                              train_lap_specific_pf1D_Decoder_dict=train_lap_specific_pf1D_Decoder_dict)
-        
+
 
         # return (train_epochs_dict, test_epochs_dict), train_lap_specific_pf1D_Decoder_dict, split_train_test_lap_specific_configs
+
+
+    @classmethod
+    def resolve_needs_train_test_split_recompute(cls, curr_active_pipeline, requested: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        """Compare ``requested`` split settings to attrs on existing ``TrainTestSplit``; return ``(needs_recompute, computation_kwargs)``.
+
+        Tracked keys: ``laps_decoding_time_bin_size``, ``should_filter_inactive_bins_before_split``,
+        ``min_num_spikes_per_bin_to_be_considered_active``, ``min_num_unique_active_neurons_per_time_bin``, ``train_test_full_lap``.
+        Missing attrs on old results count as mismatch. Float sizes compared with ``np.isclose``.
+        """
+        _tracked_keys = ('laps_decoding_time_bin_size', 'should_filter_inactive_bins_before_split', 'min_num_spikes_per_bin_to_be_considered_active', 'min_num_unique_active_neurons_per_time_bin', 'train_test_full_lap')
+        computation_kwargs: Dict[str, Any] = {k: requested[k] for k in _tracked_keys if (k in requested) and (requested[k] is not None)}
+        existing = None
+        try:
+            existing = curr_active_pipeline.global_computation_results.computed_data.get('TrainTestSplit', None)
+        except Exception:
+            existing = None
+        if existing is None:
+            return True, computation_kwargs
+        needs_recompute: bool = False
+        for k, req_v in computation_kwargs.items():
+            if not hasattr(existing, k):
+                needs_recompute = True
+                break
+            stored_v = getattr(existing, k, None)
+            if stored_v is None:
+                needs_recompute = True
+                break
+            if k == 'laps_decoding_time_bin_size':
+                if not np.isclose(float(stored_v), float(req_v)):
+                    needs_recompute = True
+                    break
+            elif k in ('should_filter_inactive_bins_before_split', 'train_test_full_lap'):
+                if bool(stored_v) != bool(req_v):
+                    needs_recompute = True
+                    break
+            else:
+                if int(stored_v) != int(req_v):
+                    needs_recompute = True
+                    break
+            ## END if k == ...
+        ## END for k, req_v in computation_kwargs.items()...
+
+        if not needs_recompute:
+            try:
+                gcr = curr_active_pipeline.global_computation_results
+                directional_laps_results = gcr.computed_data.get('DirectionalLaps', None)
+                stored_decoders = getattr(existing, 'train_lap_specific_pf1D_Decoder_dict', None)
+                if (directional_laps_results is not None) and (stored_decoders is not None):
+                    rank_order_results = gcr.computed_data.get('RankOrder', None)
+                    min_fr = rank_order_results.minimum_inclusion_fr_Hz if (rank_order_results is not None) else gcr.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
+                    inc_qclu = rank_order_results.included_qclu_values if (rank_order_results is not None) else gcr.computation_config.rank_order_shuffle_analysis.included_qclu_values
+                    tmpl_decoders = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=min_fr, included_qclu_values=inc_qclu).get_decoders_dict()
+                    for dec_name, a_dec in stored_decoders.items():
+                        if (dec_name in tmpl_decoders) and (a_dec is not None) and (getattr(a_dec, 'neuron_IDs', None) is not None) and (getattr(tmpl_decoders[dec_name], 'neuron_IDs', None) is not None):
+                            allowed_ids = np.asarray(tmpl_decoders[dec_name].neuron_IDs)
+                            if not np.array_equal(np.asarray(a_dec.neuron_IDs), allowed_ids):
+                                needs_recompute = True
+                                break
+                    ## END for dec_name, a_dec in stored_decoders.items()...
+
+            except Exception:
+                pass
+
+        if not needs_recompute:
+            try:
+                # `eff_` = effective setting: prefer requested `computation_kwargs` value when present, else fall back to the value stored on `existing`.
+                eff_full_lap: bool = bool(computation_kwargs['train_test_full_lap']) if ('train_test_full_lap' in computation_kwargs) else bool(getattr(existing, 'train_test_full_lap', False))
+                eff_filter_inactive: bool = bool(computation_kwargs['should_filter_inactive_bins_before_split']) if ('should_filter_inactive_bins_before_split' in computation_kwargs) else bool(getattr(existing, 'should_filter_inactive_bins_before_split', False))
+                eff_dt_raw = computation_kwargs.get('laps_decoding_time_bin_size', getattr(existing, 'laps_decoding_time_bin_size', None))
+                eff_dt: Optional[float] = float(eff_dt_raw) if ((eff_dt_raw is not None) and (float(eff_dt_raw) > 0.0)) else None
+                stored_test_epochs_dict = getattr(existing, 'test_epochs_dict', None)
+                stored_train_epochs_dict = getattr(existing, 'train_epochs_dict', None)
+                if (not eff_full_lap) and (eff_dt is not None) and isinstance(stored_test_epochs_dict, dict):
+                    for dec_name, test_df in stored_test_epochs_dict.items():
+                        if (test_df is None) or (len(test_df) == 0) or ('start' not in getattr(test_df, 'columns', [])):
+                            continue
+                        stop_col: Optional[str] = 'stop' if ('stop' in test_df.columns) else ('end' if ('end' in test_df.columns) else None)
+                        if stop_col is None:
+                            continue
+                        starts = np.asarray(test_df['start'], dtype=float)
+                        stops = np.asarray(test_df[stop_col], dtype=float)
+                        durs = stops - starts
+                        n_bins_float = durs / eff_dt
+                        if np.any(durs < (eff_dt - 1e-6)) or (not np.all(np.isclose(n_bins_float, np.round(n_bins_float), rtol=0.0, atol=1e-5))):
+                            needs_recompute = True
+                            break
+                        if not eff_filter_inactive:
+                            if ('lap_id' in test_df.columns) and bool(test_df['lap_id'].duplicated().any()):
+                                needs_recompute = True
+                                break
+                            train_df = stored_train_epochs_dict.get(dec_name, None) if isinstance(stored_train_epochs_dict, dict) else None
+                            if ('lap_id' in test_df.columns) and (train_df is not None) and (len(train_df) > 0) and ('lap_id' in getattr(train_df, 'columns', [])) and ('start' in getattr(train_df, 'columns', [])):
+                                train_min_start_by_lap = train_df.groupby('lap_id')['start'].min().to_dict()
+                                for lid, t_st in zip(test_df['lap_id'].to_numpy(), starts):
+                                    if lid in train_min_start_by_lap:
+                                        lap_start_est: float = min(float(t_st), float(train_min_start_by_lap[lid]))
+                                        k_offset: float = (float(t_st) - lap_start_est) / eff_dt
+                                        if not np.isclose(k_offset, np.round(k_offset), rtol=0.0, atol=1e-5):
+                                            needs_recompute = True
+                                            break
+                                ## END for lid, t_st in zip(test_df['lap_id'].to_numpy(), starts)...
+
+                                if needs_recompute:
+                                    break
+                    ## END for dec_name, test_df in stored_test_epochs_dict.items()...
+
+            except Exception:
+                pass
+        return needs_recompute, computation_kwargs
+
 
     @classmethod
     def interpolate_positions(cls, df: pd.DataFrame, sample_times: NDArray, time_column_name: str = 't', additional_interp_column_names: Optional[List[str]] = None) -> pd.DataFrame:
@@ -6804,6 +7397,188 @@ class TrialByTrialActivityResult(ComputedResult):
         return (stability_df, neuron_group_split_stability_dfs_tuple, neuron_group_split_stability_aclus_tuple)
 
 
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Extra Computations                                                                                                                                                                                                                                                                   #
+    # ==================================================================================================================================================================================================================================================================================== #
+
+    def computing_smoothed_results(self, window_size: int = 3):
+        """ Smooths the results over trials
+
+        Usage:
+            import napari
+            from pyphoplacecellanalysis.GUI.Napari.napari_helpers import napari_from_layers_dict
+            
+            smoothed_z_scored_tuning_map_matrix_dict, smoothed_C_trial_by_trial_correlation_matrix = a_trial_by_trial_result.computing_smoothed_results(window_size=3)
+
+            ## Display the smoothed results
+            ## INPUTS: smoothed_z_scored_tuning_map_matrix_dict
+            include_trial_by_trial_correlation_matrix: bool = False
+            custom_direction_split_layers_dict = {}
+            layers_list_sort_order = ['long_LR_z_scored_tuning_maps', 'long_LR_C_trial_by_trial_correlation_matrix', 'long_RL_z_scored_tuning_maps', 'long_RL_C_trial_by_trial_correlation_matrix', 'short_LR_z_scored_tuning_maps', 'short_LR_C_trial_by_trial_correlation_matrix', 'short_RL_z_scored_tuning_maps', 'short_RL_C_trial_by_trial_correlation_matrix']
+
+            ## Build the image data layers for each
+            # for an_epoch_name, (active_laps_df, C_trial_by_trial_correlation_matrix, z_scored_tuning_map_matrix, aclu_to_matrix_IDX_map, neuron_ids) in directional_active_lap_pf_results_dicts.items():
+
+            for an_epoch_name, smoothed_z_scored_tuning_map_matrix in smoothed_z_scored_tuning_map_matrix_dict.items():
+                custom_direction_split_layers_dict[f'{an_epoch_name}_z_scored_tuning_maps'] = dict(blending='translucent', colormap='viridis', name=f'{an_epoch_name}_smoothed_z_scored_tuning_maps', img_data=smoothed_z_scored_tuning_map_matrix.transpose(1, 0, 2)) # reshape to be compatibile with C_i's dimensions
+                # if include_trial_by_trial_correlation_matrix:
+                #     C_trial_by_trial_correlation_matrix = active_trial_by_trial_activity_obj.C_trial_by_trial_correlation_matrix
+                #     custom_direction_split_layers_dict[f'{an_epoch_name}_C_trial_by_trial_correlation_matrix'] = dict(blending='translucent', colormap='viridis', name=f'{an_epoch_name}_C_trial_by_trial_correlation_matrix', img_data=C_trial_by_trial_correlation_matrix)
+
+
+            # for an_epoch_name, active_trial_by_trial_activity_obj in directional_active_lap_pf_results_dicts.items():
+            #     # (active_laps_df, C_trial_by_trial_correlation_matrix, z_scored_tuning_map_matrix, aclu_to_matrix_IDX_map, neuron_ids)
+            #     z_scored_tuning_map_matrix = active_trial_by_trial_activity_obj.z_scored_tuning_map_matrix
+            #     custom_direction_split_layers_dict[f'{an_epoch_name}_z_scored_tuning_maps'] = dict(blending='translucent', colormap='viridis', name=f'{an_epoch_name}_z_scored_tuning_maps', img_data=z_scored_tuning_map_matrix.transpose(1, 0, 2)) # reshape to be compatibile with C_i's dimensions
+            #     if include_trial_by_trial_correlation_matrix:
+            #         C_trial_by_trial_correlation_matrix = active_trial_by_trial_activity_obj.C_trial_by_trial_correlation_matrix
+            #         custom_direction_split_layers_dict[f'{an_epoch_name}_C_trial_by_trial_correlation_matrix'] = dict(blending='translucent', colormap='viridis', name=f'{an_epoch_name}_C_trial_by_trial_correlation_matrix', img_data=C_trial_by_trial_correlation_matrix)
+
+            # custom_direction_split_layers_dict
+
+            # directional_viewer, directional_image_layer_dict = napari_trial_by_trial_activity_viz(None, None, layers_dict=custom_direction_split_layers_dict)
+
+            ## sort the layers dict:
+            custom_direction_split_layers_dict = {k:custom_direction_split_layers_dict[k] for k in reversed(layers_list_sort_order) if k in custom_direction_split_layers_dict}
+
+            directional_viewer, directional_image_layer_dict = napari_from_layers_dict(layers_dict=custom_direction_split_layers_dict, title='Directional Trial-by-Trial Activity', axis_labels=('aclu', 'lap', 'xbin'))
+            if include_trial_by_trial_correlation_matrix:
+                directional_viewer.grid.shape = (-1, 4)
+            else:
+                directional_viewer.grid.shape = (2, -1)
+
+
+        """
+        # window_size: int = 5
+        smoothed_z_scored_tuning_map_matrix_dict: Dict[types.DecoderName, NDArray[ND.Shape["N_SMOOTHED_TRIALS, N_ACLUS, N_XBINS"], Any]] = {}
+        smoothed_C_trial_by_trial_correlation_matrix_dict: Dict[types.DecoderName, NDArray[ND.Shape["N_ACLUS, N_SMOOTHED_TRIALS, N_SMOOTHED_TRIALS"], Any]] = {}
+
+        for (a_decoder_name, a_result) in self.directional_active_lap_pf_results_dicts.items():
+            ## Find the point where the trial-to-trial correlation (stability) exceeds a requirement for 3 successive laps (allowing for LR/RL only firing)
+            C_trial_by_trial_correlation_matrix: NDArray[ND.Shape["N_ACLUS, N_EPOCHS, N_EPOCHS"], Any] = a_result.C_trial_by_trial_correlation_matrix
+            z_scored_tuning_map_matrix: NDArray[ND.Shape["N_TRIALS, N_ACLUS, N_XBINS"], Any] = a_result.z_scored_tuning_map_matrix
+            aclu_to_matrix_IDX_map = deepcopy(a_result.aclu_to_matrix_IDX_map)
+
+            # C_trial_by_trial_correlation_matrix
+            # z_scored_tuning_map_matrix
+
+            # smoothed_z_scored_tuning_map_matrix: NDArray[ND.Shape["N_SMOOTHED_TRIALS, N_ACLUS, N_XBINS"], Any] = TrialByTrialActivity.compute_sliding_window_tuning_map_matrix(z_scored_tuning_map_matrix=z_scored_tuning_map_matrix, C_trial_by_trial_correlation_matrix=C_trial_by_trial_correlation_matrix, window_size=window_size)
+            # smoothed_z_scored_tuning_map_matrix, smoothed_C_trial_by_trial_correlation_matrix = TrialByTrialActivity.compute_sliding_window_tuning_map_matrix(z_scored_tuning_map_matrix=z_scored_tuning_map_matrix, C_trial_by_trial_correlation_matrix=C_trial_by_trial_correlation_matrix, window_size=window_size)
+            smoothed_z_scored_tuning_map_matrix, smoothed_C_trial_by_trial_correlation_matrix = TrialByTrialActivity.compute_sliding_window_tuning_map_matrix(z_scored_tuning_map_matrix=z_scored_tuning_map_matrix, C_trial_by_trial_correlation_matrix=None, window_size=window_size)
+
+            smoothed_z_scored_tuning_map_matrix_dict[a_decoder_name] = smoothed_z_scored_tuning_map_matrix
+            smoothed_C_trial_by_trial_correlation_matrix_dict[a_decoder_name] = smoothed_C_trial_by_trial_correlation_matrix
+
+        ## END for (a_decoder_name, a_result) in a_trial_by_trial_result.directional_active_lap_pf_results_dicts.items()...
+
+        # smoothed_z_scored_tuning_map_matrix
+        ## OUTPUTS: smoothed_z_scored_tuning_map_matrix_dict, smoothed_C_trial_by_trial_correlation_matrix
+        return smoothed_z_scored_tuning_map_matrix_dict, smoothed_C_trial_by_trial_correlation_matrix
+
+
+    @function_attributes(short_name=None, tags=['peak-promenence', 'peaks', 'pure'], input_requires=[], output_provides=[], uses=['PeakPromenence.compute_1d_posterior_peak_promenences', 'PeakPromenence.track_peaks_across_trials'], used_by=[], creation_date='2026-08-25 12:46', related_items=[])
+    def computing_trial_peak_promenences(self, max_peak_idx: Optional[int]=None, peak_prom_alpha: float = 0.9,
+                                max_match_n_xbins: Optional[int] = 10, translate_threshold_n_xbins: Optional[int] = 25,
+                                max_match_distance: Optional[float] = None, translate_threshold: Optional[float] = None,
+                                w_height: float = 0.0, w_prominence: float = 0.0):
+        """ computes the peak promenences (1D) for the trial-by-trial result 
+
+        max_peak_idx: `max_peak_idx=0` returns only the max peak, `max_peak_idx=1` returns only the the top 2 largest peaks, etc.
+
+        Usage:
+
+            from pyphoplacecellanalysis.Analysis.reliability import TrialByTrialActivity
+            from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import TrialByTrialActivityResult
+
+            ## INPUTS: a_trial_by_trial_result
+            all_decoders_peak_prominence_df, peak_prominence_df_dict, peak_transitions_df_dict = a_trial_by_trial_result.computing_trial_peak_promenences(max_peak_idx=2)
+            all_decoders_peak_transitions_df = pd.concat(peak_transitions_df_dict.values(), ignore_index=True)
+            # all_decoders_peak_transitions_df
+            all_decoders_peak_prominence_df
+
+        """
+        from pyphoplacecellanalysis.External.peak_prominence2d import PeakPromenence
+
+        peak_prominence_df_dict: Dict[types.DecoderName, pd.DataFrame] = {}
+        peak_transitions_df_dict: Dict[types.DecoderName, pd.DataFrame] = {}
+
+        # optional: set from active_pf_dt bin width
+        # xstep = float(directional_trial_by_trial_activity_result.active_pf_dt.bin_info['xstep'])
+        # max_match_distance = 2.0 * xstep
+
+        xstep: float = float(self.active_pf_dt.bin_info['xstep'])
+        # max_match_distance: float = 10.0 * xstep # 10 bins away to match
+        # translate_threshold: float = 25.0 * xstep # 25 bins away
+
+        if (max_match_distance is None) and (max_match_n_xbins is not None):
+            assert (xstep is not None)
+            max_match_distance = float(max_match_n_xbins) * xstep # 10 bins away to match
+
+        if (translate_threshold is None) and (translate_threshold_n_xbins is not None):
+            assert (xstep is not None)
+            translate_threshold = float(translate_threshold_n_xbins) * xstep # 25 bins away
+
+
+        for a_decoder_name, a_result in self.directional_active_lap_pf_results_dicts.items():
+            a_trial_epochs = ensure_dataframe(self.directional_lap_epochs_dict[a_decoder_name])
+            ## Find the point where the trial-to-trial correlation (stability) exceeds a requirement for 3 successive laps (allowing for LR/RL only firing)
+            C_trial_by_trial_correlation_matrix: NDArray[ND.Shape["N_ACLUS, N_EPOCHS, N_EPOCHS"], Any] = a_result.C_trial_by_trial_correlation_matrix
+            z_scored_tuning_map_matrix: NDArray[ND.Shape["N_TRIALS, N_ACLUS, N_XBINS"], Any] = a_result.z_scored_tuning_map_matrix
+            aclu_to_matrix_IDX_map = deepcopy(a_result.aclu_to_matrix_IDX_map)
+
+            ## INPUTS: a_trial_by_trial_result, z_scored_tuning_map_matrix
+            n_trials, n_aclus, n_xbins = np.shape(z_scored_tuning_map_matrix)
+            peak_prominence_df, all_epochs_all_t_bins_epoch_t_bin_idx_tuple_list, all_epochs_promenence_tuples_dict, all_epochs_masks = PeakPromenence.compute_1d_posterior_peak_promenences(
+                p_x_given_n_list=[np.squeeze(z_scored_tuning_map_matrix[:, neuron_IDX, :]).T for neuron_IDX in np.arange(n_aclus)],
+                alpha=peak_prom_alpha,
+                xbin_centers = self.active_pf_dt.xbin_centers,
+                neuron_IDs = deepcopy(self.active_pf_dt.included_neuron_IDs),
+            )
+            peak_prominence_df = peak_prominence_df.rename(columns={'time_bin_idx': 'trial_idx'}, inplace=False)    
+            rel_trial_to_lap_dict = dict(zip(list(a_trial_epochs.index.to_numpy()), a_trial_epochs['lap_id'].to_numpy().astype(int)))
+            peak_prominence_df['rel_trial_idx'] = deepcopy(peak_prominence_df['trial_idx'])
+            peak_prominence_df['trial_idx'] = peak_prominence_df['rel_trial_idx'].map(rel_trial_to_lap_dict)
+            peak_prominence_df['decoder_name'] = a_decoder_name
+
+            ## add absolute trial-to-trial unique peak indicies/transitions
+            peak_prominence_df, transitions_df = PeakPromenence.track_peaks_across_trials(
+                peak_prominence_df,
+                trial_order_col='rel_trial_idx',
+                max_match_distance=max_match_distance,   # or 2.0 * xstep
+                translate_threshold=translate_threshold,  # or 0.5 * xstep for "stable"
+                w_height=w_height,            # try 0.1–0.3 if peaks swap summit_idx often
+                w_prominence=w_prominence,
+            )
+            # tracked_peak_prominence_df_dict[a_decoder_name] = tracked_df
+            peak_transitions_df_dict[a_decoder_name] = transitions_df
+
+            if (max_peak_idx is None) or (max_peak_idx < 0):
+                peak_prominence_df_dict[a_decoder_name] = peak_prominence_df
+
+            else:
+                # max_peak_only_peak_prominence_df = deepcopy(peak_prominence_df[peak_prominence_df['summit_idx'] == 0])
+                max_peak_only_peak_prominence_df = deepcopy(peak_prominence_df[peak_prominence_df['summit_idx'] <= max_peak_idx])
+
+                peak_prominence_df_dict[a_decoder_name] = max_peak_only_peak_prominence_df
+
+        ## END for a_decoder_name, a_result in a_trial_by_trial_result.directional_active_lap_pf_results_dicts.items()...
+
+        # peak_prominence_df_dict
+        all_decoders_peak_prominence_df: pd.DataFrame = pd.concat(list(peak_prominence_df_dict.values()), ignore_index=True) # .sort_values(['aclu', 'trial_idx', 'peak_height', 'summit_idx'])
+        all_decoders_peak_prominence_df = all_decoders_peak_prominence_df.sort_values(['aclu', 'trial_idx', 'decoder_name', 'peak_height', 'summit_idx', 'aclu_field_peak_id'], ascending=[True, True, True, False, True, True]).reset_index(drop=True)
+
+        # all_decoders_peak_transitions_df = pd.concat(peak_transitions_df_dict.values(), ignore_index=True)
+        # all_decoders_peak_transitions_df
+
+        ## OUTPUTS: all_decoders_peak_prominence_df, peak_prominence_df_dict
+        return all_decoders_peak_prominence_df, peak_prominence_df_dict, peak_transitions_df_dict
+
+
+
+    # ==================================================================================================================================================================================================================================================================================== #
+    # Plotting/Figure/Display Functions                                                                                                                                                                                                                                                    #
+    # ==================================================================================================================================================================================================================================================================================== #
+
     @function_attributes(short_name=None, tags=['figure', 'napari', 'visualization'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-08-15 13:21', related_items=[])
     def plot_napari_trial_by_trial_correlation_matrix(self, include_trial_by_trial_correlation_matrix:bool=True):
         """ Produces 5 Napari windows to display the trial-by-trial correlation matricies for each of the decoders.
@@ -7290,7 +8065,7 @@ def get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_
      Get proper global_spikes_df, requires curr_active_pipeline
 
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import get_proper_global_spikes_df
-
+    
     spikes_df = get_proper_global_spikes_df(curr_active_pipeline)
 
     """
@@ -7552,25 +8327,43 @@ def compute_weighted_correlations(decoder_decoded_epochs_result_dict: Dict[types
 # ==================================================================================================================== #
 
 ## INPUTS: laps_all_epoch_bins_marginals_df, radon_transform_merged_df
-def _compute_nonmarginalized_decoder_prob(an_all_epoch_bins_marginals_df: pd.DataFrame) ->  pd.DataFrame:
-    """ Convert from the marginalized Long/Short probabilities back to the individual 1D decoder probability.
+def _compute_nonmarginalized_decoder_prob(an_all_epoch_bins_marginals_df: pd.DataFrame) -> pd.DataFrame:
+    """ Attach per-decoder probabilities and `most_likely_decoder_index`.
+
+    Prefers true Pseudo2D joints (`long_LR`, `long_RL`, `short_LR`, `short_RL`) and aliases them to `P_Long_LR`, `P_Long_RL`, `P_Short_LR`, `P_Short_RL`.
+    If those joints are absent but the `P_Long_*` columns already exist, only the index is computed.
+    Legacy only: product of direction and track marginals. That assumes direction ⊥ track and is not the true joint.
+
+    All-zero or all-NaN probability rows get a missing `most_likely_decoder_index` (not index 0).
+    array([182, 281, 349], dtype=int64) - row 182: `182	0.0	0.0	0.0	0.0	182	761.2960146963596	0.0	0.0	0.0	0.0`, row 281: `281	0.0	0.0	0.0	0.0	281	1221.8660240046447	0.0	0.0	0.0	0.0`
+
     """
+    joint_col_names = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+    p_decoder_col_names = ['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']
+
+    def _subfn_most_likely_decoder_index(probs: np.ndarray, index) -> pd.Series:
+        is_invalid = np.isnan(probs).all(axis=1) | (np.nansum(np.abs(probs), axis=1) <= 0.0)
+        most_likely_decoder_index = pd.Series(pd.NA, index=index, dtype='Int64')
+        valid = np.logical_not(is_invalid)
+        if np.any(valid):
+            most_likely_decoder_index.loc[index[valid]] = np.nanargmax(probs[valid], axis=1).astype(int)
+        return most_likely_decoder_index
+
     ## Get the probability of each decoder:
     a_marginals_df = deepcopy(an_all_epoch_bins_marginals_df)
-    a_marginals_df['P_Long_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Long']
-    a_marginals_df['P_Long_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Long']
-    a_marginals_df['P_Short_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Short']
-    a_marginals_df['P_Short_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Short']
-    assert np.allclose(a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].dropna().sum(axis=1), 1.0) # why are there NaN rows? All four decoders have NaN values for these rows.
-    # # an_arr = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].dropna().sum(axis=1)
-    # an_arr = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].sum(axis=1)
-    # invalid_idxs = np.where(np.logical_not(np.isclose(an_arr, 1.0, equal_nan=True)))[0] # , rtol=0.000000001, atol=0.0
-
-    # array([182, 281, 349], dtype=int64) - row 182: `182	0.0	0.0	0.0	0.0	182	761.2960146963596	0.0	0.0	0.0	0.0`, row 281: `281	0.0	0.0	0.0	0.0	281	1221.8660240046447	0.0	0.0	0.0	0.0`
-
-    # Get the column name with the maximum value for each row
-    # a_marginals_df['most_likely_decoder_index'] = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].idxmax(axis=1)
-    a_marginals_df['most_likely_decoder_index'] = a_marginals_df[['P_Long_LR', 'P_Long_RL', 'P_Short_LR', 'P_Short_RL']].apply(lambda row: np.argmax(row.values), axis=1)
+    if all((a_col in a_marginals_df.columns) for a_col in joint_col_names):
+        a_marginals_df[p_decoder_col_names] = a_marginals_df[joint_col_names].to_numpy(dtype=float)
+        prob_col_names = joint_col_names
+    elif all((a_col in a_marginals_df.columns) for a_col in p_decoder_col_names):
+        prob_col_names = p_decoder_col_names
+    else:
+        ## Legacy approximation: assumes direction ⊥ track. Real Pseudo2D joints often violate that (e.g. mass only on long_LR + short_RL).
+        a_marginals_df['P_Long_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Long']
+        a_marginals_df['P_Long_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Long']
+        a_marginals_df['P_Short_LR'] = a_marginals_df['P_LR'] * a_marginals_df['P_Short']
+        a_marginals_df['P_Short_RL'] = a_marginals_df['P_RL'] * a_marginals_df['P_Short']
+        prob_col_names = p_decoder_col_names
+    a_marginals_df['most_likely_decoder_index'] = _subfn_most_likely_decoder_index(a_marginals_df[prob_col_names].to_numpy(dtype=float), a_marginals_df.index)
     return a_marginals_df
 
 
@@ -7664,10 +8457,10 @@ def _subfn_compute_complete_df_metrics(directional_merged_decoders_result: "Dire
             a_merged_df['start'] = deepcopy(a_first_df['start'])
 
     # The output CSVs have the base columns from the `ripple_all_epoch_bins_marginals_df`, which is a bit surprising
-    ## why is this even needed? The `directional_merged_decoders_result.laps_all_epoch_bins_marginals_df` come in with the marginals but not the original non-marginalized P_decoder values. 
+    ## `*_all_epoch_bins_marginals_df` already carries true joints (`long_LR`, ...). This aliases them to `P_Long_LR`, ... and sets `most_likely_decoder_index` from those joints (legacy product only if joints are absent).
     ## Get the 1D decoder probabilities explicitly and add them as columns to the dfs:
-    _laps_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.laps_all_epoch_bins_marginals_df)) # incomming df has columns: ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'lap_idx', 'lap_start_t']
-    _ripple_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.ripple_all_epoch_bins_marginals_df)) # incomming ['P_LR', 'P_RL', 'P_Long', 'P_Short', 'ripple_idx', 'ripple_start_t']
+    _laps_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.laps_all_epoch_bins_marginals_df)) # incoming df has columns: ['long_LR', 'long_RL', 'short_LR', 'short_RL', 'P_LR', 'P_RL', 'P_Long', 'P_Short', 'lap_idx', 'lap_start_t']
+    _ripple_all_epoch_bins_marginals_df =  _compute_nonmarginalized_decoder_prob(deepcopy(directional_merged_decoders_result.ripple_all_epoch_bins_marginals_df)) # incoming ['long_LR', 'long_RL', 'short_LR', 'short_RL', 'P_LR', 'P_RL', 'P_Long', 'P_Short', 'ripple_idx', 'ripple_start_t']
     
     ## Merge in the RadonTransform df:
     # _mergev_laps_metric_merged_df: pd.DataFrame = deepcopy(_laps_all_epoch_bins_marginals_df).join(deepcopy(laps_metric_merged_df)) #TODO 2025-01-02 13:12: - [ ] !!PITFALL!! `df.join(...)` always seems to mess things up, is this where the problems are happening?
@@ -7721,7 +8514,7 @@ def _subfn_compute_complete_df_metrics(directional_merged_decoders_result: "Dire
 #TODO 2024-07-03 17:17: - [ ] NOT YET FINISHED
 @function_attributes(short_name=None, tags=['NOT_YET_FINISHED'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-07-03 17:18', related_items=[])
 def _compute_arbitrary_epochs_all_df_score_metrics(directional_merged_decoders_result: "DirectionalPseudo2DDecodersResult", track_templates, new_epochs_decoder_result_dict: Dict[str, Optional[DecodedFilterEpochsResult]],
-                                   spikes_df: pd.DataFrame, should_skip_radon_transform=False, suppress_exceptions: bool=False):
+                                   spikes_df: pd.DataFrame, should_skip_radon_transform=False, suppress_exceptions: bool=False, n_jobs: int = 6):
     """ computes for all score metrics (Radon Transform, WCorr, PearsonR) and adds them appropriately. 
     
     spikes_df is needed for Simple Correlation Score calculation.
@@ -7754,7 +8547,7 @@ def _compute_arbitrary_epochs_all_df_score_metrics(directional_merged_decoders_r
         for a_name, a_decoder in track_templates.get_decoders_dict().items():
             decoder_ripple_radon_transform_df_dict[a_name], decoder_ripple_radon_transform_extras_dict[a_name] = _subfn_compute_arbitrary_epoch_decoding_radon_transform_for_decoder(a_directional_pf1D_Decoder=a_decoder, a_directional_arbitrary_filter_epochs_decoder_result=new_epochs_decoder_result_dict[a_name],
                                                                                                                                                                                     nlines=8192, margin=4.0,
-                                                                                                                                                                                    n_jobs=6)
+                                                                                                                                                                                    n_jobs=n_jobs)
             
         # 6m 19.7s - nlines=8192, margin=16, n_jobs=1
         # 17m 57.6s - nlines=24000, margin=16, n_jobs=1
@@ -7827,7 +8620,7 @@ def _compute_arbitrary_epochs_all_df_score_metrics(directional_merged_decoders_r
  used_by=['_decode_and_evaluate_epochs_using_directional_decoders', 'perform_sweep_decoding_time_bin_sizes_marginals_dfs_completion_function'], creation_date='2024-02-15 19:55', related_items=[])
 def _compute_all_df_score_metrics(directional_merged_decoders_result: "DirectionalPseudo2DDecodersResult", track_templates,
                                    decoder_laps_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult], decoder_ripple_filter_epochs_decoder_result_dict: Dict[str, Optional[DecodedFilterEpochsResult]],
-                                   spikes_df: pd.DataFrame, should_skip_radon_transform=False, suppress_exceptions: bool=False):
+                                   spikes_df: pd.DataFrame, should_skip_radon_transform=False, suppress_exceptions: bool=False, n_jobs: int = 6):
     """ computes for all score metrics (Radon Transform, WCorr, PearsonR) and adds them appropriately. 
     
     spikes_df is needed for Simple Correlation Score calculation.
@@ -7863,7 +8656,7 @@ def _compute_all_df_score_metrics(directional_merged_decoders_result: "Direction
                                                                                                                                                                                                                                                                             a_directional_laps_filter_epochs_decoder_result=decoder_laps_filter_epochs_decoder_result_dict[a_name],
                                                                                                                                                                                                                                                                             a_directional_ripple_filter_epochs_decoder_result=decoder_ripple_filter_epochs_decoder_result_dict[a_name],
                                                                                                                                                                                                                                                                             nlines=8192, margin=4.0,
-                                                                                                                                                                                                                                                                            n_jobs=6)
+                                                                                                                                                                                                                                                                            n_jobs=n_jobs)
             
         # 6m 19.7s - nlines=8192, margin=16, n_jobs=1
         # 17m 57.6s - nlines=24000, margin=16, n_jobs=1
@@ -8020,24 +8813,44 @@ def _helper_add_interpolated_position_columns_to_decoded_result_df(a_result: Dec
     active_computation_config = deepcopy(a_decoder.pf.config)
     # grid_bin_bounds = deepcopy(a_decoder.pf.config.grid_bin_bounds)
 
-    measured_positions_df: pd.DataFrame = deepcopy(global_all_directional_decoder_result.measured_decoded_position_comparion.measured_positions_dfs_list[0])
+    measured_positions_df: pd.DataFrame = pd.concat(deepcopy(global_all_directional_decoder_result.measured_decoded_position_comparion.measured_positions_dfs_list), ignore_index=True)
     measured_positions_df = measured_positions_df.position.adding_binned_position_columns(xbin_edges=xbin_edges, ybin_edges=ybin_edges, active_computation_config=active_computation_config)
     measured_positions_df = measured_positions_df.rename(columns={'x':'x_meas', 'y':'y_meas', 'binned_x':'binned_x_meas', 'binned_y':'binned_y_meas'}, inplace=False).drop(columns=['t'], inplace=False) ## measured
 
-    decoded_positions_df: pd.DataFrame = deepcopy(global_all_directional_decoder_result.measured_decoded_position_comparion.decoded_positions_df_list[0])
+    decoded_positions_df: pd.DataFrame = pd.concat(deepcopy(global_all_directional_decoder_result.measured_decoded_position_comparion.decoded_positions_df_list), ignore_index=True)
     decoded_positions_df = decoded_positions_df.position.adding_binned_position_columns(xbin_edges=xbin_edges, ybin_edges=ybin_edges, active_computation_config=active_computation_config)
-    decoded_positions_df = decoded_positions_df.rename(columns={'x':'x_decoded_most_likely', 'binned_x':'binned_x_decoded_most_likely'}, inplace=False).drop(columns=['t'], inplace=False) ## decoded most likely
+    decoded_positions_df = decoded_positions_df.rename(columns={'x':'x_decoded_most_likely', 'binned_x':'binned_x_decoded_most_likely'}, inplace=False).drop(columns=['t'], inplace=False) ## decoded most likely — drop t only after binning; posterior DF already has time cols
 
     ## OUTPUTS: measured_positions_df, decoded_positions_df
+
+    n_df: int = len(a_decoded_marginal_posterior_df)
+    if (len(measured_positions_df) != n_df) or (len(decoded_positions_df) != n_df):
+        ## Fallback when a_result timebins and posterior DF diverge (common with nan_filled / best-match context mismatches): interpolate onto DF t_bin_center.
+        if 't_bin_center' not in a_decoded_marginal_posterior_df.columns:
+            raise ValueError(f'_helper_add_interpolated_position_columns_to_decoded_result_df: length mismatch (measured={len(measured_positions_df)}, decoded={len(decoded_positions_df)}, df={n_df}) and no t_bin_center for fallback alignment')
+        print(f'WARN: _helper_add_interpolated_position_columns_to_decoded_result_df length mismatch (measured={len(measured_positions_df)}, decoded={len(decoded_positions_df)}, df={n_df}); interpolating measured onto t_bin_center')
+        sample_times = a_decoded_marginal_posterior_df['t_bin_center'].to_numpy(dtype=float)
+        measured_positions_df = TrainTestLapsSplitting.interpolate_positions(deepcopy(global_measured_position_df), sample_times)
+        measured_positions_df = measured_positions_df.position.adding_binned_position_columns(xbin_edges=xbin_edges, ybin_edges=ybin_edges, active_computation_config=active_computation_config)
+        measured_positions_df = measured_positions_df.rename(columns={'x': 'x_meas', 'y': 'y_meas', 'binned_x': 'binned_x_meas', 'binned_y': 'binned_y_meas'}, inplace=False)
+        measured_positions_df = measured_positions_df.drop(columns=[c for c in ['t'] if c in measured_positions_df.columns], inplace=False)
+        assert 'most_likely_positions_1D' in a_decoded_marginal_posterior_df.columns, f'_helper_add_interpolated_position_columns_to_decoded_result_df: length-mismatch fallback requires most_likely_positions_1D (df cols={list(a_decoded_marginal_posterior_df.columns)})'
+        decoded_positions_df = pd.DataFrame({'t': sample_times, 'x': a_decoded_marginal_posterior_df['most_likely_positions_1D'].to_numpy(dtype=float)})
+        decoded_positions_df = decoded_positions_df.position.adding_binned_position_columns(xbin_edges=xbin_edges, ybin_edges=ybin_edges, active_computation_config=active_computation_config)
+        decoded_positions_df = decoded_positions_df.rename(columns={'x': 'x_decoded_most_likely', 'binned_x': 'binned_x_decoded_most_likely'}, inplace=False)
+        decoded_positions_df = decoded_positions_df.drop(columns=[c for c in ['y', 'binned_y', 't'] if c in decoded_positions_df.columns], inplace=False)
+    ## END if (len(measured_positions_df) != n_df) or (len(decoded_positions_df) != n_df)...
 
     ## Add directly to `a_decoded_marginal_posterior_df` (concatenating columns to existing rows)
     a_decoded_marginal_posterior_df = PandasHelpers.adding_additional_df_columns(original_df=a_decoded_marginal_posterior_df,
                                                                                 additional_cols_df=measured_positions_df,
                                                                                 )
 
-    a_decoded_marginal_posterior_df = PandasHelpers.adding_additional_df_columns(original_df=a_decoded_marginal_posterior_df,
-                                                                                additional_cols_df=decoded_positions_df,
-                                                                                )
+    if len(decoded_positions_df.columns) > 0:
+        a_decoded_marginal_posterior_df = PandasHelpers.adding_additional_df_columns(original_df=a_decoded_marginal_posterior_df,
+                                                                                    additional_cols_df=decoded_positions_df,
+                                                                                    )
+    ## END if len(decoded_positions_df.columns) > 0...
     return a_decoded_marginal_posterior_df
 
 
@@ -8257,7 +9070,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         validate_computation_test=_workaround_validate_has_directional_decoded_continuous_epochs,
         is_global=True, computation_precidence=(1002.0))
     def _decode_continuous_using_directional_decoders(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, time_bin_size: Optional[float]=None, slideby: Optional[float]=None, should_disable_cache: bool = False):
-        """ Using the four 1D decoders, decodes continously streams of positions from the neural activity for each.
+        """ Using the for 'C' different contexts we have C 1D decoders, decodes continously streams of positions from the neural activity for each.
         
         should_disable_cache: bool = True # when True, always recomputes and does not attempt to use the cache.
         
@@ -8418,7 +9231,9 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                     
                 
                 print(f'\ttime_bin_size: {time_bin_size}')
-                epochs_to_create_global_from_names = hardcoded_params.non_global_activity_session_names # ['roam', 'sprinkle']
+                available_epoch_names: List[str] = ensure_dataframe(owning_pipeline_reference.sess.epochs)['label'].astype(str).tolist()
+                epochs_to_create_global_from_names = [a_name for a_name in hardcoded_params.non_global_activity_session_names if a_name in available_epoch_names] # ['roam', 'sprinkle']; only runs this session has
+                assert len(epochs_to_create_global_from_names) > 0, f'none of {hardcoded_params.non_global_activity_session_names} are in the session epochs: {available_epoch_names}'
                 ## Build the merged decoder `contextual_pf2D`
                 contextual_pf2D_dict, contextual_pf2D, contextual_pf2D_Decoder = build_contextual_pf2D_decoder(owning_pipeline_reference, epochs_to_create_global_from_names = epochs_to_create_global_from_names)
                 ## Use `contextual_pf2D` to decode specific epochs:
@@ -8497,7 +9312,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                          requires_global_keys=['DirectionalLaps', 'DirectionalMergedDecoders'], provides_global_keys=['DirectionalDecodersEpochsEvaluations'],
                          validate_computation_test=_workaround_validate_has_directional_decoded_epochs_evaluations,
                         is_global=True, computation_precidence=(1002.1))
-    def _decode_and_evaluate_epochs_using_directional_decoders(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, should_skip_radon_transform=False):
+    def _decode_and_evaluate_epochs_using_directional_decoders(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, should_skip_radon_transform=False, n_jobs: int = 6):
         """ Using the four 1D decoders, performs 1D Bayesian decoding for each of the known epochs (Laps, Ripple) from the neural activity during these peirods.
         
         Requires:
@@ -8562,9 +9377,9 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         # num_shuffles = global_computation_results.computation_config.rank_order_shuffle_analysis.num_shuffles
 
         directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
-        track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values) # non-shared-only -- !! Is minimum_inclusion_fr_Hz=None the issue/difference?
-        # print(f'minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}')
-        # print(f'included_qclu_values: {included_qclu_values}')
+        track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values) # non-shared-only -- !! Is minimum_inclusion_fr_Hz=None the issue/difference? 2026-10-01 - minimum_inclusion_fr_Hz: 5.0 !!
+        print(f'\tminimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}')
+        print(f'\tincluded_qclu_values: {included_qclu_values}')
 
         # DirectionalMergedDecoders: Get the result after computation:
         directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = global_computation_results.computed_data['DirectionalMergedDecoders']
@@ -8572,7 +9387,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         laps_decoding_time_bin_size: float = directional_merged_decoders_result.laps_decoding_time_bin_size
         pos_bin_size: float = track_templates.get_decoders()[0].pos_bin_size
 
-        print(f'laps_decoding_time_bin_size: {laps_decoding_time_bin_size}, ripple_decoding_time_bin_size: {ripple_decoding_time_bin_size}, pos_bin_size: {pos_bin_size}')
+        print(f'\tlaps_decoding_time_bin_size: {laps_decoding_time_bin_size}, ripple_decoding_time_bin_size: {ripple_decoding_time_bin_size}, pos_bin_size: {pos_bin_size}')
         
         # epochs_filtering_mode: EpochFilteringMode = EpochFilteringMode.DropShorter - Matches WCorrShuffles
         epochs_filtering_mode: EpochFilteringMode = EpochFilteringMode.ConstrainDecodingTimeBinSizeToMinimum # Pre 2024-06-03 Way 
@@ -8583,7 +9398,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         (decoder_laps_filter_epochs_decoder_result_dict, decoder_ripple_filter_epochs_decoder_result_dict), merged_df_outputs_tuple, raw_dict_outputs_tuple = _compute_all_df_score_metrics(directional_merged_decoders_result, track_templates,
                                                                                                                                                                                             decoder_laps_filter_epochs_decoder_result_dict, decoder_ripple_filter_epochs_decoder_result_dict,
                                                                                                                                                                                             spikes_df=deepcopy(owning_pipeline_reference.sess.spikes_df),
-                                                                                                                                                                                            should_skip_radon_transform=should_skip_radon_transform, suppress_exceptions=False)
+                                                                                                                                                                                            should_skip_radon_transform=should_skip_radon_transform, suppress_exceptions=False, n_jobs=n_jobs)
         laps_radon_transform_merged_df, ripple_radon_transform_merged_df, laps_weighted_corr_merged_df, ripple_weighted_corr_merged_df, laps_simple_pf_pearson_merged_df, ripple_simple_pf_pearson_merged_df = merged_df_outputs_tuple
         decoder_laps_radon_transform_df_dict, decoder_ripple_radon_transform_df_dict, decoder_laps_radon_transform_extras_dict, decoder_ripple_radon_transform_extras_dict, decoder_laps_weighted_corr_df_dict, decoder_ripple_weighted_corr_df_dict = raw_dict_outputs_tuple
 
@@ -8760,12 +9575,56 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
         decoder_laps_filter_epochs_decoder_result_dict, _laps_out_new_scores, _laps_partition_result_dict = HeuristicReplayScoring.compute_all_heuristic_scores(track_templates=track_templates, a_decoded_filter_epochs_decoder_result_dict=decoder_laps_filter_epochs_decoder_result_dict,
                                                                     same_thresh_cm=a_same_thresh_cm, max_ignore_bins=max_ignore_bins, max_jump_distance_cm=max_jump_distance_cm, use_bin_units_instead_of_realworld=use_bin_units_instead_of_realworld)
 
-
-        a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=ripple_out_new_scores, partition_result_dict=ripple_partition_result_dict)
+        ripple_subsequences_df = HeuristicsResult.build_ripple_subsequences_df(partition_result_dict=ripple_partition_result_dict, a_decoded_filter_epochs_decoder_result_dict=decoder_ripple_filter_epochs_decoder_result_dict)
+        a_heuristics_result = HeuristicsResult(is_global=True, heuristic_scores_df_dict=ripple_out_new_scores, partition_result_dict=ripple_partition_result_dict, ripple_subsequences_df=ripple_subsequences_df)
         
         # 'Heuristics'
         global_computation_results.computed_data['Heuristics'] = a_heuristics_result
 
+        return global_computation_results
+
+
+    @function_attributes(short_name='spatial_subsequence_extraction', tags=['spatial', 'subsequence', 'v1', 'v2', 'flow', 'global_computation'],
+                        input_requires=[], output_provides=[], uses=['SpatialSubsequenceExtraction.extract_from_decoded_results', 'SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results'], used_by=['compute_and_export_decoders_epochs_decoding_and_evaluation_dfs_completion_function'], creation_date='2026-12-11 00:00', related_items=['_decoded_epochs_heuristic_scoring'],
+        requires_global_keys=['Heuristics', 'DirectionalDecodersEpochsEvaluations', 'DirectionalMergedDecoders', 'DirectionalLaps'], provides_global_keys=['SpatialSubsequences'],
+        validate_computation_test=_workaround_validate_has_spatial_subsequence_extraction,
+                        is_global=True, computation_precidence=1002.25)
+    def _extract_spatial_subsequences_on_ripple_decodes(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False):
+        """Extract V1 and V2 spatial subsequences and posterior-flow trajectories on the in-sample ripple decodes and store the frames. The pseudo2D decode used for the V2 mass share is not stored."""
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction, SpatialSubsequencesResult
+
+        minimum_inclusion_fr_Hz: float = global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
+        included_qclu_values: List[int] = global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values
+        directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
+        track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+        directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = global_computation_results.computed_data['DirectionalMergedDecoders']
+        directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult = global_computation_results.computed_data['DirectionalDecodersEpochsEvaluations']
+        ripple_results: Dict[str, DecodedFilterEpochsResult] = directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict
+        decoder_names: List[str] = [str(a_name) for a_name in TrackTemplates.get_decoder_names() if a_name in ripple_results]
+        decoders_dict = track_templates.get_decoders_dict()
+        x_edges_by_decoder: Dict[str, np.ndarray] = {a_name: np.asarray(decoders_dict[a_name].xbin, dtype=float).reshape(-1) for a_name in decoder_names if (a_name in decoders_dict)}
+        track_lengths: Dict[str, float] = dict(track_templates.get_track_length_dict())
+        same_thresh_cm: float = float(track_lengths.get('long_LR', 214.0)) * 0.05
+        if len(decoder_names) < 1:
+            spatial_subsequences_df = SpatialSubsequenceExtraction._empty_spatial_df(algorithm='v1')
+            spatial_subsequences_v2_df = SpatialSubsequenceExtraction._empty_spatial_df(algorithm='v2')
+            posterior_flow_trajectories_df = SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=pd.DataFrame(columns=['start', 'stop']))
+        else:
+            first_result = ripple_results[decoder_names[0]]
+            parent_epochs_df = first_result.filter_epochs
+            if not isinstance(parent_epochs_df, pd.DataFrame):
+                parent_epochs_df = parent_epochs_df.to_dataframe()
+            parent_epochs_df = parent_epochs_df[['start', 'stop']].reset_index(drop=True)
+            ripple_decoding_time_bin_size: float = float(directional_decoders_epochs_decode_result.ripple_decoding_time_bin_size)
+            global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+            pseudo2D_decoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
+            parent_pseudo2d_result = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(parent_epochs_df), decoding_time_bin_size=ripple_decoding_time_bin_size, debug_print=False)
+            print(f'spatial_subsequence_extraction: same_thresh_cm={same_thresh_cm}, n_ripples={int(len(parent_epochs_df))}', flush=True)
+            spatial_subsequences_df = SpatialSubsequenceExtraction.extract_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=track_lengths)
+            spatial_subsequences_v2_df = SpatialSubsequenceExtraction.extract_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=track_lengths,
+                algorithm='v2', pseudo2d_result=parent_pseudo2d_result, pseudo2d_decoder_names=list(decoder_names), v2_params=None)
+            posterior_flow_trajectories_df = SpatialSubsequenceExtraction.extract_flow_trajectories_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df)
+        global_computation_results.computed_data['SpatialSubsequences'] = SpatialSubsequencesResult(is_global=True, spatial_subsequences_df=spatial_subsequences_df, spatial_subsequences_v2_df=spatial_subsequences_v2_df, posterior_flow_trajectories_df=posterior_flow_trajectories_df)
         return global_computation_results
 
 
@@ -8775,7 +9634,9 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                         validate_computation_test=_workaround_validate_has_directional_train_test_split_result, 
                         is_global=True, computation_precidence=(1002.3))
     def _split_train_test_laps_data(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False,
-                                    training_data_portion: float = (5.0/6.0), debug_output_hdf5_file_path = None):
+                                    training_data_portion: float = (9.0/10.0), train_test_full_lap: bool = False, debug_output_hdf5_file_path=None,
+                                    laps_decoding_time_bin_size: Optional[float] = None, should_filter_inactive_bins_before_split: bool = True,
+                                    min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1):
         """ Using the four 1D decoders, performs 1D Bayesian decoding for each of the known epochs (Laps, Ripple) from the neural activity during these peirods.
         
         Requires:
@@ -8786,6 +9647,9 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                 ['DirectionalDecodersEpochsEvaluations']['directional_lap_specific_configs']
                 ['DirectionalDecodersEpochsEvaluations']['continuously_decoded_result_cache_dict']
                 a_train_test_result = global_computation_results.computed_data['TrainTestSplit']
+
+        train_test_full_lap: if True, hold out whole laps as test; if False (default), leave out a fraction of active bins within each lap.
+        Low-firing bins are dropped before the split when ``should_filter_inactive_bins_before_split=True`` (default) so test epochs use non-NaN active bins only.
         """
         if global_computation_results.computation_config is None:
             raise NotImplementedError(f'global_computation_results.computation_config is None!')
@@ -8795,25 +9659,47 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
 
         directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
         track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values) # non-shared-only -- !! Is minimum_inclusion_fr_Hz=None the issue/difference?
-        # print(f'minimum_inclusion_fr_Hz: {minimum_inclusion_fr_Hz}')
-        # print(f'included_qclu_values: {included_qclu_values}')
 
-        test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/6 of the total duration
-        print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}')
+        ## Resolve decoding time bin size (prefer explicit kwarg, else DirectionalMergedDecoders, else 0.025):
+        if laps_decoding_time_bin_size is None:
+            _tt_params = getattr(global_computation_results.computation_config, 'directional_train_test_split', None)
+            if (_tt_params is not None) and (getattr(_tt_params, 'laps_decoding_time_bin_size', None) is not None):
+                laps_decoding_time_bin_size = float(_tt_params.laps_decoding_time_bin_size)
+            ## END if (_tt_params is not None) and ...
+        if laps_decoding_time_bin_size is None:
+            directional_merged_decoders_result = global_computation_results.computed_data.get('DirectionalMergedDecoders', None)
+            if directional_merged_decoders_result is not None:
+                try:
+                    laps_decoding_time_bin_size = float(directional_merged_decoders_result.laps_decoding_time_bin_size)
+                except Exception:
+                    laps_decoding_time_bin_size = None
+            ## END if directional_merged_decoders_result is not None...
+        if laps_decoding_time_bin_size is None:
+            laps_decoding_time_bin_size = 0.025
 
-        # decoders_dict = deepcopy(track_templates.get_decoders_dict())
+        test_data_portion: float = 1.0 - training_data_portion # test data portion is 1/10 of the total duration
+        print(f'training_data_portion: {training_data_portion}, test_data_portion: {test_data_portion}, train_test_full_lap: {train_test_full_lap}, laps_decoding_time_bin_size: {laps_decoding_time_bin_size}, should_filter_inactive_bins_before_split: {should_filter_inactive_bins_before_split}')
 
-        # debug_output_hdf5_file_path = Path('output', 'laps_train_test_split.h5').resolve()
+        spikes_df_for_split: Optional[pd.DataFrame] = None
+        if bool(should_filter_inactive_bins_before_split):
+            spikes_df_for_split = deepcopy(get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values))
+
         debug_output_hdf5_file_path = None
         a_train_test_result: TrainTestSplitResult = TrainTestLapsSplitting.compute_train_test_split_laps_decoders(directional_laps_results=directional_laps_results, track_templates=track_templates, training_data_portion=training_data_portion,
-                                                                                                                                    debug_output_hdf5_file_path=debug_output_hdf5_file_path, debug_plot=False, debug_print=debug_print)  # type: Tuple[Tuple[Dict[str, Any], Dict[str, Any]], Dict[str, BasePositionDecoder], Any]
+                                                                                                                                    train_test_full_lap=train_test_full_lap, debug_output_hdf5_file_path=debug_output_hdf5_file_path, debug_plot=False, debug_print=debug_print,
+                                                                                                                                    spikes_df=spikes_df_for_split, laps_decoding_time_bin_size=float(laps_decoding_time_bin_size),
+                                                                                                                                    should_filter_inactive_bins_before_split=bool(should_filter_inactive_bins_before_split),
+                                                                                                                                    min_num_spikes_per_bin_to_be_considered_active=int(min_num_spikes_per_bin_to_be_considered_active),
+                                                                                                                                    min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin,
+                                                                                                                                    included_neuron_ids=track_templates.any_decoder_neuron_IDs)
+        ## Ensure split-setting attrs are set (also written inside compute_train_test_split_laps_decoders):
+        a_train_test_result.laps_decoding_time_bin_size = float(laps_decoding_time_bin_size)
+        a_train_test_result.should_filter_inactive_bins_before_split = bool(should_filter_inactive_bins_before_split)
+        a_train_test_result.min_num_spikes_per_bin_to_be_considered_active = int(min_num_spikes_per_bin_to_be_considered_active)
+        a_train_test_result.min_num_unique_active_neurons_per_time_bin = (None if min_num_unique_active_neurons_per_time_bin is None else int(min_num_unique_active_neurons_per_time_bin))
+        a_train_test_result.train_test_full_lap = bool(train_test_full_lap)
 
         global_computation_results.computed_data['TrainTestSplit'] = a_train_test_result
-        
-
-        ## decode:
-        
-
         return global_computation_results
 
 
@@ -9291,7 +10177,7 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
                 else:
                     title_str = f'{a_decoder_name}_pf1Ds'
 
-                _out_pf1D_heatmaps[a_decoder_name] = visualize_heatmap_pyqtgraph(sorted_pf_tuning_curves[i], title=title_str, show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=None, defer_show=True) # Sort to match first decoder (long_LR)
+                _out_pf1D_heatmaps[a_decoder_name] = visualize_heatmap_pyqtgraph(sorted_pf_tuning_curves[i], title=title_str, show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=None, defer_show=True, axisOrder='row-major') # Sort to match first decoder (long_LR)
                 # _out_pf1D_heatmaps[a_decoder_name] = visualize_heatmap_pyqtgraph(_get_decoder_sorted_pfs(a_decoder), title=f'{a_decoder_name}_pf1Ds', show_value_labels=False, show_xticks=False, show_yticks=False, show_colorbar=False, win=None, defer_show=True) # Individual Sort
 
                 # Adds aclu text labels with appropriate colors to y-axis: uses `sorted_shared_sort_neuron_IDs`:
@@ -9779,6 +10665,13 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
         
 
         defer_render = kwargs.pop('defer_render', False)
+        title_position: str = str(kwargs.pop('title_position', 'top'))
+        # Export-only styling keys (not part of figure_format_config for the pf renderer)
+        kwargs.pop('background_color', None)
+        kwargs.pop('label_color', None)
+        kwargs.pop('label_font_size', None)
+        kwargs.pop('label_nudge', None)
+        figure_format_config_overrides = kwargs.pop('figure_format_config', None) or {}
         directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = global_computation_results.computed_data['DirectionalMergedDecoders']
         active_merged_pf_plots_data_dict = {} #empty dict
         
@@ -9790,10 +10683,11 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
             active_merged_pf_plots_data_dict[owning_pipeline_reference.build_display_context_for_session(track_config='Short-Directional', display_fn_name='display_all_pf_2D_pyqtgraph_binned_image_rendering')] = directional_merged_decoders_result.short_directional_pf1D_Decoder.pf # Short-only
 
         out_plots_dict = {}
+        skip_title_crush: bool = (str(title_position).lower() == 'left')
         
         for active_context, active_pf_2D in active_merged_pf_plots_data_dict.items():
-            # figure_format_config = {} # empty dict for config
-            figure_format_config = {'scrollability_mode': LayoutScrollability.NON_SCROLLABLE} # kwargs # kwargs as default figure_format_config
+            # Merge caller overrides (e.g. brev_mode) into the default figure_format_config
+            figure_format_config = {'scrollability_mode': LayoutScrollability.NON_SCROLLABLE, **kwargs, **figure_format_config_overrides}
             out_all_pf_2D_pyqtgraph_binned_image_fig: BasicBinnedImageRenderingWindow  = display_all_pf_2D_pyqtgraph_binned_image_rendering(active_pf_2D, figure_format_config) # output is BasicBinnedImageRenderingWindow
         
             # Set the window title from the context
@@ -9806,14 +10700,25 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
                 # Adjust the size of the text for the item by passing formatted text
                 a_plot: pg.PlotItem = out_all_pf_2D_pyqtgraph_binned_image_fig.plots[a_name].mainPlotItem # PlotItem
                 a_plot.invertY(True)  # Inverts the y-axis
-                # no clue why 2 is a good value for this...
-                a_plot.titleLabel.setMaximumHeight(2)
-                a_plot.layout.setRowFixedHeight(0, 2)
+                if not skip_title_crush:
+                    # no clue why 2 is a good value for this...
+                    a_plot.titleLabel.setMaximumHeight(2)
+                    a_plot.layout.setRowFixedHeight(0, 2)
+            ## END for a_name in names_list...
 
             if not defer_render:
                 out_all_pf_2D_pyqtgraph_binned_image_fig.show()
+        ## END for active_context, active_pf_2D in active_merged_pf_plots_data_dict.items()...
 
         return out_plots_dict
+
+
+    @function_attributes(short_name=None, tags=['export', 'svg', 'placefields', 'pseudo2D', 'directional_merged_pfs'], input_requires=["global_computation_results.computed_data['DirectionalMergedDecoders']"], output_provides=[], uses=['_display_directional_merged_pfs', 'export_directional_merged_pfs_placefield_svgs'], used_by=[], creation_date='2026-04-08 00:00', related_items=['_display_directional_merged_pfs'], is_global=True)
+    @classmethod
+    def export_directional_merged_pfs_placefield_svgs(cls, owning_pipeline_reference, shared_output_file_prefix: Union[str, Path] = 'output/directional_merged_pfs', plot_all_directions: bool = True, plot_long_directional: bool = False, plot_short_directional: bool = False, export_whole_window: bool = True, export_individual_subplots: bool = False, export_format: str = '.svg', defer_render: bool = False, out_plots_dict: Optional[Dict] = None, **kwargs) -> Dict[str, Dict[str, Path]]:
+        """Thin late-import wrapper — implementation lives in BinnedImageRenderingExport (reload-safe)."""
+        from pyphoplacecellanalysis.GUI.PyQtPlot.BinnedImageRenderingExport import export_directional_merged_pfs_placefield_svgs as _export_fn
+        return _export_fn(owning_pipeline_reference, shared_output_file_prefix=shared_output_file_prefix, plot_all_directions=plot_all_directions, plot_long_directional=plot_long_directional, plot_short_directional=plot_short_directional, export_whole_window=export_whole_window, export_individual_subplots=export_individual_subplots, export_format=export_format, defer_render=defer_render, out_plots_dict=out_plots_dict, **kwargs)
 
 
     @function_attributes(short_name='directional_merged_decoder_decoded_epochs', tags=['yellow-blue-plots', 'directional_merged_decoder_decoded_epochs', 'directional'], conforms_to=['output_registering', 'figure_saving'], input_requires=[], output_provides=[], uses=['plot_decoded_epoch_slices'], used_by=[], creation_date='2024-01-04 02:59', related_items=[], is_global=True)
@@ -10150,17 +11055,21 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
 
 
         # Get appropriate context ____________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-        #TODO 2025-05-30 07:52: - [ ] This assumes `ripple_decoding_time_bin_size == laps_decoding_time_bin_size`
         complete_session_context, (session_context, additional_session_context) = owning_pipeline_reference.get_complete_session_context()
 
-        assert (ripple_decoding_time_bin_size == laps_decoding_time_bin_size), f"ripple_decoding_time_bin_size: {ripple_decoding_time_bin_size} != laps_decoding_time_bin_size: {laps_decoding_time_bin_size}" #TODO 2025-07-10 15:32: - [ ] Why does it matter that they aren't equal?
         active_context = kwargs.pop('active_context', None)
-        if active_context is not None:
-            # Update the existing context:
-            active_context = deepcopy(active_context).overwriting_context(time_bin_size=ripple_decoding_time_bin_size)
-        else:
+        if active_context is None:
             # active_context = owning_pipeline_reference.sess.get_context()
-            active_context = deepcopy(complete_session_context).overwriting_context(time_bin_size=ripple_decoding_time_bin_size) # owning_pipeline_reference.sess.get_context()
+            active_context = deepcopy(complete_session_context) # owning_pipeline_reference.sess.get_context()
+        else:
+            # Update the existing context:
+            active_context = deepcopy(active_context)
+
+        if ripple_decoding_time_bin_size == laps_decoding_time_bin_size:
+            active_context = active_context.overwriting_context(time_bin_size=ripple_decoding_time_bin_size)
+        else:
+            ## Separate labels so the lap bin is not recorded as the ripple bin. `time_bin_size` is excluded from the folder description below.
+            active_context = active_context.overwriting_context(laps_time_bin_size=laps_decoding_time_bin_size, ripple_time_bin_size=ripple_decoding_time_bin_size)
 
 
 
@@ -10222,6 +11131,7 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
 
             custom_export_formats: Dict[str, HeatmapExportConfig] = {
                 'greyscale': HeatmapExportConfig.init_greyscale(**common_export_config_kwargs),
+                'greyscale_shared_norm': HeatmapExportConfig.init_greyscale(vmin=0.0, vmax=1.0, **common_export_config_kwargs),
                 'color': HeatmapExportConfig(colormap='Oranges', **common_export_config_kwargs), # #TODO 2025-05-30 03:45: - [ ] previous config
                 # 'color': HeatmapExportConfig(colormap=additional_cmaps['long_LR']),
                 # 'color': HeatmapExportConfig(colormap=cmap1, desired_height=200),
@@ -10242,7 +11152,827 @@ class DirectionalPlacefieldGlobalDisplayFunctions(AllFunctionEnumeratingMixin, m
             
         }
         return graphics_output_dict
-    
+
+
+
+    @function_attributes(short_name='laps_correct_decoder_side_by_side_posteriors', tags=['laps', 'posterior', 'four-decoder', 'groundtruth', 'export', 'Agg', 'headless', 'NON-VISUAL', 'NO-DISPLAY', 'batch'],
+                          conforms_to=['output_registering', 'figure_saving'], input_requires=['DirectionalLaps', 'TrainTestSplit'], output_provides=[],
+                          uses=['_subfn_export_laps_four_decoder_gt_boxed_combined_figure', 'plot_1D_most_likely_position_comparsions', 'add_laps_groundtruth_information_to_dataframe', 'vertical_image_stack', 'get_proper_global_spikes_df', 'TrainTestSplit.train_lap_specific_pf1D_Decoder_dict'],
+                          used_by=['figures_export_laps_correct_decoder_side_by_side_completion_function'], creation_date='2026-11-12 00:00', related_items=['train_test_pos_err_df', 'train_test_pos_err_bins_df'], is_global=True)
+    def _display_laps_correct_decoder_side_by_side_posteriors(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, save_figure=True, parent_output_folder: Optional[Path] = None,
+                                                             max_subplots_per_page: int = 8, variable_name: str = 'lin_pos', posterior_masking_value: float = 0.0, dpi: int = 150, combined_image_basename: Optional[str] = None,
+                                                             should_dim_low_firing_bins: bool = True, min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
+                                                             active_laps_decoding_time_bin_size: Optional[float] = None, **kwargs):
+        """Headless Agg export of all laps as 4-decoder side-by-side posteriors with a green axis box on the session-lap ground-truth decoder; pages are vertical-stacked into one PNG.
+
+        Background heatmaps are decoded with ``TrainTestSplit.train_lap_specific_pf1D_Decoder_dict`` (90%-train held-out) at ``active_laps_decoding_time_bin_size``
+        so they match the white measured↔decoded I-bars / left-box held-out error metrics (not the 100%-laps in-sample ``DirectionalDecodersEpochsEvaluations`` result).
+
+        `posterior_masking_value` is imshow `vmin` (default 0.0 = no under-threshold whitening). Non-zero values clip low-P to `under_color` and dominate low/high-P contrast.
+
+        Defaults for measured-traj contrast: posterior cmap ``viridis`` (black under/bad, white over) + thin red measured line ``#ff0000`` @ 0.45, linewidth 0.8.
+        Within-lap TrainTestSplit (GT decoder column only): train = dark goldenrod / test = dark orange hard brackets just above the axes top (tips down); zorder above GT green box.
+        GT decoder also gets thin white (80% opacity) measured↔decoded I-bars at each valid held-out test bin from ``train_test_pos_err_bins_df``.
+        Optional ``train_test_pos_err_df`` kwarg: left column viridis_r color cell for GT-decoder held-out test-segment error (joined on lap_id + truth_decoder_name).
+        Optional ``train_test_pos_err_bins_df`` kwarg: per-bin held-out test abs errors listed under the whole-lap median in that cell (with ``—`` placeholders for skipped/inactive bins so token positions align 1-to-1 with test time bins).
+
+        Low-firing bin dimming (default on): same per-decoder ``neuron_IDs`` and thresholds as ``export_train_test_pos_err`` / ``_do_custom_decode_epochs``
+        (`min_num_spikes_per_bin_to_be_considered_active=1`, `min_num_unique_active_neurons_per_time_bin=1`). Inactive bins get a semi-transparent black overlay.
+
+        Usage (BATCH):
+            ipython ProcessBatchOutputs_qclus1246789_Only.ipy -- --date 2026-11-23 --computer GL --tbin 0.075 --only figures_export_laps_correct_decoder_side_by_side
+
+        Usage:
+            curr_active_pipeline.reload_default_display_functions()
+            _out = curr_active_pipeline.display('_display_laps_correct_decoder_side_by_side_posteriors', defer_render=True, save_figure=True)
+        """
+        from pathlib import Path
+        from PIL import Image
+        import matplotlib
+        matplotlib.use('Agg', force=False)
+        import matplotlib.pyplot as plt
+        plt.ioff()
+
+        from matplotlib.colors import to_rgba
+        from matplotlib.patches import FancyBboxPatch
+        from neuropy.utils.matplotlib_helpers import get_heatmap_cmap, set_ax_emphasis_color
+        from pyphocorehelpers.plotting.media_output_helpers import vertical_image_stack
+        from pyphoplacecellanalysis.General.Mixins.ExportHelpers import try_discover_default_collected_outputs_dir
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_1D_most_likely_position_comparsions
+        from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import is_clusterless_position_decoder
+
+        train_test_pos_err_df: Optional[pd.DataFrame] = kwargs.pop('train_test_pos_err_df', None)
+        train_test_pos_err_bins_df: Optional[pd.DataFrame] = kwargs.pop('train_test_pos_err_bins_df', None)
+
+        # @function_attributes(short_name=None, tags=['laps', 'groundtruth', 'decoder', 'headless', 'Agg'], input_requires=[], output_provides=[], uses=['add_laps_groundtruth_information_to_dataframe', 'TrackTemplates.get_decoder_names'], used_by=['_subfn_plot_laps_four_decoder_posterior_page', '_subfn_export_laps_four_decoder_gt_boxed_combined_figure'], creation_date='2026-11-12 00:00', related_items=[])
+        def _subfn_build_laps_groundtruth_decoder_names_df(curr_active_pipeline, decoder_laps_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult], decoder_names: Optional[List[str]] = None) -> pd.DataFrame:
+            """Attach session-lap ground truth (`maze_id`, `is_LR_dir`, `true_decoder_index`, `truth_decoder_name`) to the decoded-laps epochs df.
+
+            Uses `add_laps_groundtruth_information_to_dataframe` (from `sess.laps`), not decode-result `filter_epochs.lap_dir`.
+            """
+            if decoder_names is None:
+                decoder_names = list(TrackTemplates.get_decoder_names())
+            ref_name: str = decoder_names[0]
+            laps_epochs_df = ensure_dataframe(deepcopy(decoder_laps_filter_epochs_decoder_result_dict[ref_name].active_filter_epochs))
+            laps_epochs_df = add_laps_groundtruth_information_to_dataframe(curr_active_pipeline=curr_active_pipeline, result_laps_epochs_df=laps_epochs_df)
+            laps_epochs_df['truth_decoder_name'] = np.asarray(decoder_names)[laps_epochs_df['true_decoder_index'].to_numpy().astype(int)]
+            return laps_epochs_df
+
+        def _subfn_draw_green_groundtruth_axis_box(ax, emphasis_color: str = 'limegreen', linewidth: float = 3.0):
+            """Draw a green axis box around `ax` (spines + FancyBboxPatch in axes coordinates)."""
+            set_ax_emphasis_color(ax, emphasis_color=emphasis_color, defer_draw=True)
+            for spine in ax.spines.values():
+                spine.set_visible(True)
+                spine.set_linewidth(linewidth)
+                spine.set_color(emphasis_color)
+            ## END for spine in ax.spines.values()...
+            rect = FancyBboxPatch((0.0, 0.0), 1.0, 1.0, transform=ax.transAxes, boxstyle='square,pad=0', fill=False, edgecolor=emphasis_color, linewidth=linewidth, clip_on=False, zorder=1000)
+            ax.add_patch(rect)
+            return rect
+
+        def _subfn_dim_non_groundtruth_axis(ax, dim_color: str = 'dimgrey', linewidth: float = 0.8, content_alpha: float = 0.75):
+            """Dim non-GT decoder spines, ticks, tick labels, and posterior content to `content_alpha` (default 0.75)."""
+            _alpha: float = float(content_alpha)
+            _dim_rgba = to_rgba(dim_color, alpha=_alpha)
+            set_ax_emphasis_color(ax, emphasis_color=dim_color, defer_draw=True)
+            for spine in ax.spines.values():
+                spine.set_linewidth(linewidth)
+                spine.set_color(dim_color)
+                spine.set_alpha(_alpha)
+            ## END for spine in ax.spines.values()...
+
+            ax.tick_params(axis='both', which='both', colors=_dim_rgba)
+            for label in (list(ax.get_xticklabels()) + list(ax.get_yticklabels())):
+                label.set_alpha(_alpha)
+            ## END for label in (list(ax.get_xticklabels()) + list(ax.get_yticklabels()))...
+
+            ax.xaxis.label.set_alpha(_alpha)
+            ax.yaxis.label.set_alpha(_alpha)
+            for img in ax.images:
+                img.set_alpha(_alpha)
+            ## END for img in ax.images...
+
+            for line in ax.lines:
+                _prev = line.get_alpha()
+                line.set_alpha(_alpha if (_prev is None) else (float(_prev) * _alpha))
+            ## END for line in ax.lines...
+
+            for coll in ax.collections:
+                _prev = coll.get_alpha()
+                coll.set_alpha(_alpha if (_prev is None) else (float(_prev) * _alpha))
+            ## END for coll in ax.collections...
+
+
+        def _subfn_compute_low_firing_mask_rgba_for_time_bin_container(spikes_df: pd.DataFrame, time_bin_container, min_num_spikes_per_bin_to_be_considered_active: int, min_num_unique_active_neurons_per_time_bin: Optional[int], included_neuron_ids: Optional[NDArray] = None) -> Tuple[NDArray, NDArray, float, float]:
+            """Same per-decoder min-active-aclu gate as ``_do_custom_decode_epochs`` / train-test pos-err. Returns (mask_rgba, is_time_bin_active, xmin, xmax)."""
+            eff_min_unique: int = int(min_num_unique_active_neurons_per_time_bin) if (min_num_unique_active_neurons_per_time_bin is not None) else 1
+            sliding_iv = time_bin_container.get_sliding_window_intervals()
+            if sliding_iv is not None:
+                w_st, w_en = sliding_iv
+                n_bins: int = int(len(w_st))
+                xmin, xmax = float(np.min(w_st)), float(np.max(w_en))
+                if (len(spikes_df) == 0) or ((included_neuron_ids is not None) and (len(included_neuron_ids) == 0)):
+                    is_time_bin_active = np.zeros((n_bins,), dtype=bool)
+                    mask_rgba = np.zeros((1, n_bins, 4), dtype=np.uint8)
+                    if eff_min_unique > 0:
+                        mask_rgba[0, :, :] = [0, 0, 0, 200]
+                else:
+                    _counts, _units, (is_time_bin_active, _inactive_mask, mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask_from_window_intervals(window_start_edges=w_st, window_stop_edges=w_en, included_neuron_ids=included_neuron_ids, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=eff_min_unique)
+            else:
+                time_bin_edges = np.asarray(time_bin_container.edges)
+                n_bins = max(0, int(len(time_bin_edges)) - 1)
+                xmin, xmax = float(time_bin_edges[0]), float(time_bin_edges[-1])
+                if (len(spikes_df) == 0) or ((included_neuron_ids is not None) and (len(included_neuron_ids) == 0)):
+                    is_time_bin_active = np.zeros((n_bins,), dtype=bool)
+                    mask_rgba = np.zeros((1, n_bins, 4), dtype=np.uint8)
+                    if eff_min_unique > 0:
+                        mask_rgba[0, :, :] = [0, 0, 0, 200]
+                else:
+                    _counts, _units, (is_time_bin_active, _inactive_mask, mask_rgba) = spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask(time_bin_edges=time_bin_edges, included_neuron_ids=included_neuron_ids, min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=eff_min_unique)
+            return mask_rgba, is_time_bin_active, xmin, xmax
+
+
+        def _subfn_overlay_low_firing_bins_dimming(ax, mask_rgba: NDArray, xmin: float, xmax: float, zorder: float = 11.0):
+            """Semi-transparent black overlay on inactive (low-firing) time bins — same visual as `_plot_low_firing_time_bins_overlay_image`."""
+            ymin, ymax = ax.get_ylim()
+            return ax.imshow(mask_rgba, origin='lower', aspect='auto', interpolation='nearest', extent=(xmin, xmax, ymin, ymax), animated=False, zorder=zorder)
+
+
+        def _subfn_epoch_rows_as_intervals(epochs_df: pd.DataFrame) -> List[Tuple[float, float]]:
+            stop_col: str = 'stop' if ('stop' in epochs_df.columns) else 'end'
+            return [(float(st), float(en)) for st, en in zip(epochs_df['start'].to_numpy(), epochs_df[stop_col].to_numpy())]
+
+
+        def _subfn_train_test_intervals_for_lap(epochs_df: Optional[pd.DataFrame], lap_id) -> List[Tuple[float, float]]:
+            """Return (start, stop) intervals for `lap_id` from a TrainTestSplit train/test epochs df."""
+            if (epochs_df is None) or (lap_id is None) or ('lap_id' not in getattr(epochs_df, 'columns', [])):
+                return []
+            try:
+                lap_id_key = int(lap_id)
+                rows = epochs_df[pd.to_numeric(epochs_df['lap_id'], errors='coerce').astype('Int64') == lap_id_key]
+            except Exception:
+                rows = epochs_df[epochs_df['lap_id'].to_numpy() == lap_id]
+            if len(rows) == 0:
+                return []
+            return _subfn_epoch_rows_as_intervals(rows)
+
+
+        def _subfn_train_test_intervals_overlapping_window(epochs_df: Optional[pd.DataFrame], t_start: float, t_stop: float) -> List[Tuple[float, float]]:
+            """Return intervals that overlap `[t_start, t_stop]` (clipped to that window)."""
+            if (epochs_df is None) or (len(epochs_df) == 0) or ('start' not in getattr(epochs_df, 'columns', [])):
+                return []
+            stop_col: str = 'stop' if ('stop' in epochs_df.columns) else 'end'
+            starts = epochs_df['start'].to_numpy(dtype=float)
+            stops = epochs_df[stop_col].to_numpy(dtype=float)
+            mask = (starts < float(t_stop)) & (stops > float(t_start))
+            if not np.any(mask):
+                return []
+            return [(max(float(st), float(t_start)), min(float(en), float(t_stop))) for st, en in zip(starts[mask], stops[mask])]
+
+
+        def _subfn_resolve_train_test_intervals_for_lap(train_epochs_dict: Optional[Dict[str, pd.DataFrame]], test_epochs_dict: Optional[Dict[str, pd.DataFrame]], truth_name: str, lap_id, lap_t_start: float, lap_t_stop: float) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+            """Prefer truth-decoder + lap_id; fall back to any decoder by lap_id, then by time overlap."""
+            decoder_order: List[str] = []
+            if truth_name:
+                decoder_order.append(str(truth_name))
+            for dname in list((train_epochs_dict or {}).keys()) + list((test_epochs_dict or {}).keys()):
+                if dname not in decoder_order:
+                    decoder_order.append(dname)
+            ## END for dname in list((train_epochs_dict or {}).keys()) + list((test_epochs_dict or {}).keys())...
+
+            for dname in decoder_order:
+                train_ivs = _subfn_train_test_intervals_for_lap((train_epochs_dict or {}).get(dname), lap_id)
+                test_ivs = _subfn_train_test_intervals_for_lap((test_epochs_dict or {}).get(dname), lap_id)
+                if (len(train_ivs) + len(test_ivs)) > 0:
+                    return train_ivs, test_ivs
+            ## END for dname in decoder_order...
+
+            for dname in decoder_order:
+                train_ivs = _subfn_train_test_intervals_overlapping_window((train_epochs_dict or {}).get(dname), lap_t_start, lap_t_stop)
+                test_ivs = _subfn_train_test_intervals_overlapping_window((test_epochs_dict or {}).get(dname), lap_t_start, lap_t_stop)
+                if (len(train_ivs) + len(test_ivs)) > 0:
+                    return train_ivs, test_ivs
+            ## END for dname in decoder_order...
+            return [], []
+
+
+        def _subfn_draw_interval_top_bracket(ax, t0: float, t1: float, color: str = 'purple', linewidth: float = 1.5, above_axes_fraction: float = 0.03, tip_fraction: float = 0.04, zorder: float = 2000.0):
+            """Thin hard bracket just above the axes top spanning [t0, t1], vertical tips pointing down to the axis edge.
+
+            Horizontal bar sits ``above_axes_fraction`` of the y-range above ``ymax`` (outside the axes; ``clip_on=False``).
+            `zorder` defaults above the GT green FancyBboxPatch (zorder=1000).
+            """
+            ymin, ymax = ax.get_ylim()
+            y_span: float = float(ymax - ymin)
+            y_top: float = float(ymax) + (float(above_axes_fraction) * y_span)
+            tip_len: float = float(tip_fraction) * y_span
+            y_tip: float = max(float(ymax) - (0.01 * y_span), y_top - tip_len)  # tips point down toward / just into the axis top
+            bracket_kwargs = dict(color=color, linewidth=linewidth, solid_capstyle='butt', solid_joinstyle='miter', clip_on=False, zorder=zorder, alpha=1.0)
+            ax.plot([t0, t1], [y_top, y_top], **bracket_kwargs)  # top bar (outside axes)
+            ax.plot([t0, t0], [y_top, y_tip], **bracket_kwargs)  # left tip down
+            ax.plot([t1, t1], [y_top, y_tip], **bracket_kwargs)  # right tip down
+
+
+        def _subfn_shade_train_test_intervals(ax, train_intervals: List[Tuple[float, float]], test_intervals: List[Tuple[float, float]], train_bracket_color: str = '#b8860b', test_bracket_color: str = '#c2410c', linewidth: float = 1.5, above_axes_fraction: float = 0.03, tip_fraction: float = 0.04, zorder: float = 2000.0):
+            """Train: darkgoldenrod top hard-bracket (tips down). Test: dark orange-red top hard-bracket (tips down). Outside axes, above GT green box (darker so readable over limegreen)."""
+            # for t0, t1 in train_intervals:
+            #     _subfn_draw_interval_top_bracket(ax, t0=float(t0), t1=float(t1), color=train_bracket_color, linewidth=linewidth, above_axes_fraction=above_axes_fraction, tip_fraction=tip_fraction, zorder=zorder)
+            # ## END for t0, t1 in train_intervals...
+            for t0, t1 in test_intervals:
+                _subfn_draw_interval_top_bracket(ax, t0=float(t0), t1=float(t1), color=test_bracket_color, linewidth=linewidth, above_axes_fraction=above_axes_fraction, tip_fraction=tip_fraction, zorder=zorder)
+            ## END for t0, t1 in test_intervals...
+
+
+        def _subfn_resolve_decoded_positions_1d_for_lap(a_result: DecodedFilterEpochsResult, lap_idx: int) -> Optional[NDArray]:
+            """Prefer ``most_likely_positions_list`` (1D x); fall back to ``marginal_x.most_likely_positions_1D``."""
+            decoded_y = None
+            try:
+                raw = a_result.most_likely_positions_list[int(lap_idx)]
+                arr = np.asarray(raw, dtype=float)
+                if arr.ndim >= 2:
+                    decoded_y = np.asarray(arr[:, 0], dtype=float).reshape(-1)
+                else:
+                    decoded_y = np.asarray(arr, dtype=float).reshape(-1)
+            except Exception:
+                decoded_y = None
+            if decoded_y is None:
+                _marginal_x = a_result.marginal_x_list[int(lap_idx)]
+                decoded_y = getattr(_marginal_x, 'most_likely_positions_1D', None)
+                if decoded_y is None and isinstance(_marginal_x, dict):
+                    decoded_y = _marginal_x.get('most_likely_positions_1D', None)
+                if decoded_y is not None:
+                    decoded_y = np.asarray(decoded_y, dtype=float).reshape(-1)
+            return decoded_y
+
+
+        def _subfn_draw_test_interval_measured_decoded_ibars(ax, time_bin_centers: NDArray, measured_y: NDArray, decoded_y: NDArray, test_intervals: Optional[List[Tuple[float, float]]] = None, color: str = '#ffffff', alpha: float = 0.80, linewidth: float = 0.35, capsize_pts: float = 1.5, zorder: float = 14.0):
+            """Draw very thin white I-bars (measured ↔ decoded) at the provided time bins.
+
+            When ``test_intervals`` is None/empty, draws all finite (measured, decoded) bins as-is (caller already filtered to valid held-out test bins).
+            Caps use ``errorbar`` ``capsize`` in **points** (not data-seconds) so they stay tiny across time scales.
+            """
+            t = np.asarray(time_bin_centers, dtype=float).reshape(-1)
+            y_meas = np.asarray(measured_y, dtype=float).reshape(-1)
+            y_dec = np.asarray(decoded_y, dtype=float).reshape(-1)
+            if (len(t) == 0) or (len(t) != len(y_meas)) or (len(t) != len(y_dec)):
+                return
+            if (test_intervals is None) or (len(test_intervals) == 0):
+                valid = np.isfinite(y_meas) & np.isfinite(y_dec)
+            else:
+                in_test = np.zeros(len(t), dtype=bool)
+                for t0, t1 in test_intervals:
+                    in_test |= (t >= float(t0)) & (t <= float(t1))
+                ## END for t0, t1 in test_intervals...
+                valid = in_test & np.isfinite(y_meas) & np.isfinite(y_dec)
+            if not np.any(valid):
+                return
+            t_v = t[valid]
+            y0 = y_meas[valid]
+            y1 = y_dec[valid]
+            y_mid = 0.5 * (y0 + y1)
+            y_half = 0.5 * np.abs(y1 - y0)
+            ax.errorbar(t_v, y_mid, yerr=y_half, fmt='none', ecolor=color, elinewidth=float(linewidth),
+                        capsize=float(capsize_pts), capthick=float(linewidth), alpha=float(alpha), zorder=float(zorder), clip_on=True)
+
+
+        def _subfn_pick_pos_err_metric_column(pos_err_df: Optional[pd.DataFrame]) -> Optional[str]:
+            """Require abs_err_cm_1D_median if present, else abs_err_cm_median (median of valid bins only)."""
+            if pos_err_df is None or len(pos_err_df) == 0:
+                return None
+            for _candidate in ('abs_err_cm_1D_median', 'abs_err_cm_median'):
+                if _candidate in pos_err_df.columns:
+                    return _candidate
+            ## END for _candidate in (...)...
+            raise ValueError(f"train_test_pos_err_df missing required median abs-error columns; expected abs_err_cm_1D_median or abs_err_cm_median, got: {list(pos_err_df.columns)}")
+
+
+        def _subfn_lookup_gt_pos_err_value(pos_err_df: Optional[pd.DataFrame], lap_id, truth_decoder_name: str, metric_col: str) -> Optional[float]:
+            """Join held-out test-segment error for (lap_id, truth_decoder_name)."""
+            if (pos_err_df is None) or (metric_col is None) or (lap_id is None) or ('decoder_name' not in getattr(pos_err_df, 'columns', [])):
+                return None
+            rows = pos_err_df[pos_err_df['decoder_name'].astype(str) == str(truth_decoder_name)]
+            if 'lap_id' in rows.columns:
+                try:
+                    lap_id_key = int(lap_id)
+                    rows = rows[pd.to_numeric(rows['lap_id'], errors='coerce').astype('Int64') == lap_id_key]
+                except Exception:
+                    rows = rows[rows['lap_id'].to_numpy() == lap_id]
+            if len(rows) == 0:
+                return None
+            vals = pd.to_numeric(rows[metric_col], errors='coerce').to_numpy(dtype=float)
+            vals = vals[np.isfinite(vals)]
+            if len(vals) == 0:
+                return None
+            return float(np.nanmedian(vals))
+
+
+        def _subfn_lookup_gt_pos_err_all_bins_df(bins_df: Optional[pd.DataFrame], lap_id, truth_decoder_name: str, metric_col: Optional[str]) -> Optional[pd.DataFrame]:
+            """All held-out test bins (both active/valid and inactive/masked) for (lap_id, truth_decoder_name), ordered chronologically."""
+            if (bins_df is None) or (len(bins_df) == 0) or (metric_col is None) or (lap_id is None) or ('decoder_name' not in getattr(bins_df, 'columns', [])):
+                return None
+            bin_col: str = 'abs_err_cm_1D' if (str(metric_col) == 'abs_err_cm_1D_median') else 'abs_err_cm'
+            if bin_col not in bins_df.columns:
+                return None
+            rows = bins_df[bins_df['decoder_name'].astype(str) == str(truth_decoder_name)]
+            if 'lap_id' in rows.columns:
+                try:
+                    lap_id_key = int(lap_id)
+                    rows = rows[pd.to_numeric(rows['lap_id'], errors='coerce').astype('Int64') == lap_id_key]
+                except Exception:
+                    rows = rows[rows['lap_id'].to_numpy() == lap_id]
+            if len(rows) == 0:
+                return None
+            sort_cols = [c for c in ('t', 'epoch_idx', 'time_bin_index') if c in rows.columns]
+            if len(sort_cols) > 0:
+                rows = rows.sort_values(sort_cols, kind='mergesort')
+            return rows.reset_index(drop=True)
+
+
+        def _subfn_lookup_gt_pos_err_valid_bins_df(bins_df: Optional[pd.DataFrame], lap_id, truth_decoder_name: str, metric_col: Optional[str]) -> Optional[pd.DataFrame]:
+            """Valid held-out test bins for (lap_id, truth_decoder_name) matching the active median metric, ordered by time (used for GT-decoder I-bars)."""
+            rows = _subfn_lookup_gt_pos_err_all_bins_df(bins_df, lap_id=lap_id, truth_decoder_name=truth_decoder_name, metric_col=metric_col)
+            if rows is None:
+                return None
+            bin_col: str = 'abs_err_cm_1D' if (str(metric_col) == 'abs_err_cm_1D_median') else 'abs_err_cm'
+            if 'is_valid' in rows.columns:
+                rows = rows[rows['is_valid'].astype(bool)]
+            if len(rows) == 0:
+                return None
+            finite_mask = pd.to_numeric(rows[bin_col], errors='coerce').to_numpy(dtype=float)
+            rows = rows[np.isfinite(finite_mask)]
+            if len(rows) == 0:
+                return None
+            return rows.reset_index(drop=True)
+
+
+        def _subfn_lookup_gt_pos_err_bin_values(bins_df: Optional[pd.DataFrame], lap_id, truth_decoder_name: str, metric_col: Optional[str]) -> List[Optional[float]]:
+            """Chronological per-bin held-out test abs errors with ``None`` placeholders for skipped/inactive (``~is_valid``) test bins so positions align 1-to-1 with test time bins."""
+            rows = _subfn_lookup_gt_pos_err_all_bins_df(bins_df, lap_id=lap_id, truth_decoder_name=truth_decoder_name, metric_col=metric_col)
+            if rows is None:
+                return []
+            bin_col: str = 'abs_err_cm_1D' if (str(metric_col) == 'abs_err_cm_1D_median') else 'abs_err_cm'
+            vals = pd.to_numeric(rows[bin_col], errors='coerce').to_numpy(dtype=float)
+            is_valid_arr = rows['is_valid'].astype(bool).to_numpy() if ('is_valid' in rows.columns) else np.ones(len(rows), dtype=bool)
+            return [(float(v) if (bool(is_v) and np.isfinite(v)) else None) for v, is_v in zip(vals, is_valid_arr)]
+
+
+        def _subfn_format_wrapped_bin_err_label(bin_err_values: List[Optional[float]], max_lines: int = 4, preferred_fontsize: float = 8.25, min_fontsize: float = 3.5, chars_budget_at_preferred: int = 42, inactive_placeholder: str = '—') -> Tuple[str, float]:
+            """Keep tbin errors on 1 line when they fit; otherwise wrap greedily up to ``max_lines`` lines and shrink fontsize only as needed to fit width/height. ``None``/non-finite entries render as ``inactive_placeholder``."""
+            tokens: List[str] = [(f'{float(v):.1f}' if ((v is not None) and np.isfinite(float(v))) else str(inactive_placeholder)) for v in bin_err_values]
+            n: int = int(len(tokens))
+            if n == 0:
+                return '', float(preferred_fontsize)
+            single_line: str = ', '.join(tokens)
+            if len(single_line) <= int(chars_budget_at_preferred):
+                return single_line, float(preferred_fontsize)
+            ## Greedy wrap at preferred char width:
+            lines: List[str] = []
+            curr_tokens: List[str] = []
+            curr_len: int = 0
+            for tok in tokens:
+                add_len: int = len(tok) if (len(curr_tokens) == 0) else (2 + len(tok))
+                if (len(curr_tokens) > 0) and ((curr_len + add_len) > int(chars_budget_at_preferred)):
+                    lines.append(', '.join(curr_tokens))
+                    curr_tokens = [tok]
+                    curr_len = len(tok)
+                else:
+                    curr_tokens.append(tok)
+                    curr_len += add_len
+            ## END for tok in tokens...
+
+            if len(curr_tokens) > 0:
+                lines.append(', '.join(curr_tokens))
+            ## If greedy wrapping exceeded max_lines, rebalance into exactly max_lines and scale font down:
+            if len(lines) > int(max_lines):
+                n_lines: int = int(max_lines)
+                base_count, rem = divmod(n, n_lines)
+                lines = []
+                idx: int = 0
+                for line_i in range(n_lines):
+                    take: int = int(base_count + (1 if line_i < rem else 0))
+                    lines.append(', '.join(tokens[idx:idx + take]))
+                    idx += take
+                ## END for line_i in range(n_lines)...
+
+            wrapped: str = '\n'.join(lines)
+            max_line_len: int = int(max((len(line) for line in lines), default=1))
+            width_scale: float = min(1.0, float(chars_budget_at_preferred) / float(max(1, max_line_len)))
+            ## Vertical cap so 4 lines never collide with the median above or 'test' below:
+            height_cap_fontsize: float = float(preferred_fontsize) if (len(lines) <= 3) else min(float(preferred_fontsize), 7.2)
+            fontsize: float = float(max(float(min_fontsize), min(height_cap_fontsize, float(preferred_fontsize) * width_scale)))
+            return wrapped, fontsize
+
+
+        def _subfn_draw_pos_err_metrics_cell(ax, lap_id, err_value: Optional[float], vmin: float, vmax: float, metric_col: str, bin_err_values: Optional[List[Optional[float]]] = None):
+            """viridis_r color cell + whole-lap median + wrapped per-bin errors underneath (with ``—`` for skipped/inactive test bins; wrap only as needed, max 4 lines, shrink font to fit)."""
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+            ## END for spine in ax.spines.values()...
+            _whole_lap_fontsize: float = 11.0
+            _bin_err_fontsize_preferred: float = 0.75 * _whole_lap_fontsize  # ~8.25
+            _txt_color = 'black'
+            if err_value is None or (not np.isfinite(err_value)):
+                ax.set_facecolor('#bdbdbd')
+                ax.text(0.5, 0.66, '—', ha='center', va='center', fontsize=_whole_lap_fontsize, color='black', transform=ax.transAxes)
+            else:
+                _norm = 0.0 if (vmax <= vmin) else float((err_value - vmin) / (vmax - vmin))
+                _norm = float(np.clip(_norm, 0.0, 1.0))
+                _rgba = plt.get_cmap('viridis_r')(_norm)
+                ax.set_facecolor(_rgba)
+                _txt_color = 'white' if (_norm > 0.55) else 'black'
+                ax.text(0.5, 0.66, f'{err_value:.1f}', ha='center', va='center', fontsize=_whole_lap_fontsize, color=_txt_color, transform=ax.transAxes, fontweight='bold')
+            if bin_err_values is not None and (len(bin_err_values) > 0):
+                _bin_txt, _bin_err_fontsize = _subfn_format_wrapped_bin_err_label(list(bin_err_values), max_lines=4, preferred_fontsize=_bin_err_fontsize_preferred, min_fontsize=3.5, chars_budget_at_preferred=42)
+                ax.text(0.5, 0.35, _bin_txt, ha='center', va='center', fontsize=_bin_err_fontsize, color=_txt_color, transform=ax.transAxes, linespacing=1.08, clip_on=True)
+            _lap_label = f'Lap {lap_id}' if (lap_id is not None) else 'Lap'
+            ax.text(0.5, 0.93, _lap_label, ha='center', va='top', fontsize=8, color=_txt_color, transform=ax.transAxes)
+            ax.text(0.5, 0.05, 'test', ha='center', va='bottom', fontsize=7, color=_txt_color, transform=ax.transAxes, style='italic')
+
+
+        # @function_attributes(short_name=None, tags=['laps', 'posterior', 'four-decoder', 'matplotlib', 'Agg', 'headless'], input_requires=[], output_provides=[], uses=['plot_1D_most_likely_position_comparsions', '_subfn_draw_green_groundtruth_axis_box'], used_by=['_subfn_export_laps_four_decoder_gt_boxed_combined_figure'], creation_date='2026-11-12 00:00', related_items=[])
+        def _subfn_plot_laps_four_decoder_posterior_page(decoder_laps_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult], decoder_xbin_dict: Dict[str, NDArray], global_pos_df: pd.DataFrame,
+                                                         page_lap_indicies: NDArray, truth_decoder_names_for_page: NDArray, decoder_names: Optional[List[str]] = None, variable_name: str = 'lin_pos',
+                                                         posterior_masking_value: float = 0.0, figsize_per_row: float = 1.6, figsize_width: float = 17.5, dpi: int = 150,
+                                                         spikes_df: Optional[pd.DataFrame] = None, should_dim_low_firing_bins: bool = True,
+                                                         min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
+                                                         decoder_neuron_ids_dict: Optional[Dict[str, Optional[NDArray]]] = None,
+                                                         page_lap_ids: Optional[NDArray] = None, train_epochs_dict: Optional[Dict[str, pd.DataFrame]] = None, test_epochs_dict: Optional[Dict[str, pd.DataFrame]] = None,
+                                                         train_test_pos_err_df: Optional[pd.DataFrame] = None, train_test_pos_err_bins_df: Optional[pd.DataFrame] = None, **kwargs) -> Tuple[plt.Figure, NDArray]:
+            """Plot one page: left GT test-error color cell + four directional decoder posteriors; green-box the ground-truth decoder per row.
+
+            `page_lap_indicies`: positional indices into each decoder's DecodedFilterEpochsResult lists (shared lap order).
+            `truth_decoder_names_for_page`: length == len(page_lap_indicies), values in decoder_names.
+            Col 0: viridis_r color cell for held-out test-segment GT-decoder error (joined on lap_id + truth_decoder_name), with ``—`` placeholders for inactive test bins.
+            Train/test top brackets and valid-bin measured↔decoded I-bars are drawn on the GT decoder column only; low-firing dimming uses each column decoder's ``neuron_IDs``.
+            """
+            if decoder_names is None:
+                decoder_names = list(TrackTemplates.get_decoder_names())
+            n_rows: int = int(len(page_lap_indicies))
+            n_decoder_cols: int = int(len(decoder_names))
+            n_cols: int = 1 + n_decoder_cols
+            assert n_rows == len(truth_decoder_names_for_page)
+            enable_low_firing_dimming: bool = bool(should_dim_low_firing_bins) and (spikes_df is not None)
+            enable_train_test_spans: bool = (train_epochs_dict is not None) and (test_epochs_dict is not None)
+
+            # under/over still set for out-of-range; viridis + red measured traj for decode–trajectory contrast (override via cmap kwarg)
+            cmap = kwargs.pop('cmap', get_heatmap_cmap(cmap='viridis', bad_color='black', under_color='black', over_color='white'))
+            posterior_heatmap_imshow_kwargs = kwargs.pop('posterior_heatmap_imshow_kwargs', dict(cmap=cmap, vmin=float(posterior_masking_value), vmax=1.0))
+            skip_plotting_most_likely_positions: bool = kwargs.pop('skip_plotting_most_likely_positions', True)
+            skip_plotting_measured_positions: bool = kwargs.pop('skip_plotting_measured_positions', False)
+            measured_line_color: str = kwargs.pop('measured_line_color', '#ff0000')
+            measured_line_alpha: float = float(kwargs.pop('measured_line_alpha', 0.45))
+            measured_line_linewidth: float = float(kwargs.pop('measured_line_linewidth', 0.8))
+            non_gt_content_alpha: float = float(kwargs.pop('non_gt_content_alpha', 0.75))
+            ibar_alpha: float = float(kwargs.pop('ibar_alpha', 0.80))
+
+            metric_col: Optional[str] = _subfn_pick_pos_err_metric_column(train_test_pos_err_df)
+            page_err_values: List[Optional[float]] = []
+            page_bin_err_values: List[List[Optional[float]]] = []
+            page_valid_bins_dfs: List[Optional[pd.DataFrame]] = []
+            for row_i in range(n_rows):
+                _truth = str(truth_decoder_names_for_page[row_i])
+                _lap_id = page_lap_ids[row_i] if (page_lap_ids is not None) else None
+                page_err_values.append(_subfn_lookup_gt_pos_err_value(train_test_pos_err_df, lap_id=_lap_id, truth_decoder_name=_truth, metric_col=metric_col) if metric_col else None)
+                _row_valid_bins_df = _subfn_lookup_gt_pos_err_valid_bins_df(train_test_pos_err_bins_df, lap_id=_lap_id, truth_decoder_name=_truth, metric_col=metric_col) if metric_col else None
+                page_valid_bins_dfs.append(_row_valid_bins_df)
+                page_bin_err_values.append(_subfn_lookup_gt_pos_err_bin_values(train_test_pos_err_bins_df, lap_id=_lap_id, truth_decoder_name=_truth, metric_col=metric_col) if metric_col else [])
+            ## END for row_i in range(n_rows)...
+            _finite_page_errs = [float(v) for v in page_err_values if (v is not None) and np.isfinite(v)]
+            page_err_vmin: float = float(np.nanmin(_finite_page_errs)) if (len(_finite_page_errs) > 0) else 0.0
+            page_err_vmax: float = float(np.nanmax(_finite_page_errs)) if (len(_finite_page_errs) > 0) else 1.0
+
+            fig, axs = plt.subplots(nrows=n_rows, ncols=n_cols, figsize=(figsize_width, max(figsize_per_row * float(n_rows), 2.0)), dpi=dpi, squeeze=False, sharex=False, sharey=False, constrained_layout=True,
+                                    gridspec_kw={'width_ratios': [1.0] + ([1.0] * n_decoder_cols)})
+            n_rows_with_train_test_spans: int = 0
+            ref_result_for_epochs: DecodedFilterEpochsResult = decoder_laps_filter_epochs_decoder_result_dict[decoder_names[0]]
+            ref_laps_epochs_df = ensure_dataframe(ref_result_for_epochs.active_filter_epochs)
+            _spk_time_col: Optional[str] = spikes_df.spikes.time_variable_name if (enable_low_firing_dimming and (spikes_df is not None)) else None
+            _spk_times_arr: Optional[NDArray] = spikes_df[_spk_time_col].to_numpy(dtype=float, copy=False) if ((_spk_time_col is not None) and (_spk_time_col in spikes_df.columns)) else None
+            for row_i, lap_idx in enumerate(page_lap_indicies):
+                truth_name: str = str(truth_decoder_names_for_page[row_i])
+                lap_id = page_lap_ids[row_i] if (page_lap_ids is not None) else None
+                lap_t_start, lap_t_stop = ref_laps_epochs_df.iloc[int(lap_idx)][['start', 'stop']].to_numpy().astype(float)
+                train_intervals: List[Tuple[float, float]] = []
+                test_intervals: List[Tuple[float, float]] = []
+                if enable_train_test_spans:
+                    train_intervals, test_intervals = _subfn_resolve_train_test_intervals_for_lap(train_epochs_dict, test_epochs_dict, truth_name=truth_name, lap_id=lap_id, lap_t_start=float(lap_t_start), lap_t_stop=float(lap_t_stop))
+                    if (len(train_intervals) + len(test_intervals)) > 0:
+                        n_rows_with_train_test_spans += 1
+                ## Left metrics column (GT decoder held-out test error):
+                _subfn_draw_pos_err_metrics_cell(axs[row_i, 0], lap_id=lap_id, err_value=page_err_values[row_i], vmin=page_err_vmin, vmax=page_err_vmax, metric_col=metric_col or 'abs_err_cm_median', bin_err_values=page_bin_err_values[row_i])
+                if row_i == 0:
+                    axs[row_i, 0].set_title('GT test err', fontsize=9)
+                lap_spikes_df: Optional[pd.DataFrame] = None
+                if enable_low_firing_dimming and (spikes_df is not None):
+                    lap_spikes_df = spikes_df[(_spk_times_arr >= float(lap_t_start)) & (_spk_times_arr <= float(lap_t_stop))] if (_spk_times_arr is not None) else spikes_df
+                row_valid_bins_df: Optional[pd.DataFrame] = page_valid_bins_dfs[row_i]
+                for col_i, a_decoder_name in enumerate(decoder_names):
+                    ax = axs[row_i, col_i + 1]
+                    a_result: DecodedFilterEpochsResult = decoder_laps_filter_epochs_decoder_result_dict[a_decoder_name]
+                    curr_time_bins = a_result.time_bin_containers[int(lap_idx)].centers
+                    _marginal_x = a_result.marginal_x_list[int(lap_idx)]
+                    curr_posterior = _marginal_x.p_x_given_n if hasattr(_marginal_x, 'p_x_given_n') else _marginal_x['p_x_given_n']
+                    decoded_y_for_line = _subfn_resolve_decoded_positions_1d_for_lap(a_result, int(lap_idx))
+                    curr_most_likely_for_line = None if skip_plotting_most_likely_positions else decoded_y_for_line
+                    _fig, _ax, _artists = plot_1D_most_likely_position_comparsions(global_pos_df, time_window_centers=curr_time_bins, xbin=decoder_xbin_dict[a_decoder_name], ax=ax, posterior=curr_posterior,
+                                                            active_most_likely_positions_1D=curr_most_likely_for_line, variable_name=variable_name, enable_flat_line_drawing=False,
+                                                            skip_plotting_measured_positions=skip_plotting_measured_positions, skip_plotting_most_likely_positions=skip_plotting_most_likely_positions,
+                                                            posterior_heatmap_imshow_kwargs=posterior_heatmap_imshow_kwargs, return_created_artists=True)
+                    # measured traj: thin red @ 0.45 so posterior mass stays readable (override via measured_line_*)
+                    _measured_lines = _artists.get('line_measured_position')
+                    if _measured_lines is not None:
+                        for _ln in (_measured_lines if isinstance(_measured_lines, (list, tuple)) else [_measured_lines]):
+                            _ln.set_color(measured_line_color)
+                            _ln.set_alpha(measured_line_alpha)
+                            _ln.set_linewidth(measured_line_linewidth)
+                            _ln.set_zorder(13.0)
+                        ## END for _ln in (_measured_lines if isinstance(_measured_lines, (list, tuple)) else [_measured_lines])...
+                    ## END if _measured_lines is not None...
+                    epoch_slice = ensure_dataframe(a_result.active_filter_epochs).iloc[int(lap_idx)][['start', 'stop']].to_numpy()
+                    ax.set_xlim(*epoch_slice)
+                    ax.set_title(f'{a_decoder_name}' if row_i == 0 else '')
+                    ax.set_ylabel('')
+                    if col_i != 0:
+                        ax.tick_params(axis='y', labelleft=False)
+                    if enable_low_firing_dimming and (lap_spikes_df is not None):
+                        col_spikes_df = lap_spikes_df
+                        if (_spk_times_arr is not None) and ((float(epoch_slice[0]) != float(lap_t_start)) or (float(epoch_slice[1]) != float(lap_t_stop))):
+                            col_spikes_df = spikes_df[(_spk_times_arr >= float(epoch_slice[0])) & (_spk_times_arr <= float(epoch_slice[1]))]
+                        col_included_neuron_ids = decoder_neuron_ids_dict.get(a_decoder_name, None) if (decoder_neuron_ids_dict is not None) else None
+                        low_firing_mask_rgba, _is_active, low_firing_xmin, low_firing_xmax = _subfn_compute_low_firing_mask_rgba_for_time_bin_container(spikes_df=col_spikes_df, time_bin_container=a_result.time_bin_containers[int(lap_idx)], min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin, included_neuron_ids=col_included_neuron_ids)
+                        _subfn_overlay_low_firing_bins_dimming(ax, mask_rgba=low_firing_mask_rgba, xmin=low_firing_xmin, xmax=low_firing_xmax, zorder=11.0)
+                    is_gt_decoder: bool = (a_decoder_name == truth_name)
+                    if is_gt_decoder:
+                        _subfn_draw_green_groundtruth_axis_box(ax)
+                    else:
+                        _subfn_dim_non_groundtruth_axis(ax, content_alpha=non_gt_content_alpha)
+                    ## Brackets + valid-bin I-bars only on GT decoder (green box); zorder above FancyBboxPatch 1000:
+                    if is_gt_decoder and enable_train_test_spans and ((len(train_intervals) + len(test_intervals)) > 0):
+                        _subfn_shade_train_test_intervals(ax, train_intervals=train_intervals, test_intervals=test_intervals)
+                    if is_gt_decoder and (row_valid_bins_df is not None) and (len(row_valid_bins_df) > 0) and ('t' in row_valid_bins_df.columns) and ('decoded' in row_valid_bins_df.columns):
+                        measured_col: str = 'measured_lin_pos' if ((str(metric_col) == 'abs_err_cm_1D_median') and ('measured_lin_pos' in row_valid_bins_df.columns)) else 'measured'
+                        if measured_col in row_valid_bins_df.columns:
+                            _subfn_draw_test_interval_measured_decoded_ibars(ax, time_bin_centers=row_valid_bins_df['t'].to_numpy(dtype=float), measured_y=row_valid_bins_df[measured_col].to_numpy(dtype=float), decoded_y=row_valid_bins_df['decoded'].to_numpy(dtype=float), test_intervals=None, alpha=ibar_alpha)
+
+                ## END for col_i, a_decoder_name in enumerate(decoder_names)...
+            ## END for row_i, lap_idx in enumerate(page_lap_indicies)...
+            if enable_train_test_spans:
+                print(f'\ttrain/test axvspans: {n_rows_with_train_test_spans}/{n_rows} rows on this page matched TrainTestSplit intervals (GT decoder only)', flush=True)
+            return fig, axs
+
+        # @function_attributes(short_name=None, tags=['laps', 'export', 'combined', 'four-decoder', 'groundtruth', 'Agg', 'headless', 'batch'], input_requires=[], output_provides=[],
+        #                       uses=['_subfn_build_laps_groundtruth_decoder_names_df', '_subfn_plot_laps_four_decoder_posterior_page', 'vertical_image_stack'], used_by=['_display_laps_correct_decoder_side_by_side_posteriors'], creation_date='2026-11-12 00:00', related_items=[])
+        def _subfn_export_laps_four_decoder_gt_boxed_combined_figure(curr_active_pipeline, decoder_laps_filter_epochs_decoder_result_dict: Dict[str, DecodedFilterEpochsResult], track_templates,
+                                                                     output_dir, combined_image_basename: str = 'laps_4decoder_gt_boxed', max_subplots_per_page: int = 8, variable_name: str = 'lin_pos',
+                                                                     posterior_masking_value: float = 0.0, dpi: int = 150, write_png: bool = True, debug_print: bool = False,
+                                                                     spikes_df: Optional[pd.DataFrame] = None, should_dim_low_firing_bins: bool = True,
+                                                                     min_num_spikes_per_bin_to_be_considered_active: int = 1, min_num_unique_active_neurons_per_time_bin: Optional[int] = 1,
+                                                                     train_epochs_dict: Optional[Dict[str, pd.DataFrame]] = None, test_epochs_dict: Optional[Dict[str, pd.DataFrame]] = None,
+                                                                     train_test_pos_err_df: Optional[pd.DataFrame] = None, train_test_pos_err_bins_df: Optional[pd.DataFrame] = None,
+                                                                     active_decoders_dict: Optional[Dict[str, BasePositionDecoder]] = None, **kwargs) -> Dict[str, Any]:
+            """Headless Agg export: paginate all laps as left metrics + 4-decoder side-by-side pages with GT green boxes, then vertical-stack PNGs into one combined figure.
+
+            Returns dict with keys: `laps_epochs_df`, `page_png_paths`, `combined_img_out_path`, `n_pages`, `n_laps`.
+            `posterior_masking_value` default 0.0 disables under-threshold whitening (pass >0 only if intentional clipping is desired).
+            Low-firing dimming defaults match ``export_train_test_pos_err`` (`min_num_unique_active_neurons_per_time_bin=1`).
+            When `train_epochs_dict`/`test_epochs_dict` are provided, draws train/test top brackets on the GT decoder column only (dark goldenrod/dark orange; above GT green box; viridis + red measured traj by default).
+            When `train_test_pos_err_df` is provided, left column shows GT-decoder held-out test error (viridis_r).
+            When `train_test_pos_err_bins_df` is provided, per-bin abs errors (with ``—`` for skipped/inactive test bins) are listed under the whole-lap median and valid bins are drawn as measured↔decoded I-bars on the GT decoder column only.
+            When `active_decoders_dict` is provided (e.g. held-out ``train_lap_specific_pf1D_Decoder_dict``), ``decoder_xbin_dict`` and per-column ``decoder_neuron_ids_dict`` are taken from those decoders so spatial edges and low-firing dimming match ``curr_posterior``.
+            """
+            output_dir = Path(output_dir).resolve()
+            output_dir.mkdir(parents=True, exist_ok=True)
+            pages_dir = output_dir.joinpath('pages')
+            pages_dir.mkdir(parents=True, exist_ok=True)
+
+            decoder_names = list(TrackTemplates.get_decoder_names())
+            laps_epochs_df: pd.DataFrame = _subfn_build_laps_groundtruth_decoder_names_df(curr_active_pipeline, decoder_laps_filter_epochs_decoder_result_dict, decoder_names=decoder_names)
+            n_laps: int = int(len(laps_epochs_df))
+            assert n_laps > 0, 'No laps found for 4-decoder GT-boxed export.'
+
+            long_epoch_name, short_epoch_name, global_epoch_name = curr_active_pipeline.find_LongShortGlobal_epoch_names()
+            global_pos_df = deepcopy(curr_active_pipeline.filtered_sessions[global_epoch_name].position.to_dataframe())
+            tmpl_decoders_dict: Dict[str, BasePositionDecoder] = track_templates.get_decoders_dict()
+            ## Prefer held-out / active decoder xbins and neuron_IDs so heatmap spatial edges and low-firing dimming match the posterior that produced the I-bars:
+            decoder_neuron_ids_dict: Dict[str, Optional[NDArray]] = {}
+            if active_decoders_dict is not None:
+                decoder_xbin_dict: Dict[str, NDArray] = {}
+                for a_name in decoder_names:
+                    a_decoder = active_decoders_dict.get(a_name, None)
+                    if (a_decoder is not None) and (getattr(a_decoder, 'xbin', None) is not None):
+                        decoder_xbin_dict[a_name] = deepcopy(a_decoder.xbin)
+                    elif (a_name in decoder_laps_filter_epochs_decoder_result_dict) and (getattr(decoder_laps_filter_epochs_decoder_result_dict[a_name], 'pos_bin_edges', None) is not None):
+                        decoder_xbin_dict[a_name] = deepcopy(decoder_laps_filter_epochs_decoder_result_dict[a_name].pos_bin_edges)
+                    else:
+                        decoder_xbin_dict[a_name] = deepcopy(tmpl_decoders_dict[a_name].xbin)
+                    ## END if (a_decoder is not None) and ...
+                    ref_dec_for_ids = a_decoder if (a_decoder is not None) else tmpl_decoders_dict.get(a_name, None)
+                    if (ref_dec_for_ids is not None) and (not is_clusterless_position_decoder(ref_dec_for_ids)) and (getattr(ref_dec_for_ids, 'neuron_IDs', None) is not None):
+                        decoder_neuron_ids_dict[a_name] = np.asarray(ref_dec_for_ids.neuron_IDs)
+                    else:
+                        decoder_neuron_ids_dict[a_name] = None
+                ## END for a_name in decoder_names...
+
+            else:
+                decoder_xbin_dict = {a_name: deepcopy(a_decoder.xbin) for a_name, a_decoder in tmpl_decoders_dict.items()}
+                for a_name in decoder_names:
+                    tmpl_dec = tmpl_decoders_dict.get(a_name, None)
+                    if (tmpl_dec is not None) and (not is_clusterless_position_decoder(tmpl_dec)) and (getattr(tmpl_dec, 'neuron_IDs', None) is not None):
+                        decoder_neuron_ids_dict[a_name] = np.asarray(tmpl_dec.neuron_IDs)
+                    else:
+                        decoder_neuron_ids_dict[a_name] = None
+                ## END for a_name in decoder_names...
+
+            ## END if active_decoders_dict is not None...
+
+            all_lap_indicies = np.arange(n_laps, dtype=int)
+            truth_names_all = laps_epochs_df['truth_decoder_name'].to_numpy()
+            if 'lap_id' in laps_epochs_df.columns:
+                all_lap_ids = laps_epochs_df['lap_id'].to_numpy()
+            elif 'lap_idx' in laps_epochs_df.columns:
+                all_lap_ids = (laps_epochs_df['lap_idx'].to_numpy().astype(int) + 1)
+            else:
+                all_lap_ids = None
+            page_chunks = [all_lap_indicies[i:i + max_subplots_per_page] for i in range(0, n_laps, max_subplots_per_page)]
+            n_pages: int = int(len(page_chunks))
+            if debug_print:
+                print(f'_subfn_export_laps_four_decoder_gt_boxed_combined_figure: n_laps={n_laps}, n_pages={n_pages}, max_subplots_per_page={max_subplots_per_page}, output_dir={output_dir}, should_dim_low_firing_bins={should_dim_low_firing_bins}, min_num_unique_active_neurons_per_time_bin={min_num_unique_active_neurons_per_time_bin}, has_train_test={(train_epochs_dict is not None) and (test_epochs_dict is not None)}, has_pos_err_df={(train_test_pos_err_df is not None)}, has_pos_err_bins_df={(train_test_pos_err_bins_df is not None)}')
+
+            page_png_paths = []
+            for page_idx, page_lap_indicies in enumerate(page_chunks):
+                truth_for_page = truth_names_all[page_lap_indicies]
+                page_lap_ids = all_lap_ids[page_lap_indicies] if (all_lap_ids is not None) else None
+                fig, axs = _subfn_plot_laps_four_decoder_posterior_page(decoder_laps_filter_epochs_decoder_result_dict=decoder_laps_filter_epochs_decoder_result_dict, decoder_xbin_dict=decoder_xbin_dict, global_pos_df=global_pos_df,
+                                                                       page_lap_indicies=page_lap_indicies, truth_decoder_names_for_page=truth_for_page, decoder_names=decoder_names, variable_name=variable_name,
+                                                                       posterior_masking_value=posterior_masking_value, dpi=dpi, spikes_df=spikes_df, should_dim_low_firing_bins=should_dim_low_firing_bins,
+                                                                       min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin,
+                                                                       decoder_neuron_ids_dict=decoder_neuron_ids_dict,
+                                                                       page_lap_ids=page_lap_ids, train_epochs_dict=train_epochs_dict, test_epochs_dict=test_epochs_dict, train_test_pos_err_df=train_test_pos_err_df, train_test_pos_err_bins_df=train_test_pos_err_bins_df, **kwargs)
+                page_png_path = pages_dir.joinpath(f'{combined_image_basename}_page{page_idx:03d}_of{n_pages:03d}.png')
+                if write_png:
+                    fig.savefig(page_png_path, dpi=dpi, bbox_inches='tight', facecolor='white')
+                    page_png_paths.append(page_png_path)
+                plt.close(fig)
+                if debug_print:
+                    print(f'\tsaved page {page_idx + 1}/{n_pages}: {page_png_path}')
+            ## END for page_idx, page_lap_indicies in enumerate(page_chunks)...
+
+            combined_img_out_path = None
+            if write_png and (len(page_png_paths) > 0):
+                page_imgs = [Image.open(p) for p in page_png_paths]
+                combined_img = vertical_image_stack(page_imgs, padding=4)
+                combined_img_out_path = output_dir.joinpath(f'{combined_image_basename}.png')
+                combined_img.save(combined_img_out_path)
+                if debug_print:
+                    print(f'\tcombined figure: {combined_img_out_path}')
+            ## END if write_png and (len(page_png_paths) > 0)...
+
+            return dict(laps_epochs_df=laps_epochs_df, page_png_paths=page_png_paths, combined_img_out_path=combined_img_out_path, n_pages=n_pages, n_laps=n_laps, output_dir=output_dir)
+
+        defer_render: bool = kwargs.pop('defer_render', True)
+        debug_print: bool = kwargs.pop('debug_print', False)
+
+        rank_order_results = global_computation_results.computed_data.get('RankOrder', None)
+        if rank_order_results is not None:
+            minimum_inclusion_fr_Hz: float = rank_order_results.minimum_inclusion_fr_Hz
+            included_qclu_values: List[int] = rank_order_results.included_qclu_values
+        else:
+            minimum_inclusion_fr_Hz: float = global_computation_results.computation_config.rank_order_shuffle_analysis.minimum_inclusion_fr_Hz
+            included_qclu_values: List[int] = global_computation_results.computation_config.rank_order_shuffle_analysis.included_qclu_values
+
+        directional_laps_results: DirectionalLapsResult = global_computation_results.computed_data['DirectionalLaps']
+        track_templates: TrackTemplates = directional_laps_results.get_templates(minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
+
+        ## Prefer TrainTestSplit 90%-train held-out decoders for background heatmaps (same source as I-bars / left-box errors):
+        train_test_split_result = global_computation_results.computed_data.get('TrainTestSplit', None)
+        if (train_test_split_result is not None) and (train_test_pos_err_df is None) and (train_test_pos_err_bins_df is None):
+            _display_req_tt: Dict[str, Any] = {}
+            if (active_laps_decoding_time_bin_size is not None) and (float(active_laps_decoding_time_bin_size) > 0.0):
+                _display_req_tt['laps_decoding_time_bin_size'] = float(active_laps_decoding_time_bin_size)
+            for _tt_attr in ('should_filter_inactive_bins_before_split', 'min_num_spikes_per_bin_to_be_considered_active', 'min_num_unique_active_neurons_per_time_bin', 'train_test_full_lap'):
+                if hasattr(train_test_split_result, _tt_attr) and (getattr(train_test_split_result, _tt_attr) is not None):
+                    _display_req_tt[_tt_attr] = getattr(train_test_split_result, _tt_attr)
+            ## END for _tt_attr in ('should_filter_inactive_bins_before_split', ...)...
+
+            _needs_display_tt_recompute, _display_tt_kwargs = TrainTestLapsSplitting.resolve_needs_train_test_split_recompute(owning_pipeline_reference, requested=_display_req_tt)
+            if _needs_display_tt_recompute:
+                print(f'WARN: Cached TrainTestSplit is stale (kwargs={_display_tt_kwargs}); recomputing directional_train_test_split for standalone display', flush=True)
+                try:
+                    owning_pipeline_reference.perform_specific_computation(computation_functions_name_includelist=['directional_train_test_split'], computation_kwargs_list=[dict(_display_tt_kwargs)], enabled_filter_names=None, fail_on_exception=False, debug_print=False)
+                except Exception as e:
+                    print(f'WARN: directional_train_test_split stale-cache recompute failed: {e}', flush=True)
+                train_test_split_result = global_computation_results.computed_data.get('TrainTestSplit', None)
+        elif train_test_split_result is None:
+            print('WARN: TrainTestSplit missing; attempting directional_train_test_split recompute for laps_correct_decoder_side_by_side figure', flush=True)
+            try:
+                owning_pipeline_reference.perform_specific_computation(computation_functions_name_includelist=['directional_train_test_split'], enabled_filter_names=None, fail_on_exception=False, debug_print=False)
+            except Exception as e:
+                print(f'WARN: directional_train_test_split recompute failed: {e}', flush=True)
+            train_test_split_result = global_computation_results.computed_data.get('TrainTestSplit', None)
+
+        train_epochs_dict: Optional[Dict[str, pd.DataFrame]] = None
+        test_epochs_dict: Optional[Dict[str, pd.DataFrame]] = None
+        heldout_decoders_dict: Optional[Dict[str, BasePositionDecoder]] = None
+        if train_test_split_result is not None:
+            train_epochs_dict = train_test_split_result.train_epochs_dict
+            test_epochs_dict = train_test_split_result.test_epochs_dict
+            heldout_decoders_dict = train_test_split_result.train_lap_specific_pf1D_Decoder_dict
+            if owning_pipeline_reference.is_kdiba_session() and (heldout_decoders_dict is not None):
+                tmpl_decoders = track_templates.get_decoders_dict()
+                cleaned_heldout_decoders_dict: Dict[str, BasePositionDecoder] = {}
+                for dec_name, a_dec in heldout_decoders_dict.items():
+                    if (dec_name in tmpl_decoders) and (a_dec is not None) and (getattr(a_dec, 'neuron_IDs', None) is not None) and (getattr(tmpl_decoders[dec_name], 'neuron_IDs', None) is not None):
+                        allowed_ids = np.asarray(tmpl_decoders[dec_name].neuron_IDs)
+                        curr_ids = np.asarray(a_dec.neuron_IDs)
+                        keep_ids = allowed_ids[np.isin(allowed_ids, curr_ids)]
+                        if not np.array_equal(curr_ids, keep_ids):
+                            a_dec = a_dec.get_by_id(keep_ids)
+                    cleaned_heldout_decoders_dict[dec_name] = a_dec
+                ## END for dec_name, a_dec in heldout_decoders_dict.items()...
+
+                heldout_decoders_dict = cleaned_heldout_decoders_dict
+            print(f'\tTrainTestSplit loaded: train_keys={list(train_epochs_dict.keys()) if train_epochs_dict is not None else None}, test_keys={list(test_epochs_dict.keys()) if test_epochs_dict is not None else None}', flush=True)
+        else:
+            print('WARN: TrainTestSplit still missing after recompute attempt; skipping train/test axvspans on laps_correct_decoder_side_by_side figure', flush=True)
+
+        long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.find_LongShortGlobal_epoch_names()
+        global_spikes_df = deepcopy(get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values))
+        spikes_df_for_dimming: Optional[pd.DataFrame] = deepcopy(global_spikes_df) if should_dim_low_firing_bins else None
+
+        ## Resolve decoding time bin size (prefer explicit kwarg, else TrainTestSplit, else DirectionalMergedDecoders, else 0.025):
+        effective_laps_tbin: Optional[float] = None
+        if (active_laps_decoding_time_bin_size is not None) and (float(active_laps_decoding_time_bin_size) > 0.0):
+            effective_laps_tbin = float(active_laps_decoding_time_bin_size)
+        elif (train_test_split_result is not None) and (getattr(train_test_split_result, 'laps_decoding_time_bin_size', None) is not None):
+            effective_laps_tbin = float(train_test_split_result.laps_decoding_time_bin_size)
+        else:
+            directional_merged_decoders_result = global_computation_results.computed_data.get('DirectionalMergedDecoders', None)
+            if (directional_merged_decoders_result is not None) and (getattr(directional_merged_decoders_result, 'laps_decoding_time_bin_size', None) is not None):
+                try:
+                    effective_laps_tbin = float(directional_merged_decoders_result.laps_decoding_time_bin_size)
+                except Exception:
+                    effective_laps_tbin = None
+            ## END if (directional_merged_decoders_result is not None) and ...
+        if effective_laps_tbin is None:
+            effective_laps_tbin = 0.025
+
+        decoder_laps_filter_epochs_decoder_result_dict: Optional[Dict[str, DecodedFilterEpochsResult]] = None
+        if (heldout_decoders_dict is not None) and (len(heldout_decoders_dict) > 0):
+            global_any_laps_epochs_obj = deepcopy(owning_pipeline_reference.computation_results[global_epoch_name].computation_config.pf_params.computation_epochs)
+            min_possible_laps_time_bin_size: float = find_minimum_time_bin_duration(ensure_dataframe(global_any_laps_epochs_obj)['duration'].to_numpy())
+            laps_decoding_time_bin_size: float = min(float(effective_laps_tbin), float(min_possible_laps_time_bin_size))
+            print(f'\tdecoding held-out lap posteriors with TrainTestSplit.train_lap_specific_pf1D_Decoder_dict at laps_decoding_time_bin_size={laps_decoding_time_bin_size} (requested={effective_laps_tbin})', flush=True)
+            decoder_laps_filter_epochs_decoder_result_dict = {}
+            for a_name, a_decoder in heldout_decoders_dict.items():
+                active_spikes_df = None if is_clusterless_position_decoder(a_decoder) else deepcopy(global_spikes_df)
+                decoder_laps_filter_epochs_decoder_result_dict[a_name] = a_decoder.decode_specific_epochs(spikes_df=active_spikes_df, filter_epochs=deepcopy(global_any_laps_epochs_obj), decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False)
+            ## END for a_name, a_decoder in heldout_decoders_dict.items()...
+        else:
+            ## Fallback: in-sample DirectionalDecodersEpochsEvaluations (warn — heatmap will not match held-out I-bars):
+            print('WARN: held-out train_lap_specific_pf1D_Decoder_dict unavailable; falling back to DirectionalDecodersEpochsEvaluations for background heatmaps (I-bars may not align with posterior)', flush=True)
+            directional_decoders_epochs_decode_result: DecoderDecodedEpochsResult = global_computation_results.computed_data['DirectionalDecodersEpochsEvaluations']
+            directional_decoders_epochs_decode_result.add_all_extra_epoch_columns(owning_pipeline_reference, track_templates=track_templates, required_min_percentage_of_active_cells=0.33333333, debug_print=False)
+            decoder_laps_filter_epochs_decoder_result_dict = directional_decoders_epochs_decode_result.decoder_laps_filter_epochs_decoder_result_dict
+        assert decoder_laps_filter_epochs_decoder_result_dict is not None, 'decoder_laps_filter_epochs_decoder_result_dict is required (held-out TrainTestSplit decode or DirectionalDecodersEpochsEvaluations fallback)'
+
+        complete_session_context, (session_context, additional_session_context) = owning_pipeline_reference.get_complete_session_context()
+        active_context = kwargs.pop('active_context', None)
+        if active_context is None:
+            active_context = deepcopy(complete_session_context)
+        display_context = active_context.adding_context('display_fn', display_fn_name='laps_correct_decoder_side_by_side_posteriors')
+
+        if parent_output_folder is None:
+            parent_output_folder = try_discover_default_collected_outputs_dir()
+            if parent_output_folder is None:
+                parent_output_folder = Path('output').resolve()
+        parent_output_folder = Path(parent_output_folder).resolve()
+        parent_output_folder.mkdir(parents=True, exist_ok=True)
+        ## Prefer animal/exper_name/session_name (e.g. 'gor01_one_2006-6-09_1-22-43'); fall back to full context description:
+        _session_key_dict = session_context.to_dict(subset_includelist=['animal', 'exper_name', 'session_name'])
+        session_key: str = '_'.join([str(v) for v in _session_key_dict.values() if v is not None])
+        if len(session_key.strip()) == 0:
+            session_key = session_context.get_description(separator='_')
+        output_dir = parent_output_folder.joinpath('laps_correct_decoder_side_by_side', session_key)
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        if combined_image_basename is None:
+            combined_image_basename = f'{session_key}_laps_4decoder_gt_boxed'
+
+        export_out = _subfn_export_laps_four_decoder_gt_boxed_combined_figure(curr_active_pipeline=owning_pipeline_reference, decoder_laps_filter_epochs_decoder_result_dict=decoder_laps_filter_epochs_decoder_result_dict, track_templates=track_templates,
+                                                                              output_dir=output_dir, combined_image_basename=combined_image_basename, max_subplots_per_page=max_subplots_per_page, variable_name=variable_name,
+                                                                              posterior_masking_value=posterior_masking_value, dpi=dpi, write_png=bool(save_figure), debug_print=debug_print,
+                                                                              spikes_df=spikes_df_for_dimming, should_dim_low_firing_bins=should_dim_low_firing_bins,
+                                                                              min_num_spikes_per_bin_to_be_considered_active=min_num_spikes_per_bin_to_be_considered_active, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin,
+                                                                              train_epochs_dict=train_epochs_dict, test_epochs_dict=test_epochs_dict, train_test_pos_err_df=train_test_pos_err_df, train_test_pos_err_bins_df=train_test_pos_err_bins_df,
+                                                                              active_decoders_dict=heldout_decoders_dict, **kwargs)
+
+        graphics_output_dict = dict(display_context=display_context, output_dir=output_dir, combined_img_out_path=export_out.get('combined_img_out_path'), page_png_paths=export_out.get('page_png_paths'), n_pages=export_out.get('n_pages'), n_laps=export_out.get('n_laps'), laps_epochs_df=export_out.get('laps_epochs_df'), defer_render=defer_render,
+                                    should_dim_low_firing_bins=should_dim_low_firing_bins, min_num_unique_active_neurons_per_time_bin=min_num_unique_active_neurons_per_time_bin,
+                                    active_laps_decoding_time_bin_size=float(effective_laps_tbin), used_heldout_train_decoders=bool(heldout_decoders_dict is not None))
+        return {display_context: graphics_output_dict}
+
 
 
 # ==================================================================================================================== #
@@ -10289,19 +12019,19 @@ class AddNewDirectionalDecodedEpochs_MatplotlibPlotCommand(BaseMenuCommand):
             ## Uses the `global_computation_results.computed_data['DirectionalDecodersDecoded']`
             directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
             
-            time_bin_size: float = directional_decoders_decode_result.most_recent_decoding_time_bin_size
+            cache_key: DecodingContinuousCacheKey = directional_decoders_decode_result.most_recent_continuous_decoding_cache_key
             if debug_print:
-                print(f'time_bin_size: {time_bin_size}')
+                print(f'continuous_decoding_cache_key (W, H): {cache_key}')
 
             # pseudo2D_decoder: BasePositionDecoder = directional_decoders_decode_result.pseudo2D_decoder
             all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
-            a_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.continuously_decoded_result_cache_dict.get(time_bin_size, None)
-            all_time_bin_sizes_output_dict: Dict[float, Dict[types.DecoderName, SingleEpochDecodedResult]] = directional_decoders_decode_result.split_pseudo2D_continuous_result_to_1D_continuous_result()
-            a_split_pseudo2D_continuous_result_to_1D_continuous_result_dict: Dict[types.DecoderName, SingleEpochDecodedResult] = all_time_bin_sizes_output_dict.get(time_bin_size, None)
+            a_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = directional_decoders_decode_result.most_recent_continuously_decoded_dict
+            all_time_bin_sizes_output_dict: Dict[DecodingContinuousCacheKey, Dict[types.DecoderName, SingleEpochDecodedResult]] = directional_decoders_decode_result.split_pseudo2D_continuous_result_to_1D_continuous_result()
+            a_split_pseudo2D_continuous_result_to_1D_continuous_result_dict: Dict[types.DecoderName, SingleEpochDecodedResult] = all_time_bin_sizes_output_dict.get(cache_key, None)
 
-            assert a_continuously_decoded_dict is not None, f"a_continuously_decoded_dict is None even after recomputing!"
-            assert a_split_pseudo2D_continuous_result_to_1D_continuous_result_dict is not None, f"a_split_pseudo2D_continuous_result_to_1D_continuous_result_dict is None even after recomputing!"
-            info_string: str = f" - t_bin_size: {time_bin_size:.3f}"
+            assert a_continuously_decoded_dict is not None, f"a_continuously_decoded_dict is None for cache_key={cache_key}!"
+            assert a_split_pseudo2D_continuous_result_to_1D_continuous_result_dict is not None, f"a_split_pseudo2D_continuous_result_to_1D_continuous_result_dict is None for cache_key={cache_key}!"
+            info_string: str = f" - t_bin={cache_key}"
 
         except (KeyError, AttributeError) as e:
             # KeyError: 'DirectionalDecodersDecoded'
@@ -10334,26 +12064,24 @@ class AddNewDirectionalDecodedEpochs_MatplotlibPlotCommand(BaseMenuCommand):
         
 
         return output_dict
-    
+
+
     def validate_can_display(self) -> bool:
         """ returns True if the item is enabled, otherwise returns false """
-        #TODO 2025-06-02 10:42: - [ ] Fixed, but now redundant, so disable perminantly by default
-        return False
-        # try:
-        #     curr_active_pipeline = self._active_pipeline
-        #     # assert curr_active_pipeline is not None
-        #     if curr_active_pipeline is None:
-        #         raise ValueError("Current active pipeline is None!")
-        #     active_2d_plot = self._spike_raster_window.spike_raster_plt_2d
-        #     # assert active_2d_plot is not None
-        #     if active_2d_plot is None:
-        #         raise ValueError("active_2d_plot is None!")
+        try:
+            curr_active_pipeline = self._active_pipeline
+            if curr_active_pipeline is None:
+                raise ValueError("Current active pipeline is None!")
+            active_2d_plot = self._spike_raster_window.spike_raster_plt_2d
+            if active_2d_plot is None:
+                raise ValueError("active_2d_plot is None!")
 
-        #     return DirectionalDecodersContinuouslyDecodedResult.validate_has_directional_decoded_continuous_epochs(curr_active_pipeline=curr_active_pipeline)
+            return DirectionalDecodersContinuouslyDecodedResult.validate_has_directional_decoded_continuous_epochs(curr_active_pipeline=curr_active_pipeline)
             
-        # except Exception as e:
-        #     print(f'Exception {e} occured in validate_can_display(), returning False')
-        #     return False
+        except Exception as e:
+            print(f'Exception {e} occured in validate_can_display(), returning False')
+            return False
+
 
     def execute(self, *args, **kwargs) -> None:
         print(f'menu execute(): {self}')
@@ -10369,6 +12097,8 @@ class AddNewDirectionalDecodedEpochs_MatplotlibPlotCommand(BaseMenuCommand):
         for a_decoder_name, an_output_tuple in output_dict.items():
             identifier_name, widget, matplotlib_fig, matplotlib_fig_axes, dDisplayItem = an_output_tuple
             self._display_output[identifier_name] = an_output_tuple
+
+        ## END for a_decoder_name, an_output_tuple in output_dict.items()...
 
         print(f'\t AddNewDirectionalDecodedEpochs_MatplotlibPlotCommand.execute() is done.')
         
@@ -10393,7 +12123,15 @@ class AddNewDecodedPosteriors_MatplotlibPlotCommand(BaseMenuCommand):
     _active_config_name = field(default=None)
     _context = field(default=None, alias="active_context")
     _display_output = field(default=Factory(dict))
-    active_time_bin_sizes_whitelist: Optional[List[float]] = field(default=None, metadata={'desc':'if not None, only results with this decoding_time_bin_size will be plotted, otherwise all available time_bin_sizes will be shown.'})    
+    active_time_bin_sizes_whitelist: Optional[List[DecodingContinuousCacheKey]] = field(default=None, metadata={'desc':'if not None, only results with these DecodingContinuousCacheKey (W, H) values will be plotted, otherwise all available cache keys will be shown.'})    
+
+
+    @classmethod
+    def _normalize_time_bin_sizes_whitelist(cls, active_time_bin_sizes_whitelist: Optional[List[Union[float, DecodingContinuousCacheKey]]]) -> Optional[List[DecodingContinuousCacheKey]]:
+        """Normalize whitelist entries (float W or (W, H)) to DecodingContinuousCacheKey tuples."""
+        if active_time_bin_sizes_whitelist is None:
+            return None
+        return [normalize_continuous_decoding_cache_lookup_key(k) for k in active_time_bin_sizes_whitelist]
 
 
     @function_attributes(short_name=None, tags=['row', 'posterior'], input_requires=[], output_provides=[], uses=['add_new_matplotlib_render_plot_widget', 'plot_1D_most_likely_position_comparsions'], used_by=[], creation_date='2024-12-18 08:53', related_items=[])
@@ -10430,19 +12168,41 @@ class AddNewDecodedPosteriors_MatplotlibPlotCommand(BaseMenuCommand):
 
     @function_attributes(short_name=None, tags=['row', 'posterior'], input_requires=[], output_provides=[], uses=['add_new_matplotlib_render_plot_widget', 'plot_1D_most_likely_position_comparsions'], used_by=['prepare_and_perform_add_add_pseudo2D_decoder_decoded_epochs'], creation_date='2024-12-18 08:53', related_items=[])
     @classmethod
-    def _perform_add_new_decoded_posterior_row(cls, curr_active_pipeline, active_2d_plot, a_dock_config, a_decoder_name: str, a_position_decoder: BasePositionDecoder, time_window_centers, a_1D_posterior, extended_dock_title_info: Optional[str]=None):
-        """ used with `add_pseudo2D_decoder_decoded_epochs` - adds a single decoded row to the matplotlib dynamic output
-        
-        # a_decoder_name: str = "long_LR"
-        
-        USES: a_position_decoder.xbin
-        UNUSED: curr_active_pipeline, 
-
-        """
+    def _perform_add_new_decoded_posterior_row(cls, curr_active_pipeline, active_2d_plot, a_dock_config, a_decoder_name: str, a_position_decoder: BasePositionDecoder, time_window_centers, a_1D_posterior, extended_dock_title_info: Optional[str]=None, plotting_backend: Optional[str]=None):
+        """ used with `add_pseudo2D_decoder_decoded_epochs` - adds a single decoded row (defaults to native PyQtGraph `TiledPosteriorHeatmapItem` for 0 ms scrolling; pass `plotting_backend='matplotlib'` for legacy fallback) """
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_1D_most_likely_position_comparsions
         from neuropy.utils.matplotlib_helpers import get_heatmap_cmap
         from pyphoplacecellanalysis.General.Model.Configs.LongShortDisplayConfig import FixedCustomColormaps
         from pyphocorehelpers.gui.Qt.color_helpers import ColormapHelpers
+
+        if plotting_backend is None:
+            plotting_backend = active_2d_plot.params.get('decoded_tracks_plotting_backend', 'pyqtgraph') if hasattr(active_2d_plot, 'params') else 'pyqtgraph'
+
+        if str(plotting_backend).lower() != 'matplotlib' and hasattr(active_2d_plot, '_build_pyqtgraph_decoded_posterior_track_internal'):
+            identifier_name: str = f'ContinuousDecode_{a_decoder_name}'
+            if extended_dock_title_info is not None:
+                identifier_name += extended_dock_title_info
+            measured_pos_df = curr_active_pipeline.sess.position.to_dataframe() if (curr_active_pipeline is not None and getattr(curr_active_pipeline, 'sess', None) is not None) else None
+            active_bins = np.asarray(a_position_decoder.xbin) if (a_position_decoder is not None and getattr(a_position_decoder, 'xbin', None) is not None) else None
+            cmap_obj = get_heatmap_cmap(cmap='viridis', bad_color='black', under_color='white', over_color='red')
+            identifier_name, widget, root_gfx, plot_items, dDisplayItem = active_2d_plot._build_pyqtgraph_decoded_posterior_track_internal(
+                identifier_name=identifier_name,
+                variable_name=a_decoder_name,
+                a_dock_config=a_dock_config,
+                dockSize=(65, 200),
+                time_window_centers=time_window_centers,
+                a_1D_posterior=a_1D_posterior,
+                xbin=active_bins,
+                measured_position_df=measured_pos_df,
+                measured_position_col_name='lin_pos',
+                cmap=cmap_obj,
+                vmin=0.0,
+                vmax=1.0,
+                extended_dock_title_info=extended_dock_title_info,
+            )
+            if a_position_decoder is not None:
+                widget.plots_data.a_decoder = a_position_decoder
+            return identifier_name, widget, root_gfx, plot_items, dDisplayItem
         
 
         ## ✅ Add a new row for each of the four 1D directional decoders:
@@ -10520,7 +12280,7 @@ class AddNewDecodedPosteriors_MatplotlibPlotCommand(BaseMenuCommand):
             measured_position_df = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
             if measured_position_df is not None:
                 widget.plots_data.measured_position_df = measured_position_df
-                _out_artists = cls._perform_overlay_measured_position(identifier_name=identifier_name, widget=widget, matplotlib_fig=fig, matplotlib_fig_axes=[an_ax], measured_position_df=measured_position_df)
+                _out_artists = cls._perform_overlay_measured_position(identifier_name=identifier_name, widget=widget, matplotlib_fig=fig, matplotlib_fig_axes=[an_ax], measured_position_df=measured_position_df, variable_name='lin_pos')
                 widget.plots.measured_position_artists = _out_artists
                 
         widget.draw() # alternative to accessing through full path?
@@ -10581,31 +12341,16 @@ class AddNewDecodedPosteriors_MatplotlibPlotCommand(BaseMenuCommand):
 
     @function_attributes(short_name=None, tags=['multi-time-bin'], input_requires=[], output_provides=[], uses=['cls.prepare_and_perform_add_add_pseudo2D_decoder_decoded_epochs'], used_by=[], creation_date='2025-02-26 05:37', related_items=[])
     @classmethod
-    def get_all_computed_time_bin_sizes(cls, curr_active_pipeline) -> List[float]:
-        """ gets (but does not add) all computed time_bin_sizes in `curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'].continuously_decoded_result_cache_dict` from the global_computation_results as new matplotlib plot rows. """
-        time_bin_size_list: List[float] = []
+    def get_all_computed_time_bin_sizes(cls, curr_active_pipeline) -> List[DecodingContinuousCacheKey]:
+        """ gets (but does not add) all computed DecodingContinuousCacheKey values in `curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'].continuously_decoded_result_cache_dict`. """
+        time_bin_size_list: List[DecodingContinuousCacheKey] = []
 
         try:
             ## Uses the `global_computation_results.computed_data['DirectionalDecodersDecoded']`
             directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
-            # pseudo2D_decoder: BasePositionDecoder = directional_decoders_decode_result.pseudo2D_decoder        
-            # all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
             continuously_decoded_result_cache_dict = directional_decoders_decode_result.continuously_decoded_result_cache_dict
-            # time_bin_size_list = [str(a_time_bin_size) for a_time_bin_size in continuously_decoded_result_cache_dict.keys()]
-            # time_bin_size_list = [float(a_time_bin_size) for a_time_bin_size in continuously_decoded_result_cache_dict.keys()] ## doesn't work for sliding window
-            # time_bin_size_list = [np.asarray(a_time_bin_size, dtype=np.float64) for a_time_bin_size in continuously_decoded_result_cache_dict.keys()]
             
-            ## had to generalize for sliding windows
-            time_bin_size_list = []
-            for a_time_bin_size in continuously_decoded_result_cache_dict.keys():
-                if isinstance(a_time_bin_size, (Tuple, List, np.array, Set)):
-                    a_time_bin_size = [float(v) for v in a_time_bin_size] ## turn the members into floats
-                else:
-                    ## single item
-                    a_time_bin_size = float(a_time_bin_size)
-                    
-                time_bin_size_list.append(a_time_bin_size)
-            ## END for a_time_bin_size in continuously_decoded_result_cache_dict.keys()....
+            time_bin_size_list = [normalize_continuous_decoding_cache_lookup_key(k) for k in continuously_decoded_result_cache_dict.keys()]
             
         except (KeyError, AttributeError) as e:
             # KeyError: 'DirectionalDecodersDecoded'
@@ -10622,9 +12367,10 @@ class AddNewDecodedPosteriors_MatplotlibPlotCommand(BaseMenuCommand):
 
     @function_attributes(short_name=None, tags=['multi-time-bin'], input_requires=[], output_provides=[], uses=['cls.prepare_and_perform_add_add_pseudo2D_decoder_decoded_epochs'], used_by=[], creation_date='2025-02-26 05:37', related_items=[])
     @classmethod
-    def add_active_computed_time_bin_sizes_pseudo2D_decoder_decoded_epochs(cls, curr_active_pipeline, active_2d_plot, debug_print=False, active_time_bin_sizes_whitelist: Optional[List[float]]=None, **kwargs):
+    def add_active_computed_time_bin_sizes_pseudo2D_decoder_decoded_epochs(cls, curr_active_pipeline, active_2d_plot, debug_print=False, active_time_bin_sizes_whitelist: Optional[List[Union[float, DecodingContinuousCacheKey]]]=None, **kwargs):
         """ adds all computed time_bin_sizes in `curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'].continuously_decoded_result_cache_dict` from the global_computation_results as new matplotlib plot rows. """
         flat_all_time_bin_sizes_output_tuples_dict: Dict[str, Tuple] = {}
+        normalized_whitelist: Optional[List[DecodingContinuousCacheKey]] = cls._normalize_time_bin_sizes_whitelist(active_time_bin_sizes_whitelist)
         
         try:
             ## Uses the `global_computation_results.computed_data['DirectionalDecodersDecoded']`
@@ -10640,15 +12386,16 @@ class AddNewDecodedPosteriors_MatplotlibPlotCommand(BaseMenuCommand):
                 ## Each iteration here adds 4 more tracks -- one for each decoding context
                 
                 # a_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult]
+                cache_key: DecodingContinuousCacheKey = normalize_continuous_decoding_cache_lookup_key(time_bin_size)
                 will_skip_time_bin_size: bool = False
-                if active_time_bin_sizes_whitelist is not None:
-                    if time_bin_size not in active_time_bin_sizes_whitelist:
+                if normalized_whitelist is not None:
+                    if cache_key not in normalized_whitelist:
                         will_skip_time_bin_size = True
                         if debug_print:
-                            print(f'active_time_bin_sizes_whitelist will be used: {active_time_bin_sizes_whitelist} and current time_bin_size: {time_bin_size} will be excluded.')
+                            print(f'active_time_bin_sizes_whitelist will be used: {normalized_whitelist} and current cache_key: {cache_key} will be excluded.')
 
                 if not will_skip_time_bin_size:
-                    info_string: str = f" - t_bin_size: {time_bin_size}"
+                    info_string: str = f" - t_bin={cache_key}"
                     # output_dict = _cmd.prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals(curr_active_pipeline=_cmd._active_pipeline, active_2d_plot=active_2d_plot, continuously_decoded_dict=deepcopy(a_continuously_decoded_dict), info_string=info_string, **enable_rows_config_kwargs)
                     output_dict = cls.prepare_and_perform_add_pseudo2D_decoder_decoded_epochs(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, continuously_decoded_dict=deepcopy(a_continuously_decoded_dict), info_string=info_string, a_pseudo2D_decoder=pseudo2D_decoder, debug_print=debug_print, **kwargs)
                     for a_key, an_output_tuple in output_dict.items():
@@ -10866,29 +12613,50 @@ class AddNewDecodedEpochMarginal_MatplotlibPlotCommand(AddNewDecodedPosteriors_M
     enable_marginal_over_direction: bool = field(default=False)
     enable_marginal_over_track_ID: bool = field(default=True)
     allow_overwrite_enabled_marginals_from_params: bool = field(default=True, metadata={'desc': 'if True, allows overwriting self.enable_* properties with the values in `self._spike_raster_window.spike_raster_plt_2d.params`.'})
-    active_time_bin_sizes_whitelist: Optional[List[float]] = field(default=None, metadata={'desc':'if not None, only results with this decoding_time_bin_size will be plotted, otherwise all available time_bin_sizes will be shown.'})
+    active_time_bin_sizes_whitelist: Optional[List[DecodingContinuousCacheKey]] = field(default=None, metadata={'desc':'if not None, only results with these DecodingContinuousCacheKey (W, H) values will be plotted, otherwise all available cache keys will be shown.'})
 
 
     @property
-    def all_computed_time_bin_sizes(self) -> List[float]:
+    def all_computed_time_bin_sizes(self) -> List[DecodingContinuousCacheKey]:
         """The all_computed_time_bin_sizes property."""
         assert self._active_pipeline is not None
         ## Uses the `global_computation_results.computed_data['DirectionalDecodersDecoded']`
         directional_decoders_decode_result: DirectionalDecodersContinuouslyDecodedResult = self._active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded']
         continuously_decoded_result_cache_dict = directional_decoders_decode_result.continuously_decoded_result_cache_dict
-        return list(continuously_decoded_result_cache_dict.keys())
+        return [normalize_continuous_decoding_cache_lookup_key(k) for k in continuously_decoded_result_cache_dict.keys()]
 
 
     @function_attributes(short_name=None, tags=['private'], input_requires=[], output_provides=[], uses=['plot_1D_most_likely_position_comparsions', 'get_heatmap_cmap'], used_by=['cls.prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals'], creation_date='2025-06-02 09:55', related_items=[])
     @classmethod
-    def _perform_add_new_decoded_posterior_marginal_row(cls, curr_active_pipeline, active_2d_plot, a_dock_config, a_variable_name: str, time_window_centers, xbin, a_1D_posterior, extended_dock_title_info: Optional[str]=None):
-        """ used with `add_pseudo2D_decoder_decoded_epoch_marginals` - adds a single decoded row to the matplotlib dynamic output
-        
-        # a_decoder_name: str = "long_LR"
-
-        """
+    def _perform_add_new_decoded_posterior_marginal_row(cls, curr_active_pipeline, active_2d_plot, a_dock_config, a_variable_name: str, time_window_centers, xbin, a_1D_posterior, extended_dock_title_info: Optional[str]=None, y_bin_labels: Optional[List[str]]=None, plotting_backend: Optional[str]=None):
+        """ used with `add_pseudo2D_decoder_decoded_epoch_marginals` - adds a single marginal row (defaults to native PyQtGraph `TiledPosteriorHeatmapItem` for 0 ms scrolling) """
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import plot_1D_most_likely_position_comparsions
         from neuropy.utils.matplotlib_helpers import get_heatmap_cmap
+
+        if plotting_backend is None:
+            plotting_backend = active_2d_plot.params.get('decoded_tracks_plotting_backend', 'pyqtgraph') if hasattr(active_2d_plot, 'params') else 'pyqtgraph'
+
+        if str(plotting_backend).lower() != 'matplotlib' and hasattr(active_2d_plot, '_build_pyqtgraph_decoded_posterior_track_internal'):
+            identifier_name: str = f'{a_variable_name}_ContinuousDecode'
+            if extended_dock_title_info is not None:
+                identifier_name += extended_dock_title_info
+            cmap_obj = get_heatmap_cmap(cmap='Oranges', bad_color='black', under_color='white', over_color='red')
+            identifier_name, widget, root_gfx, plot_items, _dock_item = active_2d_plot._build_pyqtgraph_decoded_posterior_track_internal(
+                identifier_name=identifier_name,
+                variable_name=a_variable_name,
+                a_dock_config=a_dock_config,
+                dockSize=(25, 200),
+                time_window_centers=time_window_centers,
+                a_1D_posterior=a_1D_posterior,
+                xbin=xbin,
+                measured_position_df=None,
+                cmap=cmap_obj,
+                vmin=0.0,
+                vmax=1.0,
+                y_bin_labels=y_bin_labels,
+                extended_dock_title_info=extended_dock_title_info,
+            )
+            return identifier_name, widget, root_gfx, plot_items
         
 
         ## ✅ Add a new row for each of the four 1D directional decoders:
@@ -10980,19 +12748,27 @@ class AddNewDecodedEpochMarginal_MatplotlibPlotCommand(AddNewDecodedPosteriors_M
             if enable_non_marginalized_raw_result:
                 a_posterior_name: str = 'non_marginalized_raw_result'
                 assert non_marginalized_raw_result.shape[0] == n_context_bins, f"expected {n_context_bins} context bins but found non_marginalized_raw_result.shape: {non_marginalized_raw_result.shape}"
-                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(n_context_bins), time_window_centers=time_window_centers, a_1D_posterior=non_marginalized_raw_result, extended_dock_title_info=info_string)
+                lbls_arg = context_y_bin_labels if enable_marginal_labels else None
+                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(n_context_bins), time_window_centers=time_window_centers, a_1D_posterior=non_marginalized_raw_result, extended_dock_title_info=info_string, y_bin_labels=lbls_arg)
                 if enable_marginal_labels:
                     identifier_name, widget, matplotlib_fig, matplotlib_fig_axes = output_dict[a_posterior_name]
-                    label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=context_y_bin_labels, enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    if hasattr(widget, 'is_matplotlib_based') and widget.is_matplotlib_based():
+                        label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=context_y_bin_labels, enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    else:
+                        label_artists_dict = {}
                     output_dict[a_posterior_name] = (identifier_name, widget, matplotlib_fig, matplotlib_fig_axes, label_artists_dict)
 
             if enable_marginal_over_track_ID:
                 a_posterior_name: str = 'marginal_over_track_ID'
                 assert marginal_over_track_ID.shape[0] == n_context_bins, f"expected {n_context_bins} context bins but found marginal_over_track_ID.shape: {marginal_over_track_ID.shape}"
-                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(n_context_bins), time_window_centers=time_window_centers, a_1D_posterior=marginal_over_track_ID, extended_dock_title_info=info_string)
+                lbls_arg = context_y_bin_labels if enable_marginal_labels else None
+                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(n_context_bins), time_window_centers=time_window_centers, a_1D_posterior=marginal_over_track_ID, extended_dock_title_info=info_string, y_bin_labels=lbls_arg)
                 if enable_marginal_labels:
                     identifier_name, widget, matplotlib_fig, matplotlib_fig_axes = output_dict[a_posterior_name]
-                    label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=context_y_bin_labels, enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    if hasattr(widget, 'is_matplotlib_based') and widget.is_matplotlib_based():
+                        label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=context_y_bin_labels, enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    else:
+                        label_artists_dict = {}
                     output_dict[a_posterior_name] = (identifier_name, widget, matplotlib_fig, matplotlib_fig_axes, label_artists_dict)
         else:
             pseudo2D_decoder_continuously_decoded_result = pseudo2D_raw
@@ -11003,28 +12779,40 @@ class AddNewDecodedEpochMarginal_MatplotlibPlotCommand(AddNewDecodedPosteriors_M
             if enable_non_marginalized_raw_result:
                 a_posterior_name: str = 'non_marginalized_raw_result'
                 assert non_marginalized_raw_result.shape[0] == 4, f"expected the 4 pseudo-y bins for the decoder in non_marginalized_raw_result.shape[1]. but found non_marginalized_raw_result.shape: {non_marginalized_raw_result.shape}"
-                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(4), time_window_centers=time_window_centers, a_1D_posterior=non_marginalized_raw_result, extended_dock_title_info=info_string)
+                lbls_4 = ['long_LR', 'long_RL', 'short_LR', 'short_RL'] if enable_marginal_labels else None
+                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(4), time_window_centers=time_window_centers, a_1D_posterior=non_marginalized_raw_result, extended_dock_title_info=info_string, y_bin_labels=lbls_4)
                 if enable_marginal_labels:
                     identifier_name, widget, matplotlib_fig, matplotlib_fig_axes = output_dict[a_posterior_name]
-                    label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=['long_LR', 'long_RL', 'short_LR', 'short_RL'], enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    if hasattr(widget, 'is_matplotlib_based') and widget.is_matplotlib_based():
+                        label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=['long_LR', 'long_RL', 'short_LR', 'short_RL'], enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    else:
+                        label_artists_dict = {}
                     output_dict[a_posterior_name] = (identifier_name, widget, matplotlib_fig, matplotlib_fig_axes, label_artists_dict)
 
             if enable_marginal_over_direction:
                 a_posterior_name: str = 'marginal_over_direction'
                 assert marginal_over_direction.shape[0] == 2, f"expected the 2 marginalized pseudo-y bins for the decoder in marginal_over_direction.shape[1]. but found marginal_over_direction.shape: {marginal_over_direction.shape}"
-                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(2), time_window_centers=time_window_centers, a_1D_posterior=marginal_over_direction, extended_dock_title_info=info_string)
+                lbls_dir = ['LR', 'RL'] if enable_marginal_labels else None
+                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(2), time_window_centers=time_window_centers, a_1D_posterior=marginal_over_direction, extended_dock_title_info=info_string, y_bin_labels=lbls_dir)
                 if enable_marginal_labels:
                     identifier_name, widget, matplotlib_fig, matplotlib_fig_axes = output_dict[a_posterior_name]
-                    label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=['LR', 'RL'], enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    if hasattr(widget, 'is_matplotlib_based') and widget.is_matplotlib_based():
+                        label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=['LR', 'RL'], enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    else:
+                        label_artists_dict = {}
                     output_dict[a_posterior_name] = (identifier_name, widget, matplotlib_fig, matplotlib_fig_axes, label_artists_dict)
 
             if enable_marginal_over_track_ID:
                 a_posterior_name: str = 'marginal_over_track_ID'
                 assert marginal_over_track_ID.shape[0] == 2, f"expected the 2 marginalized pseudo-y bins for the decoder in marginal_over_track_ID.shape[1]. but found marginal_over_track_ID.shape: {marginal_over_track_ID.shape}"
-                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(2), time_window_centers=time_window_centers, a_1D_posterior=marginal_over_track_ID, extended_dock_title_info=info_string)
+                lbls_track = ['long', 'short'] if enable_marginal_labels else None
+                output_dict[a_posterior_name] = cls._perform_add_new_decoded_posterior_marginal_row(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, a_dock_config=dock_configs[a_posterior_name], a_variable_name=a_posterior_name, xbin=np.arange(2), time_window_centers=time_window_centers, a_1D_posterior=marginal_over_track_ID, extended_dock_title_info=info_string, y_bin_labels=lbls_track)
                 if enable_marginal_labels:
                     identifier_name, widget, matplotlib_fig, matplotlib_fig_axes = output_dict[a_posterior_name]
-                    label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=['long', 'short'], enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    if hasattr(widget, 'is_matplotlib_based') and widget.is_matplotlib_based():
+                        label_artists_dict = {ax: PlottingHelpers.helper_matplotlib_add_pseudo2D_marginal_labels(ax, y_bin_labels=['long', 'short'], enable_draw_decoder_colored_lines=False, enable_draw_separator_lines=True) for ax in matplotlib_fig_axes}
+                    else:
+                        label_artists_dict = {}
                     output_dict[a_posterior_name] = (identifier_name, widget, matplotlib_fig, matplotlib_fig_axes, label_artists_dict)
 
         return output_dict
@@ -11056,7 +12844,7 @@ class AddNewDecodedEpochMarginal_MatplotlibPlotCommand(AddNewDecodedPosteriors_M
 
     @function_attributes(short_name=None, tags=['MAIN'], input_requires=[], output_provides=[], uses=['cls.prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals'], used_by=[], creation_date='2025-06-02 09:50', related_items=[])
     @classmethod
-    def add_active_computed_time_bin_sizes_pseudo2D_decoder_decoded_epoch_marginals(cls, curr_active_pipeline, active_2d_plot, debug_print=False, active_time_bin_sizes_whitelist: Optional[List[float]]=None, **kwargs):
+    def add_active_computed_time_bin_sizes_pseudo2D_decoder_decoded_epoch_marginals(cls, curr_active_pipeline, active_2d_plot, debug_print=False, active_time_bin_sizes_whitelist: Optional[List[Union[float, DecodingContinuousCacheKey]]]=None, **kwargs):
         """ adds all computed time_bin_sizes in `curr_active_pipeline.global_computation_results.computed_data['DirectionalDecodersDecoded'].continuously_decoded_result_cache_dict` from the global_computation_results as new matplotlib plot rows.
 
         We might not always want to add all time bin sizes, sometimes they're overwhelming. Better to generate a separate menu option for each size.
@@ -11069,24 +12857,26 @@ class AddNewDecodedEpochMarginal_MatplotlibPlotCommand(AddNewDecodedPosteriors_M
         # pseudo2D_decoder: BasePositionDecoder = directional_decoders_decode_result.pseudo2D_decoder        
         # all_directional_pf1D_Decoder_dict: Dict[str, BasePositionDecoder] = directional_decoders_decode_result.pf1D_Decoder_dict
         continuously_decoded_result_cache_dict = directional_decoders_decode_result.continuously_decoded_result_cache_dict
+        normalized_whitelist: Optional[List[DecodingContinuousCacheKey]] = cls._normalize_time_bin_sizes_whitelist(active_time_bin_sizes_whitelist)
 
         all_time_bin_sizes_output_dict = {'non_marginalized_raw_result': [], 'marginal_over_direction': [], 'marginal_over_track_ID': []}
         # flat_all_time_bin_sizes_output_tuples_list: List[Tuple] = []
         flat_all_time_bin_sizes_output_tuples_dict: Dict[str, Tuple] = {}
         for time_bin_size, a_continuously_decoded_dict in continuously_decoded_result_cache_dict.items():
             # a_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult]
+            cache_key: DecodingContinuousCacheKey = normalize_continuous_decoding_cache_lookup_key(time_bin_size)
             will_skip_time_bin_size: bool = False
-            if active_time_bin_sizes_whitelist is not None:
-                if time_bin_size not in active_time_bin_sizes_whitelist:
+            if normalized_whitelist is not None:
+                if cache_key not in normalized_whitelist:
                     will_skip_time_bin_size = True
                     if debug_print:
-                        print(f'active_time_bin_sizes_whitelist will be used: {active_time_bin_sizes_whitelist} and current time_bin_size: {time_bin_size} will be excluded.')
+                        print(f'active_time_bin_sizes_whitelist will be used: {normalized_whitelist} and current cache_key: {cache_key} will be excluded.')
 
             if not will_skip_time_bin_size:
                 if debug_print:
-                    print(f'time_bin_size: {time_bin_size}')
+                    print(f'cache_key: {cache_key}')
 
-                info_string: str = f" - t_bin_size: {time_bin_size}"
+                info_string: str = f" - t_bin={cache_key}"
                 # output_dict = _cmd.prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals(curr_active_pipeline=_cmd._active_pipeline, active_2d_plot=active_2d_plot, continuously_decoded_dict=deepcopy(a_continuously_decoded_dict), info_string=info_string, **enable_rows_config_kwargs)
                 output_dict = cls.prepare_and_perform_add_pseudo2D_decoder_decoded_epoch_marginals(curr_active_pipeline=curr_active_pipeline, active_2d_plot=active_2d_plot, continuously_decoded_dict=deepcopy(a_continuously_decoded_dict), info_string=info_string, debug_print=debug_print, **kwargs)
                 for a_key, an_output_tuple in output_dict.items():

@@ -237,7 +237,7 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
 
         ## Setup Extra Button:
         # self.ui.btnCurrentIntervals_Extra.pressed.connect(self.on_series_customize_button_pressed)
-        self.ui._series_extra_menu = QtWidgets.QMenu()
+        self.ui._series_extra_menu = QtWidgets.QMenu(self)
         self.ui._series_extra_menu.addAction('Clear all', self.on_action_clear_all_pressed)
         self.ui._series_extra_menu.addAction('Remove current', self.on_series_remove_button_pressed)
         self.ui._series_extra_menu.addAction('Add Intervals...', self.on_action_request_add_intervals_pressed)
@@ -249,9 +249,10 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
             if hasattr(a_ctrl, 'hide'):
                 a_ctrl.hide()
             else:
+                # Collapse spacer size to (0, 0) in-place; do NOT call `self.ui.layout().removeItem(a_ctrl)` because PyQt5's `/TransferBack/`
+                # steals ownership even when `a_ctrl` belongs to a nested child layout, causing a C++ double-free (`0xC0000374`) on GC.
                 a_ctrl.changeSize(0, 0, QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
-                self.ui.layout().removeItem(a_ctrl)
-                # self.ui.layout().invalidate()
+        ## END for a_ctrl in controls_to_hide...
 
         # Force the layout to recalc: assume ui is the parent widget holding the layout
         self.ui.layout().invalidate()  # invalidates the layout cache
@@ -383,12 +384,15 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
         Returns:
             tuple[int, int, int, int]: A tuple containing hours, minutes, seconds, and milliseconds.
         """
+        if (total_seconds is None) or (not np.isfinite(total_seconds)):
+            return 0, 0, 0, 0
+        total_seconds = float(np.clip(total_seconds, 0.0, 86399.999))
         hours = int(total_seconds // 3600)
         total_seconds %= 3600
         minutes = int(total_seconds // 60)
         total_seconds %= 60
         seconds = int(total_seconds)
-        milliseconds = int((total_seconds - seconds) * 1000)
+        milliseconds = int(np.clip(round((total_seconds - seconds) * 1000), 0, 999))
         return hours, minutes, seconds, milliseconds
 
     @property
@@ -416,10 +420,15 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
         return time_fractional_seconds
     @time_fractional_seconds.setter
     def time_fractional_seconds(self, value):
+        if self.time_edit is None:
+            return
         time_tuple = self.decompose_fractional_seconds(value)
         assert len(time_tuple) == 4
         # Create a QTime object from the tuple
         time_obj = QTime(time_tuple[0], time_tuple[1], time_tuple[2], time_tuple[3])
+        if not time_obj.isValid():
+            time_obj = QTime(0, 0, 0, 0)
+        self.time_edit.blockSignals(True)
         try:
             # Set the QTimeEdit's time
             self.time_edit.setTime(time_obj)
@@ -732,10 +741,18 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
         self.ui.doubleSpinBox_ActiveWindowEndTime.setFocusPolicy(focus_policy)
 
 
+    @pyqtExceptionPrintingSlot()
     def on_active_window_start_time_editing_finished(self):
         """Editing of the time has finished """
+        # Ensure the current text is interpreted and committed to the underlying value
+        self.ui.doubleSpinBox_ActiveWindowStartTime.interpretText()
+        self.ui.doubleSpinBox_ActiveWindowEndTime.interpretText()
         start_t_seconds: float = float(self.ui.doubleSpinBox_ActiveWindowStartTime.value())
         end_t_seconds: float = float(self.ui.doubleSpinBox_ActiveWindowEndTime.value())
+        if (not np.isfinite(start_t_seconds)) or (not np.isfinite(end_t_seconds)):
+            return
+        if end_t_seconds <= start_t_seconds:
+            end_t_seconds = start_t_seconds + 0.01
         self.log_print(f'start_t_seconds: {start_t_seconds}, end_t_seconds: {end_t_seconds}')
         
         self.ui.doubleSpinBox_ActiveWindowStartTime.clearFocus()
@@ -743,10 +760,18 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
         self.jump_specific_time_window.emit(start_t_seconds, end_t_seconds)
 
 
+    @pyqtExceptionPrintingSlot()
     def on_active_window_end_time_editing_finished(self):
         """Editing of the time has finished """
+        # Ensure the current text is interpreted and committed to the underlying value
+        self.ui.doubleSpinBox_ActiveWindowStartTime.interpretText()
+        self.ui.doubleSpinBox_ActiveWindowEndTime.interpretText()
         start_t_seconds: float = float(self.ui.doubleSpinBox_ActiveWindowStartTime.value())
         end_t_seconds: float = float(self.ui.doubleSpinBox_ActiveWindowEndTime.value())
+        if (not np.isfinite(start_t_seconds)) or (not np.isfinite(end_t_seconds)):
+            return
+        if end_t_seconds <= start_t_seconds:
+            end_t_seconds = start_t_seconds + 0.01
         self.log_print(f'start_t_seconds: {start_t_seconds}, end_t_seconds: {end_t_seconds}')
         
         self.ui.doubleSpinBox_ActiveWindowEndTime.clearFocus()
@@ -842,22 +867,32 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
     def toggle_log_window(self):
         """ shows/hides the multi-line log window widget 
         """
-        is_external_window_opened: bool = self.ui.btnToggleExternalLogWindow
+        is_external_window_opened: bool = self.ui.btnToggleExternalLogWindow.isChecked()
         if self.params.debug_print:
             print(f'is_external_window_opened: {is_external_window_opened}')
-        if (self.ui._attached_log_window is None) and (is_external_window_opened):
-            ## open a new one
-            self.ui._attached_log_window = LoggingOutputWidget()
-            self._logger.sigLogUpdated.connect(self.ui._attached_log_window.on_log_updated)
-            self.ui.connections['_attached_log_window'] = {'_logger_sigLogUpdated': self._logger.sigLogUpdated.connect(self.ui._attached_log_window.on_log_updated),
-                                                           '_logger_sigLogUpdateFinished': self._logger.sigLogUpdateFinished.connect(self.ui._attached_log_window.on_log_update_finished),
-            }
-            self.ui._attached_log_window.on_log_updated(self.logger)
-            self.ui._attached_log_window.show()
-        else:
+
+        attached_log_window = self.ui._attached_log_window
+
+        try:
+            if is_external_window_opened:
+                if attached_log_window is None:
+                    attached_log_window = LoggingOutputWidget()
+                    self.ui._attached_log_window = attached_log_window
+                    self.ui.connections['_attached_log_window'] = {
+                        '_logger_sigLogUpdated': self._logger.sigLogUpdated.connect(attached_log_window.on_log_updated),
+                        '_logger_sigLogUpdateFinished': self._logger.sigLogUpdateFinished.connect(attached_log_window.on_log_update_finished),
+                    }
+                attached_log_window.on_log_updated(self.logger)
+                attached_log_window.show()
+                attached_log_window.raise_()
+            elif attached_log_window is not None:
+                if self.params.debug_print:
+                    print(f'hide.')
+                attached_log_window.hide()
+        except (AttributeError, RuntimeError) as e:
             if self.params.debug_print:
-                print(f'hide.')
-            self.ui._attached_log_window.hide()
+                print(f'WARN: toggle_log_window failed: {e}')
+            self.ui._attached_log_window = None
 
         self._format_button_toggle_log_window()
         
@@ -923,6 +958,8 @@ class Spike3DRasterBottomPlaybackControlBar(ComboBoxCtrlOwningMixin, QWidget):
             if event.type() == event.KeyPress:
                 # """Handle Enter key to finalize and lose focus."""
                 if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+                    # Commit the typed text to the spinbox value before finishing
+                    source.interpretText()
                     source.clearFocus()  # Finalize and lose focus
                     return True  # Mark event as handled
                 else: 
@@ -1024,7 +1061,8 @@ class SpikeRasterBottomFrameControlsMixin(LoggingBaseClassLoggerOwningMixin):
         
         """
         # Called the Implementor's update_window(...) function
-        print(f'SpikeRasterBottomFrameControlsMixin_on_window_update(new_start: {new_start}, new_end: {new_end}')
+        if getattr(self, 'enable_debug_print', False):
+            print(f'SpikeRasterBottomFrameControlsMixin_on_window_update(new_start: {new_start}, new_end: {new_end}')
         #TODO 2023-11-21 18:49: - [ ] Doesn't work :[
         # need to block signals:
         

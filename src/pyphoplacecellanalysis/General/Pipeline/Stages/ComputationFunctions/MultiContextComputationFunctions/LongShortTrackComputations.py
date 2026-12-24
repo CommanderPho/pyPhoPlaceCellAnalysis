@@ -238,9 +238,54 @@ class JonathanFiringRateAnalysisResult(HDFMixin, AttrsBasedClassHelperMixin):
 
 
     # HDFMixin Conformances ______________________________________________________________________________________________ #
-    
-    def to_hdf(self, file_path, key: str, **kwargs):
-        """ Saves the object to key in the hdf5 file specified by file_path"""
+
+    @classmethod
+    def _write_epoch_stats_df_avoiding_object_pickle(cls, df: pd.DataFrame, file_path, key_prefix: str, stackable_object_cols: Optional[List[str]] = None, drop_object_cols: Optional[List[str]] = None) -> None:
+        """ Write epoch-stats DataFrame without PyTables pickling object columns (PerformanceWarning / slow writes).
+
+        Stackable list/array columns (e.g. firing_rates, is_neuron_active) are written as native HDF5 datasets via h5py.
+        Ragged/reconstructable columns (e.g. active_aclus from is_neuron_active + aclu_to_idx) are dropped from the table.
+        Remaining scalar columns use format='table'.
+        """
+        stackable_object_cols = list(stackable_object_cols) if (stackable_object_cols is not None) else ['firing_rates', 'is_neuron_active']
+        drop_object_cols = list(drop_object_cols) if (drop_object_cols is not None) else ['active_aclus']
+        _df = df.copy()
+        stacked_arrays: Dict[str, np.ndarray] = {}
+        for col in stackable_object_cols:
+            if col in _df.columns:
+                stacked_arrays[col] = np.vstack(_df[col].to_numpy())
+                _df = _df.drop(columns=[col])
+        ## END for col in stackable_object_cols...
+
+        for col in drop_object_cols:
+            if col in _df.columns:
+                _df = _df.drop(columns=[col])
+        ## END for col in drop_object_cols...
+
+        ## Any leftover object cols would still force pickling — coerce to string for table write
+        leftover_object_cols = [c for c in _df.columns if pd.api.types.is_object_dtype(_df[c])]
+        for col in leftover_object_cols:
+            _df[col] = _df[col].astype(str)
+        ## END for col in leftover_object_cols...
+
+        _df.to_hdf(file_path, key=f'{key_prefix}/df', format='table', data_columns=True)
+        if len(stacked_arrays) > 0:
+            with h5py.File(file_path, 'a') as f:
+                for col, arr in stacked_arrays.items():
+                    dset_path = f'{key_prefix}/{col}'
+                    if dset_path in f:
+                        del f[dset_path]
+                    f.create_dataset(dset_path, data=arr)
+                ## END for col, arr in stacked_arrays.items()...
+            ## END with h5py.File(file_path, 'a')...
+
+
+
+    def to_hdf(self, file_path, key: str, disable_object_pickle_items: bool = False, **kwargs):
+        """ Saves the object to key in the hdf5 file specified by file_path
+        
+        disable_object_pickle_items: if True, stack object cols (firing_rates / is_neuron_active) as native HDF5 datasets and drop reconstructable active_aclus (avoids PyTables PerformanceWarning). Default False keeps legacy pickled object-column writes.
+        """
         # super().to_hdf(file_path, key=key, **kwargs)
         # Finish for the custom properties
         
@@ -259,13 +304,19 @@ class JonathanFiringRateAnalysisResult(HDFMixin, AttrsBasedClassHelperMixin):
         except BaseException:
             raise
 
-        self.rdf.rdf.to_hdf(file_path, key=f'{key}/rdf/df') # , format='table', data_columns=True Can't do 'table' format because `TypeError: Cannot serialize the column [firing_rates] because its data contents are not [string] but [mixed] object dtype`
+        if disable_object_pickle_items:
+            ## Avoid PerformanceWarning from pickling object cols (firing_rates / is_neuron_active / active_aclus)
+            self._write_epoch_stats_df_avoiding_object_pickle(self.rdf.rdf, file_path, key_prefix=f'{key}/rdf')
+        else:
+            self.rdf.rdf.to_hdf(file_path, key=f'{key}/rdf/df') # , format='table', data_columns=True Can't do 'table' format because `TypeError: Cannot serialize the column [firing_rates] because its data contents are not [string] but [mixed] object dtype`
         aclu_to_idx: Dict = self.rdf.aclu_to_idx
         aclu_to_idx_df: pd.DataFrame = pd.DataFrame({'aclu': list(aclu_to_idx.keys()), 'fragile_linear_idx': list(aclu_to_idx.values())})
         aclu_to_idx_df.to_hdf(file_path, key=f'{key}/rdf/aclu_to_idx_df', format='table', data_columns=True)
 
-        # irdf_group[f'{outputs_local_key}/df'] = self.irdf.irdf
-        self.irdf.irdf.to_hdf(file_path, key=f'{key}/irdf/df') # , format='table', data_columns=True Can't do 'table' format because `TypeError: Cannot serialize the column [firing_rates] because its data contents are not [string] but [mixed] object dtype`
+        if disable_object_pickle_items:
+            self._write_epoch_stats_df_avoiding_object_pickle(self.irdf.irdf, file_path, key_prefix=f'{key}/irdf')
+        else:
+            self.irdf.irdf.to_hdf(file_path, key=f'{key}/irdf/df') # , format='table', data_columns=True Can't do 'table' format because `TypeError: Cannot serialize the column [firing_rates] because its data contents are not [string] but [mixed] object dtype`
         aclu_to_idx: Dict = self.irdf.aclu_to_idx
         aclu_to_idx_df: pd.DataFrame = pd.DataFrame({'aclu': list(aclu_to_idx.keys()), 'fragile_linear_idx': list(aclu_to_idx.values())})
         aclu_to_idx_df.to_hdf(file_path, key=f'{key}/irdf/aclu_to_idx_df', format='table', data_columns=True)
@@ -459,7 +510,7 @@ class JonathanFiringRateAnalysisResult(HDFMixin, AttrsBasedClassHelperMixin):
         neuron_replay_stats_df.loc[np.isin(neuron_replay_stats_df['aclu'].to_numpy(), a_filtered_flat_peaks_df['aclu'].to_numpy()), a_modified_columns] = a_filtered_flat_peaks_df[additive_df_column_names].to_numpy()
 
         all_modified_columns.extend(a_modified_columns)
-        self.neuron_replay_stats_df = neuron_replay_stats_df
+        self.neuron_replay_stats_df = neuron_replay_stats_df # Re-assign the result to `self.neuron_replay_stats_df`
         print(f'all_modified_columns: {all_modified_columns}') # all_modified_columns: ['maze1_odd_pf2D_peak_x', 'maze1_odd_pf2D_peak_y', 'maze1_even_pf2D_peak_x', 'maze1_even_pf2D_peak_y', 'maze2_odd_pf2D_peak_x', 'maze2_odd_pf2D_peak_y', 'maze2_even_pf2D_peak_x', 'maze2_even_pf2D_peak_y']
         return self.neuron_replay_stats_df, all_modified_columns
          
@@ -490,9 +541,10 @@ class LeaveOneOutDecodingAnalysis(ComputedResult):
 @custom_define(slots=False, kw_only=True) # NOTE: kw_only=True prevents errors from only assigning some of the attributes with a specific field
 class ExpectedVsObservedResult(ComputedResult):
     """ Allows initialization from 
+    from neuropy.utils.mixins.indexing_helpers import get_dict_subset
     curr_long_short_post_decoding = curr_active_pipeline.global_computation_results.computed_data['long_short_post_decoding']
     expected_v_observed_result = curr_long_short_post_decoding.expected_v_observed_result
-    expected_v_observed_result_obj = ExpectedVsObservedResult(**expected_v_observed_result.to_dict())
+    expected_v_observed_result_obj = ExpectedVsObservedResult(**get_dict_subset(expected_v_observed_result.to_dict(), subset_excludelist=['_VersionedResultMixin_version']))
     expected_v_observed_result_obj
     """
     _VersionedResultMixin_version: str = "2024.01.10_0" # to be updated in your IMPLEMENTOR to indicate its version
@@ -707,8 +759,15 @@ class LongShortPipelineTests:
             short_epoch_name = override_short_epoch_name
         long_results, short_results, global_results = [self.curr_active_pipeline.computation_results[an_epoch_name]['computed_data'] for an_epoch_name in [long_epoch_name, short_epoch_name, global_epoch_name]]
         assert np.all(long_results.pf1D_Decoder.xbin == short_results.pf1D_Decoder.xbin), f"long_results.pf1D_Decoder.xbin: {len(long_results.pf1D_Decoder.xbin)}, short_results.pf1D_Decoder.xbin: {len(short_results.pf1D_Decoder.xbin)}"
-        assert np.all(long_results.pf2D_Decoder.xbin == short_results.pf2D_Decoder.xbin), f"long_results.pf2D_Decoder.xbin: {len(long_results.pf2D_Decoder.xbin)}, short_results.pf2D_Decoder.xbin: {len(short_results.pf2D_Decoder.xbin)}"
-        assert np.all(long_results.pf2D_Decoder.ybin == short_results.pf2D_Decoder.ybin), f"long_results.pf2D_Decoder.ybin: {len(long_results.pf2D_Decoder.ybin)}, short_results.pf2D_Decoder.ybin: {len(short_results.pf2D_Decoder.ybin)}"
+        if (long_results.pf2D_Decoder is not None) and (short_results.pf2D_Decoder is not None):
+            assert np.all(long_results.pf2D_Decoder.xbin == short_results.pf2D_Decoder.xbin), f"long_results.pf2D_Decoder.xbin: {len(long_results.pf2D_Decoder.xbin)}, short_results.pf2D_Decoder.xbin: {len(short_results.pf2D_Decoder.xbin)}"
+            assert np.all(long_results.pf2D_Decoder.ybin == short_results.pf2D_Decoder.ybin), f"long_results.pf2D_Decoder.ybin: {len(long_results.pf2D_Decoder.ybin)}, short_results.pf2D_Decoder.ybin: {len(short_results.pf2D_Decoder.ybin)}"
+        else:
+            if (long_results.pf2D_Decoder is None):
+                print(f'WARN: LongShortPipelineTests.validate_decoders(long_epoch_name: "{long_epoch_name}", short_epoch_name: "{short_epoch_name}"): long_results.pf2D_Decoder is None! (no 2D Decoder!). Continuing.')
+            if (short_results.pf2D_Decoder is None):
+                print(f'WARN: LongShortPipelineTests.validate_decoders(long_epoch_name: "{long_epoch_name}", short_epoch_name: "{short_epoch_name}"): short_results.pf2D_Decoder is None! (no 2D Decoder!). Continuing.')
+
 
     def validate(self, override_long_epoch_name:Optional[str]=None, override_short_epoch_name:Optional[str]=None) -> bool:
         long_epoch_name, short_epoch_name, global_epoch_name = self.curr_active_pipeline.find_LongShortGlobal_epoch_names()
@@ -959,14 +1018,10 @@ class LongShortTrackComputations(AllFunctionEnumeratingMixin, metaclass=Computat
         if include_includelist is None:
             include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
 
-        # Epoch dataframe stuff:
-        long_epoch_name = include_includelist[0] # 'maze1_PYR'
-        short_epoch_name = include_includelist[1] # 'maze2_PYR'
-        if len(include_includelist) > 2:
-            global_epoch_name = include_includelist[-1] # 'maze_PYR'
-        else:
+        # For kdiba: Primary/Secondary == Long/Short (maze1_any / maze2_any), not maze1_odd / maze2_odd.
+        long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.safe_resolve_PrimarySecondaryGlobal_epoch_names(include_includelist)
+        if (global_epoch_name == '') or (global_epoch_name is None):
             print(f'WARNING: no global_epoch detected.')
-            global_epoch_name = '' # None
 
         if debug_print:
             print(f'include_includelist: {include_includelist}\nlong_epoch_name: {long_epoch_name}, short_epoch_name: {short_epoch_name}, global_epoch_name: {global_epoch_name}')
@@ -2626,9 +2681,13 @@ def compute_measured_vs_expected_firing_rates(active_pos_df, active_filter_epoch
             curr_total_spike_counts_per_window = np.sum(a_decoder_result.spkcount[decoded_epoch_idx], axis=0) # left_out_decoder_result.spkcount[i].shape # (69, 222) - (nCells, nTimeWindowCenters)
             curr_is_time_bin_non_firing = (curr_total_spike_counts_per_window == 0) # this would mean that no cells fired in this time bin
             curr_most_likely_position_indicies = a_decoder_result.most_likely_position_indicies_list[decoded_epoch_idx] # (n_epoch_time_bins, ) one position for each time bin in the replay
+            _pos_idxs = np.asarray(np.squeeze(curr_most_likely_position_indicies)).astype(int).reshape(-1)
+            _invalid_pos = (_pos_idxs < 0)
+            _safe_pos = np.where(_invalid_pos, 0, _pos_idxs)
             
             # From the firing map of the placefields for this neuron (`decoder_1D.F.T[left_out_neuron_IDX]`) get the value for each position bin index in the epoch
-            curr_epoch_expected_fr = np.squeeze(a_decoder_1D.F.T[left_out_neuron_IDX][curr_most_likely_position_indicies])
+            curr_epoch_expected_fr = np.atleast_1d(np.asarray(np.squeeze(a_decoder_1D.F.T[left_out_neuron_IDX][_safe_pos]), dtype=float))
+            curr_epoch_expected_fr[_invalid_pos] = np.nan ## sentinel -1 → NaN (do not wrap to F[-1])
             # expected_num_spikes = curr_epoch_expected_fr * decoder_result.decoding_time_bin_size
 
             # Eqn 1:
@@ -2679,7 +2738,15 @@ def simpler_compute_measured_vs_expected_firing_rates(active_pos_df, active_filt
     num_neurons = a_decoder_1D.num_neurons
     num_epochs = a_decoder_result.num_filter_epochs
     
-    all_cells_decoded_expected_firing_rates_list: List[np.ndarray] = [a_decoder_1D.F[np.squeeze(curr_most_likely_position_indicies),:] for curr_most_likely_position_indicies in a_decoder_result.most_likely_position_indicies_list]
+    all_cells_decoded_expected_firing_rates_list: List[np.ndarray] = []
+    for curr_most_likely_position_indicies in a_decoder_result.most_likely_position_indicies_list:
+        _pos_idxs = np.asarray(np.squeeze(curr_most_likely_position_indicies)).astype(int).reshape(-1)
+        _invalid_pos = (_pos_idxs < 0)
+        _safe_pos = np.where(_invalid_pos, 0, _pos_idxs)
+        _expected_fr = np.asarray(a_decoder_1D.F[_safe_pos, :], dtype=float)
+        _expected_fr[_invalid_pos, :] = np.nan ## sentinel -1 → NaN (do not wrap to F[-1])
+        all_cells_decoded_expected_firing_rates_list.append(_expected_fr)
+    ## END for curr_most_likely_position_indicies in a_decoder_result.most_likely_position_indicies_list...
     assert len(all_cells_decoded_expected_firing_rates_list) == a_decoder_result.num_filter_epochs # one for each epoch
 
     num_timebins_in_epoch: NDArray[Shape["Num_epochs"], Int] = np.array([np.shape(epoch_values)[0] for epoch_values in all_cells_decoded_expected_firing_rates_list])
@@ -3135,6 +3202,22 @@ class InstantaneousSpikeRateGroupsComputation(PickleSerializableMixin, HDF_Seria
 
     ## New
     all_incl_endPlatforms_InstSpikeRateTrends_df: Optional[pd.DataFrame] = non_serialized_field(repr=False, default=None, is_computable=False) # converter=attrs.converters.default_if_none("")
+
+
+    @classmethod
+    def build_recomputed_inst_fr_comps_filename(cls, full_custom_suffix: str, instantaneous_time_bin_size_seconds: float, extension: str, date_str: Optional[str] = None) -> str:
+        """ `{YYYY-MM-DD}{full_suffix}_recomputed_inst_fr_comps_{instantaneous_time_bin_size}{extension}` """
+        from pyphocorehelpers.print_helpers import get_now_day_str
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.SequenceBasedComputations import DecodedEpochScoreShuffle
+
+        if date_str is None:
+            date_str = get_now_day_str()
+        suffix: Optional[str] = DecodedEpochScoreShuffle.normalize_custom_suffix(full_custom_suffix)
+        if suffix is None:
+            raise ValueError('full_custom_suffix is empty; refusing to write unsuffixed recomputed_inst_fr_comps file')
+        if not extension.startswith('.'):
+            extension = f'.{extension}'
+        return f'{date_str}{suffix}_recomputed_inst_fr_comps_{instantaneous_time_bin_size_seconds}{extension}'
 
 
     @classmethod
@@ -3761,7 +3844,7 @@ class InstantaneousSpikeRateGroupsComputation(PickleSerializableMixin, HDF_Seria
             return cls(instantaneous_time_bin_size_seconds=0.01)
 
         # Handle column name synonyms
-        df = TimeColumnAliasesProtocol.renaming_synonym_columns_if_needed(df, required_columns_synonym_dict={"cell_type":{'neuron_type',}})
+        df = TimeColumnAliasesProtocol.renaming_synonym_columns_if_needed(df, required_columns_synonym_dict={"cell_type":['neuron_type',]})
 
         # Extract scalar session-level metadata
         instantaneous_time_bin_size_seconds = df['instantaneous_time_bin_size_seconds'].iloc[0]

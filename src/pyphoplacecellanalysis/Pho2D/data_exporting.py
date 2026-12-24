@@ -3,6 +3,7 @@ from __future__ import annotations # prevents having to specify types for typehi
 from typing import TYPE_CHECKING
 from copy import deepcopy
 from pathlib import Path
+import re
 from typing import Dict, List, Tuple, Optional, Callable, Union, Any
 from typing_extensions import TypeAlias
 import nptyping as ND
@@ -121,7 +122,15 @@ class HeatmapExportConfig:
         # (not (self.export_kind.value == HeatmapExportKind.RAW_RGBA.value)) 
         if (self.colormap is None):
             assert (self.export_kind.value != HeatmapExportKind.COLORMAPPED.value), f"colormap should not be specified when export_grayscale=True"
-            
+
+
+    def get_posterior_image(self) -> Image.Image:
+        """Return in-memory PIL image, or load from `posterior_saved_path` when image was not retained (memory-safe export)."""
+        if self.posterior_saved_image is not None:
+            return self.posterior_saved_image
+        assert self.posterior_saved_path is not None, f"HeatmapExportConfig has neither posterior_saved_image nor posterior_saved_path"
+        return Image.open(self.posterior_saved_path).convert('RGBA')
+
 
     @classmethod
     def init_for_export_kind(cls, export_kind: HeatmapExportKind, **kwargs):
@@ -166,6 +175,12 @@ class HeatmapExportConfig:
         return asdict(deepcopy(self), recurse=False, filter=filter_fn)
 
 
+    def to_save_kwargs(self) -> Dict:
+        """Export kwargs for save_posterior_as_image without deepcopying raw_RGBA_only_parameters / spikes_df (share the already-isolated template by reference)."""
+        filter_fn = lambda attr, value: attr.name not in ["export_folder", "posterior_saved_image", "posterior_saved_path", "posterior_epoch_info"]
+        return asdict(self, recurse=False, filter=filter_fn)
+
+
 @metadata_attributes(short_name=None, tags=['export', 'helper', 'static'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-09-11 07:35', related_items=[])
 class PosteriorExporting:
     """ 2024-01-23 - Writes the posteriors out to file 
@@ -190,7 +205,7 @@ class PosteriorExporting:
 			'custom_suffix': lambda k, v: f"{v}", # just include the name
 			'display_fn_name': lambda k, v: f"{v}", # just include the name
 		}
-		out_contexts, _flat_all_HDF5_out_paths = PosteriorExporting.perform_save_all_decoded_posteriors_to_HDF5(decoder_laps_filter_epochs_decoder_result_dict=None,
+		out_contexts, _flat_all_HDF5_out_paths = PosteriorExporting.perform_save_all_decoded_posteriors_to_HDF5(decoder_laps_filter_epochs_decoder_result_dict=deepcopy(directional_decoders_epochs_decode_result.decoder_laps_filter_epochs_decoder_result_dict),
 																					decoder_ripple_filter_epochs_decoder_result_dict=deepcopy(directional_decoders_epochs_decode_result.decoder_ripple_filter_epochs_decoder_result_dict),
 																					_save_context=_parent_save_context.get_raw_identifying_context(), save_path=save_path, should_overwrite_extant_file=(not allow_append_to_session_h5_file))
 
@@ -551,7 +566,10 @@ class PosteriorExporting:
         from pyphocorehelpers.plotting.media_output_helpers import ImagePostRenderFunctionSets
         from neuropy.core.epoch import ensure_dataframe
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionIdentityDataframeAccessor
+        from copy import copy
         
+        progress_print: bool = bool(kwargs.pop('progress_print', False))
+
         if not isinstance(posterior_out_folder, Path):
             posterior_out_folder = Path(posterior_out_folder).resolve()
 
@@ -580,23 +598,20 @@ class PosteriorExporting:
             assert post_render_image_functions_builder_fn is not None
             post_render_image_functions_dict_list: List[Dict[str, Callable]] = post_render_image_functions_builder_fn(a_decoder_decoded_epochs_result=a_decoder_decoded_epochs_result)
             export_formats_post_render_image_functions_builder_fn_dict[export_format_name] = post_render_image_functions_dict_list
-
-        # END for export_format_n...
+        ## END for export_format_name, export_format_config in custom_export_formats.items()...
             
 
         num_filter_epochs: int = a_decoder_decoded_epochs_result.num_filter_epochs
-        # active_filter_epochs: pd.DataFrame = ensure_dataframe(a_decoder_decoded_epochs_result.active_filter_epochs)
-        
-        # assert Assert.require_columns(active_filter_epochs, required_columns=['maze_id'])
-        # is_epoch_pre_post_delta = active_filter_epochs['maze_id'].to_numpy()
-        
-        # Build post-image-generation callback functions _____________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+        progress_every: int = 1 if (num_filter_epochs <= 50) else max(1, num_filter_epochs // 20)
         
         epoch_id_identifier_str: str = 'p_x_given_n'
         
         _save_out_paths = []
         _save_out_format_results: Dict[str, List] = {}
         for i in np.arange(num_filter_epochs):
+            if progress_print and ((i == 0) or (i == (num_filter_epochs - 1)) or (((i + 1) % progress_every) == 0)):
+                print(f'\t[PosteriorExport] epoch {i+1}/{num_filter_epochs} folder="{posterior_out_folder.name}"...', flush=True)
+
             active_captured_single_epoch_result: SingleEpochDecodedResult = a_decoder_decoded_epochs_result.get_result_for_epoch(active_epoch_idx=i)
 
             # Prepare a multi-line, sideways label _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #                                      
@@ -614,8 +629,6 @@ class PosteriorExporting:
                 ## get the post-render functions
                 curr_post_render_image_functions_dict = export_formats_post_render_image_functions_builder_fn_dict[export_format_name][i]
                 
-                ## mode to use
-                # active_epoch_data_IDX: int = self.epoch_data_index
                 curr_epoch_info_dict = active_captured_single_epoch_result.epoch_info_tuple._asdict()
                 active_epoch_id: int = curr_epoch_info_dict.get('label', None)
                 if active_epoch_id is not None:
@@ -625,28 +638,31 @@ class PosteriorExporting:
                     complete_epoch_identifier_str = f"{epoch_id_identifier_str}"
 
                 assert complete_epoch_identifier_str is not None
-                _an_active_export_format_config: Dict = (kwargs|export_format_config.to_dict())
+                # Share already-isolated raw_RGBA_only_parameters / spikes_df by reference (no per-epoch deepcopy)
+                _an_active_export_format_config: Dict = (kwargs | export_format_config.to_save_kwargs())
                 _posterior_image, posterior_save_path = active_captured_single_epoch_result.save_posterior_as_image(parent_array_as_image_output_folder=export_format_config.export_folder, complete_epoch_identifier_str=complete_epoch_identifier_str, **_an_active_export_format_config, post_render_image_functions=curr_post_render_image_functions_dict)
-            
-                _output_export_format_config: HeatmapExportConfig = deepcopy(export_format_config)
+                
+                # Shallow copy format metadata; keep path only (do not retain PIL — frees peak memory for high-PBE sessions)
+                _output_export_format_config: HeatmapExportConfig = copy(export_format_config)
                 _output_export_format_config.posterior_saved_path = posterior_save_path
-                _output_export_format_config.posterior_saved_image = _posterior_image
+                _output_export_format_config.posterior_saved_image = None
                 _output_export_format_config.posterior_epoch_info = dict(
-                    active_captured_single_epoch_result=deepcopy(active_captured_single_epoch_result),
-                    epoch_info_dict=deepcopy(curr_epoch_info_dict),
-                    epoch_id_identifier_str=deepcopy(epoch_id_identifier_str),
+                    epoch_info_dict=curr_epoch_info_dict,
+                    epoch_id_identifier_str=epoch_id_identifier_str,
                     active_epoch_id=active_epoch_id,
-                    complete_epoch_identifier_str=deepcopy(complete_epoch_identifier_str),
-                    curr_post_render_image_functions_dict=deepcopy(curr_post_render_image_functions_dict),
-                    raw_RGBA_only_parameters = deepcopy(_an_active_export_format_config.get('raw_RGBA_only_parameters', {})),
-                    active_save_posterior_as_image_export_format_kwargs = deepcopy(_an_active_export_format_config), ## all, might not work
+                    complete_epoch_identifier_str=complete_epoch_identifier_str,
+                    epoch_data_index=getattr(active_captured_single_epoch_result, 'epoch_data_index', int(i)),
                 )
+                try:
+                    _posterior_image.close()
+                except Exception:
+                    pass
+                del _posterior_image
                 _save_out_paths.append(posterior_save_path)
-                # _save_out_format_results[export_format_name].append(export_format_config) # save out the modified v
-                _save_out_format_results[export_format_name].append(_output_export_format_config) # save out the modified v
-            # END for export_format_n...
+                _save_out_format_results[export_format_name].append(_output_export_format_config)
+            ## END for export_format_name, export_format_config in custom_export_formats.items()...
                    
-        # END for i in np.arange(num_filter_epochs)
+        ## END for i in np.arange(num_filter_epochs)...
         
         return (posterior_out_folder, _save_out_format_results, ), _save_out_paths
 
@@ -655,7 +671,7 @@ class PosteriorExporting:
     @function_attributes(short_name=None, tags=['private', 'helper'], input_requires=[], output_provides=[], uses=[], used_by=['._subfn_perform_export_single_epochs'], creation_date='2025-05-14 11:00', related_items=[])
     @classmethod
     def _subfn_build_combined_output_images(cls, single_known_epoch_type_dict: Dict[DecoderName, Dict[str, List[HeatmapExportConfig]]], specific_epochs_posterior_out_folder: Path, known_epoch_type_name: str = 'laps', custom_export_format_series_name: str = 'color', joined_export_folder_name: str = 'combined', combined_img_padding=4, combined_img_separator_color=None,
-                                            stack_orientations: List[ImageStackOrientation] = [ImageStackOrientation.GRID]):
+                                            stack_orientations: List[ImageStackOrientation] = [ImageStackOrientation.VERTICAL]):
         """ exports combined images stiched across the seperate decoder's images
         
         """
@@ -667,41 +683,48 @@ class PosteriorExporting:
         _output_combined_dir = specific_epochs_posterior_out_folder.joinpath(joined_export_folder_name, custom_export_format_series_name).resolve()
         _output_combined_dir.mkdir(parents=True, exist_ok=True)
 
-        # Stich acrossed decoders
-        out_all_decoders_epochs_list = []
-        # _single_epoch_single_series_single_export_type_row = []
+        # Per-decoder list of HeatmapExportConfig (paths only; load PIL per epoch to bound memory)
+        decoder_configs_lists: List[List[HeatmapExportConfig]] = []
         for decoder_name, a_single_export_format_export_result_dict in single_known_epoch_type_dict.items():
-            # one for each epoch
             an_epochs_export_result_list: List[HeatmapExportConfig] = a_single_export_format_export_result_dict[custom_export_format_series_name]
-            out_all_decoders_epochs_list.append([v.posterior_saved_image for v in an_epochs_export_result_list])
+            decoder_configs_lists.append(an_epochs_export_result_list)
+        ## END for decoder_name, a_single_export_format_export_result_dict in single_known_epoch_type_dict.items()...
             
-        num_exported_epochs: int = len(out_all_decoders_epochs_list[0])
-        print(f'num_exported_epochs: {num_exported_epochs}')
-        # INPUT: out_all_decoders_epochs_list
+        num_exported_epochs: int = len(decoder_configs_lists[0])
+        print(f'num_exported_epochs: {num_exported_epochs}', flush=True)
 
-        assert len(out_all_decoders_epochs_list) == 4, f"expected the out_all_decoders_epochs_list to be of length 4, with one entry per each decoder_name, but len(out_all_decoders_epochs_list): {len(out_all_decoders_epochs_list)}. out_all_decoders_epochs_list: {out_all_decoders_epochs_list}"
-        _single_epoch_single_series_single_export_type_rows_list = []
+        assert len(decoder_configs_lists) == 4, f"expected the decoder_configs_lists to be of length 4, with one entry per each decoder_name, but len(decoder_configs_lists): {len(decoder_configs_lists)}"
         _output_combined_image_save_dirs = []
         for i in np.arange(num_exported_epochs):
-            ## for a single epoch:
-            
-            # _single_epoch_combined_img = horizontal_image_stack(_single_epoch_row, padding=combined_img_padding, separator_color=combined_img_separator_color)
-            # _single_epoch_combined_img = vertical_image_stack(_single_epoch_row, padding=combined_img_padding, separator_color=combined_img_separator_color)
+            ## for a single epoch — load 4 decoder images from path (or retained PIL), stitch, save, then close:
+            epoch_imgs = [decoder_configs_lists[d][i].get_posterior_image() for d in range(4)]
             
             for an_orientation in stack_orientations:
                 if an_orientation.is_grid:
-                    _single_epoch_row = [[out_all_decoders_epochs_list[0][i], out_all_decoders_epochs_list[1][i]], [out_all_decoders_epochs_list[2][i], out_all_decoders_epochs_list[3][i]]] # 2 x 2
+                    _single_epoch_row = [[epoch_imgs[0], epoch_imgs[1]], [epoch_imgs[2], epoch_imgs[3]]] # 2 x 2
                 else:
-                    _single_epoch_row = [out_all_decoders_epochs_list[0][i], out_all_decoders_epochs_list[1][i], out_all_decoders_epochs_list[2][i], out_all_decoders_epochs_list[3][i]] # 4 x 1
+                    _single_epoch_row = [epoch_imgs[0], epoch_imgs[1], epoch_imgs[2], epoch_imgs[3]] # 4 x 1
                     
                 _single_epoch_combined_img = an_orientation.stack_images(_single_epoch_row, padding=combined_img_padding, separator_color=combined_img_separator_color)    
-                _single_epoch_single_series_single_export_type_rows_list.append(_single_epoch_combined_img)
                 ## Save the image:
                 _img_path = _output_combined_dir.joinpath(f'merged{an_orientation.shortname}_{known_epoch_type_name}[{i}].png').resolve() # 'mergedV_laps[0].png'
                 _single_epoch_combined_img.save(_img_path)
                 _output_combined_image_save_dirs.append(_img_path)
+                try:
+                    _single_epoch_combined_img.close()
+                except Exception:
+                    pass
+            ## END for an_orientation in stack_orientations...
 
-        ## OUTPUTS: _output_combined_dir, out_all_decoders_epochs_list, _single_epoch_single_series_single_export_type_rows_list, _output_combined_image_save_dirs
+            for _im in epoch_imgs:
+                try:
+                    _im.close()
+                except Exception:
+                    pass
+            ## END for _im in epoch_imgs...
+        ## END for i in np.arange(num_exported_epochs)...
+
+        ## OUTPUTS: _output_combined_dir, decoder_configs_lists, _output_combined_image_save_dirs
         return _output_combined_dir, _output_combined_image_save_dirs
 
 
@@ -717,7 +740,7 @@ class PosteriorExporting:
 
         specific_epochs_posterior_out_folder = a_parent_output_folder.joinpath(epochs_name).resolve() # 'K:/scratch/collected_outputs/figures/_temp_individual_posteriors/2024-09-30/gor01_one_2006-6-09_1-22-43/ripple/'
         specific_epochs_posterior_out_folder.mkdir(parents=True, exist_ok=True)
-
+        ## Exports each 1D decoder separately:
         for a_decoder_name, a_decoder_decoded_epochs_result in _active_filter_epochs_decoder_result_dict.items():
             # _save_context: IdentifyingContext = curr_active_pipeline.build_display_context_for_session('save_decoded_posteriors_to_HDF5', decoder_name=a_decoder_name, epochs_name=epochs_name)
             # _specific_save_context = deepcopy(a_save_context).overwriting_context(decoder_name=a_decoder_name, epochs_name=epochs_name)
@@ -725,7 +748,7 @@ class PosteriorExporting:
             posterior_out_folder.mkdir(parents=True, exist_ok=True)
             # print(f'a_decoder_name: {a_decoder_name}, _specific_save_context: {_specific_save_context}, posterior_out_folder: {posterior_out_folder}')
             (an_out_posterior_out_folder, a_custom_export_format_results), an_out_flat_save_out_paths = cls.export_decoded_posteriors_as_images(a_decoder_decoded_epochs_result=a_decoder_decoded_epochs_result, posterior_out_folder=posterior_out_folder,
-                                                                                                                                                    desired_height=desired_height, custom_export_formats=custom_export_formats, **kwargs) #TODO 2025-05-14 08:55: - [ ] BUG?!? Is it possible to plot the overlaid color image when iterating through the decoders 1-by-1? Don't I need all 4 at once?
+                                                                                                                                                    desired_height=desired_height, custom_export_formats=custom_export_formats, **kwargs) #TODO 2025-05-14 08:55: - [X] BUG?!? Is it possible to plot the overlaid color image when iterating through the decoders 1-by-1? Don't I need all 4 at once? RESOLVED: no, this is the single context export which creates images in the 'long_LR', 'long_RL', etc folders that are used after the loop to build the concatenated images
             
             out_paths[a_decoder_name] = an_out_posterior_out_folder
             out_custom_export_formats_results_dict[a_decoder_name] = a_custom_export_format_results
@@ -759,7 +782,7 @@ class PosteriorExporting:
     @classmethod
     @function_attributes(short_name=None, tags=['MAIN', 'export', 'images', 'ESSENTIAL'], input_requires=[], output_provides=[], uses=['._subfn_perform_export_single_epochs'], used_by=['_display_directional_merged_pf_decoded_stacked_epoch_slices'], creation_date='2024-08-28 08:36', related_items=[])
     def perform_export_all_decoded_posteriors_as_images(cls, decoder_laps_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], decoder_ripple_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult],
-                                                         _save_context: IdentifyingContext, parent_output_folder: Path, custom_export_formats: Optional[Dict[str, HeatmapExportConfig]]=None, desired_height=None, combined_img_padding=4, combined_img_separator_color=None):
+                                                         _save_context: IdentifyingContext, parent_output_folder: Path, custom_export_formats: Optional[Dict[str, HeatmapExportConfig]]=None, desired_height=None, combined_img_padding=4, combined_img_separator_color=None, **kwargs):
         """ Exports the decoded epoch position posteriors as raw images, also includes functionality to export merged/combined images.
         
         Usage:
@@ -772,7 +795,7 @@ class PosteriorExporting:
         # BEGIN FUNCTION BODY ________________________________________________________________________________________________ #
         assert parent_output_folder.exists(), f"parent_output_folder: {parent_output_folder} does not exist"
         
-        _common_kwargs = dict(desired_height=desired_height, combined_img_padding=combined_img_padding, combined_img_separator_color=combined_img_separator_color)
+        _common_kwargs = dict(desired_height=desired_height, combined_img_padding=combined_img_padding, combined_img_separator_color=combined_img_separator_color, **kwargs)
 
         out_paths_dict = {'laps': None, 'ripple': None}
         out_custom_formats_results_dict = {'laps': None, 'ripple': None}
@@ -862,14 +885,43 @@ class PosteriorExporting:
                 if not _curr_key.startswith('/'):
                     _curr_key = "/" + _curr_key
                 # active_captured_single_epoch_result.to_hdf(save_path, key=_curr_key, debug_print=True, enable_hdf_testing_mode=True)
-                active_captured_single_epoch_result.to_hdf(f, key=_curr_key, debug_print=debug_print, enable_hdf_testing_mode=False, required_zero_padding=num_required_zero_padding)
+                active_captured_single_epoch_result.to_hdf(f, key=_curr_key, debug_print=debug_print, enable_hdf_testing_mode=False, required_zero_padding=num_required_zero_padding, save_full_object=True)
         
         return save_path
     
 
     @classmethod
+    def write_shared_xbin_and_pos_df_to_posterior_h5(cls, save_path: Path, xbin: Optional[NDArray] = None, pos_df: Optional[pd.DataFrame] = None) -> None:
+        """ Append session-shared `/xbin` (HDF5 dataset) and `/pos_df` (pandas table) onto an existing posteriors export file. """
+        import h5py
+        if not isinstance(save_path, Path):
+            save_path = Path(save_path).resolve()
+        assert save_path.exists(), f'save_path: "{save_path}" must exist before writing shared xbin/pos_df'
+        if xbin is not None:
+            with h5py.File(save_path, 'a') as f:
+                if 'xbin' in f:
+                    del f['xbin']
+                f.create_dataset('xbin', data=np.asarray(xbin))
+            ## END with h5py.File(save_path, 'a')...
+            print(f'\t wrote shared /xbin ({np.shape(np.asarray(xbin))}) to "{save_path}"')
+        ## END if xbin is not None...
+        if pos_df is not None:
+            _pos_df = deepcopy(pos_df)
+            leftover_object_cols = [c for c in _pos_df.columns if pd.api.types.is_object_dtype(_pos_df[c])]
+            for col in leftover_object_cols:
+                _pos_df[col] = _pos_df[col].astype(str)
+            ## END for col in leftover_object_cols...
+            _pos_df.to_hdf(save_path, key='/pos_df', format='table', data_columns=True)
+            print(f'\t wrote shared /pos_df (shape={_pos_df.shape}) to "{save_path}"')
+        ## END if pos_df is not None...
+
+
+
+    @classmethod
     @function_attributes(short_name=None, tags=['MAIN', 'save', 'export', 'HDF5', 'h5'], input_requires=[], output_provides=[], uses=['save_decoded_posteriors_to_HDF5'], used_by=[], creation_date='2024-08-28 08:36', related_items=['LoadedPosteriorContainer.load_batch_hdf5_exports'])
-    def perform_save_all_decoded_posteriors_to_HDF5(cls, decoder_laps_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], decoder_ripple_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], _save_context: IdentifyingContext, save_path: Path, should_overwrite_extant_file:bool=True):
+    def perform_save_all_decoded_posteriors_to_HDF5(cls, decoder_laps_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], decoder_ripple_filter_epochs_decoder_result_dict: Dict[types.DecoderName, DecodedFilterEpochsResult], _save_context: IdentifyingContext, save_path: Path, should_overwrite_extant_file:bool=True,
+                                                     pseudo2D_laps_filter_epochs_decoder_result: Optional[DecodedFilterEpochsResult] = None, pseudo2D_ripple_filter_epochs_decoder_result: Optional[DecodedFilterEpochsResult] = None, pseudo2D_decoder_key: str = 'pseudo2D',
+                                                     xbin: Optional[NDArray] = None, pos_df: Optional[pd.DataFrame] = None):
         """
         
         Usage:
@@ -881,9 +933,30 @@ class PosteriorExporting:
 
         History:
             Refactored from `ComputerVisionComputations` on 2024-09-30
+            2026-11-18: optional `pseudo2D_*` kwargs inject true merged Pseudo2D under `pseudo2D_decoder_key` alongside the 1D decoders
+            2026-11-24: optional `xbin` / `pos_df` written once at file root as `/xbin` and `/pos_df`
         """
         _flat_all_out_paths = []
-        
+
+        def _subfn_inject_pseudo2D(active_dict: Optional[Dict[types.DecoderName, DecodedFilterEpochsResult]], pseudo2D_result: Optional[DecodedFilterEpochsResult], epochs_name: str) -> Optional[Dict[types.DecoderName, DecodedFilterEpochsResult]]:
+            """Insert true Pseudo2D into a decoder-result dict under `pseudo2D_decoder_key` when provided."""
+            if active_dict is None:
+                if pseudo2D_result is None:
+                    return None
+                active_dict = {}
+            ## END if active_dict is None...
+            if pseudo2D_result is None:
+                return active_dict
+            ## END if pseudo2D_result is None...
+            if pseudo2D_decoder_key in active_dict:
+                print(f'WARN: perform_save_all_decoded_posteriors_to_HDF5: key "{pseudo2D_decoder_key}" already present in {epochs_name} dict; skipping Pseudo2D inject.')
+                return active_dict
+            ## END if pseudo2D_decoder_key in active_dict...
+            active_dict[pseudo2D_decoder_key] = pseudo2D_result
+            print(f'\t injected Pseudo2D under decoder key "{pseudo2D_decoder_key}" for epochs_name="{epochs_name}"')
+            return active_dict
+
+
         def _subfn_perform_save_single_epochs(_active_filter_epochs_decoder_result_dict, a_save_context: IdentifyingContext, epochs_name: str, save_path: Path) -> Dict[types.DecoderName, IdentifyingContext]:
             """ saves a single set of named epochs, like 'laps' or 'ripple' 
             Captures/Updates: _flat_all_out_paths,
@@ -900,23 +973,34 @@ class PosteriorExporting:
                 else:
                     print(f'\tsave_path exists, so allow_append = True')
                     allow_append = True
+                ## END if not save_path.exists()...
                 an_out_path = cls.save_decoded_posteriors_to_HDF5(a_decoder_decoded_epochs_result=a_decoder_decoded_epochs_result, out_context=_specific_save_context, save_path=save_path, allow_append=allow_append)
                 _sub_out_contexts[a_decoder_name] = _specific_save_context
                 _flat_all_out_paths.append(an_out_path)
-                
+            ## END for a_decoder_name, a_decoder_decoded_epochs_result in _active_filter_epochs_decoder_result_dict.items()...
+
             return _sub_out_contexts
 
+
+        decoder_laps_filter_epochs_decoder_result_dict = _subfn_inject_pseudo2D(decoder_laps_filter_epochs_decoder_result_dict, pseudo2D_laps_filter_epochs_decoder_result, epochs_name='laps')
+        decoder_ripple_filter_epochs_decoder_result_dict = _subfn_inject_pseudo2D(decoder_ripple_filter_epochs_decoder_result_dict, pseudo2D_ripple_filter_epochs_decoder_result, epochs_name='ripple')
 
         if save_path.exists() and should_overwrite_extant_file:
             print(f'\tsave_path "{save_path}" exists and should_overwrite_extant_file==True, so removing file...')
             save_path.unlink(missing_ok=False)
             print(f'\t successfully removed.')
-            
+        ## END if save_path.exists() and should_overwrite_extant_file...
+
         out_contexts = {'laps': None, 'ripple': None}
         if decoder_laps_filter_epochs_decoder_result_dict is not None:
             out_contexts['laps'] = _subfn_perform_save_single_epochs(decoder_laps_filter_epochs_decoder_result_dict, a_save_context=_save_context, epochs_name='laps', save_path=save_path)
+        ## END if decoder_laps_filter_epochs_decoder_result_dict is not None...
         if decoder_ripple_filter_epochs_decoder_result_dict is not None:
             out_contexts['ripple'] = _subfn_perform_save_single_epochs(decoder_ripple_filter_epochs_decoder_result_dict, a_save_context=_save_context, epochs_name='ripple', save_path=save_path)
+        ## END if decoder_ripple_filter_epochs_decoder_result_dict is not None...
+        if (xbin is not None) or (pos_df is not None):
+            cls.write_shared_xbin_and_pos_df_to_posterior_h5(save_path=save_path, xbin=xbin, pos_df=pos_df)
+        ## END if (xbin is not None) or (pos_df is not None)...
         return out_contexts, _flat_all_out_paths
 
 
@@ -930,7 +1014,9 @@ class PosteriorExporting:
             load_path = Path('output/2024-11-26_Lab_newest_all_decoded_epoch_posteriors.h5')
 
             ## used for reconstituting dataset:
-            dataset_type_fields = ['p_x_given_n', 'p_x_given_n_grey', 'most_likely_positions', 'most_likely_position_indicies', 'time_bin_edges', 't_bin_centers']
+            required_dataset_type_fields = ['p_x_given_n', 'p_x_given_n_grey', 'most_likely_positions', 'most_likely_position_indicies', 'time_bin_edges', 't_bin_centers']
+            optional_full_object_fields = ['p_x_given_n_full', 'spkcount'] ## present only when saved with save_full_object=True
+            dataset_type_fields = required_dataset_type_fields + optional_full_object_fields
             decoder_names = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
 
             _out_dict, (session_key_parts, custom_replay_parts) = PosteriorExporting.load_decoded_posteriors_from_HDF5(load_path=load_path, debug_print=True)
@@ -941,6 +1027,8 @@ class PosteriorExporting:
             # active_var_key: str = 'p_x_given_n' # dataset_type_fields	
 
             for active_var_key in dataset_type_fields:
+                if (active_var_key in optional_full_object_fields) and (len(next(iter(_out_ripple_only_dict.values())).get(active_var_key, [])) == 0):
+                    continue ## skip optional/full-object fields missing from this file
                 ripple_data_field_dict[active_var_key] = {
                     a_decoder_name: [v for v in _out_ripple_only_dict[a_decoder_name][active_var_key]] for a_decoder_name in decoder_names
                 }
@@ -952,18 +1040,21 @@ class PosteriorExporting:
         
         History:
             Refactored from `ComputerVisionComputations` on 2024-09-30
+            2026-11-11: accept optional `save_full_object=True` leafs (`p_x_given_n_full`, `spkcount`); warn on old-format files missing `p_x_given_n_full`
         """
         if not isinstance(load_path, Path):
             load_path = Path(load_path).resolve()
 
         assert load_path.exists(), f"load_path: '{load_path}' does not exist!"
 
-        dataset_type_fields = ['p_x_given_n', 'p_x_given_n_grey', 'most_likely_positions', 'most_likely_position_indicies', 'time_bin_edges', 't_bin_centers']
-        attribute_type_fields = ['nbins', 'epoch_data_index', 'n_xbins', 'creation_date']
-        
-
+        import warnings
         import h5py
         from pyphocorehelpers.Filesystem.HDF5.hdf5_file_helpers import HDF5_Helper
+
+        # Legacy export fields (always expected) + optional round-trip fields from `SingleEpochDecodedResult.to_hdf(..., save_full_object=True)`
+        required_dataset_type_fields = ['p_x_given_n', 'p_x_given_n_grey', 'most_likely_positions', 'most_likely_position_indicies', 'time_bin_edges', 't_bin_centers']
+        optional_full_object_fields = ['p_x_given_n_full', 'spkcount'] # optional: only present for save_full_object=True exports
+        attribute_type_fields = ['nbins', 'epoch_data_index', 'n_xbins', 'creation_date']
 
         # Usage
         found_groups = HDF5_Helper.find_groups_by_name(load_path, 'save_decoded_posteriors_to_HDF5')
@@ -1001,6 +1092,7 @@ class PosteriorExporting:
 
 
         out_dict: Dict = {}
+        saw_p_x_given_n_full: bool = False
 
         with h5py.File(load_path, 'r') as f:            
             main_save_group = f[_save_key]
@@ -1022,8 +1114,8 @@ class PosteriorExporting:
                         
                     decoder_epochtype_group = decoder_group[known_epochs_name]
                     
-                    ## allocate outputs:
-                    out_dict[decoder_prefix][known_epochs_name] = {k:list() for k in dataset_type_fields} # allocate a dict of empty lists for each item in `dataset_type_fields`
+                    ## allocate required outputs; optional full-object leafs are added only when present in the file
+                    out_dict[decoder_prefix][known_epochs_name] = {k:list() for k in required_dataset_type_fields}
                     
                     for dataset_name in decoder_epochtype_group.keys():
                         # if debug_print:
@@ -1042,7 +1134,11 @@ class PosteriorExporting:
                             # if debug_print:
                             #     print(f'\t\t\t\tarray: {type(array)}')
                             
+                            if leaf_data_key not in out_dict[decoder_prefix][known_epochs_name]:
+                                out_dict[decoder_prefix][known_epochs_name][leaf_data_key] = list() ## optional/unknown leaf datasets (e.g. p_x_given_n_full, spkcount)
                             out_dict[decoder_prefix][known_epochs_name][leaf_data_key].append(array) #
+                            if leaf_data_key == 'p_x_given_n_full':
+                                saw_p_x_given_n_full = True
                             
                         # array = decoder_epochtype_group[dataset_name] #[()]
                         
@@ -1063,12 +1159,122 @@ class PosteriorExporting:
                     
         # END open
 
+        if not saw_p_x_given_n_full:
+            warnings.warn(
+                f"Old-format decoded posteriors HDF5 (missing 'p_x_given_n_full'): '{load_path.as_posix()}'. "
+                f"Loaded legacy fields only; `SingleEpochDecodedResult.read_hdf` round-trip may use x-marginal `p_x_given_n` instead of the full posterior. "
+                f"Re-export with `save_full_object=True` to include 'p_x_given_n_full'/'spkcount'.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         return out_dict, (session_key_parts, custom_replay_parts)
 
 
     # ==================================================================================================================== #
     # Other/Testing                                                                                                        #
     # ==================================================================================================================== #
+
+    @function_attributes(short_name=None, tags=['export', 'raster', 'pseudo2D', 'image', 'pyqtgraph'], input_requires=[], output_provides=[], uses=['new_plot_raster_plot', 'export_pyqtgraph_plot', 'build_shared_sorted_neuron_color_maps'], used_by=['_perform_export_current_epoch_marginal_and_raster_images'], creation_date='2026-03-07 16:00', related_items=['RankOrderRastersDebugger.save_figure'])
+    @classmethod
+    def save_pseudo2D_decoder_raster_as_image(cls, pseudo2D_decoder: BasePositionDecoder, spikes_df: pd.DataFrame, epoch_t_start: float, epoch_t_stop: float, export_path: Path,
+                                               desired_width: int = 2048, desired_height: Optional[int] = None, filename: str = 'pseudo2D_raster.png', debug_print: bool = False, unit_colors_map: Optional[Dict]=None, **kwargs) -> Path:
+        """Save a peak-sorted spike raster for the merged Pseudo2D (`all_directional`) decoder as a PNG.
+
+        Uses the same PyQtGraph raster + `export_pyqtgraph_plot` path as the four 1D decoder rasters
+        (`RankOrderRastersDebugger.save_figure`), so title/grid/tick style match `{decoder}_raster.png`.
+
+        Uses `pseudo2D_decoder.neuron_IDs` (union across contexts) and spikes in `[epoch_t_start, epoch_t_stop]`.
+        Y-order: for each cell, take the track-x peak in the decoder band with the strongest peak
+        (max over the 4 context bands), then sort units by that peak x.
+        Prefer passing `unit_colors_map` from the live RankOrder widget so colors match the four 1D panels.
+
+        Returns
+        -------
+        Path
+            Absolute path to the written raster image (`pseudo2D_raster.png` by default).
+        """
+        import pyphoplacecellanalysis.External.pyqtgraph as pg
+        from pyphoplacecellanalysis.General.Mixins.ExportHelpers import export_pyqtgraph_plot
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.SpikeRasters import build_shared_sorted_neuron_color_maps, new_plot_raster_plot
+        from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.ContainerBased.RankOrderRastersDebugger import RankOrderRastersDebugger
+
+        export_path = Path(export_path).resolve()
+        export_path.mkdir(parents=True, exist_ok=True)
+        out_path: Path = export_path.joinpath(filename).resolve()
+
+        include_aclu_labels: bool = bool(kwargs.pop('include_aclu_labels', False))
+        sorted_ids = RankOrderRastersDebugger.compute_pseudo2D_peak_across_decoder_sorted_neuron_ids(pseudo2D_decoder)
+        n_cells: int = int(len(sorted_ids))
+        if n_cells == 0:
+            raise ValueError('pseudo2D_decoder has no neuron_IDs; cannot export Pseudo2D raster.')
+
+        if unit_colors_map is None:
+            unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps([sorted_ids])
+        else:
+            unit_colors_map = deepcopy(unit_colors_map)
+            missing_ids = [int(a) for a in sorted_ids if int(a) not in unit_colors_map]
+            if len(missing_ids) > 0:
+                from pyphoplacecellanalysis.General.Mixins.DataSeriesColorHelpers import DataSeriesColorHelpers
+                n_existing: int = int(len(unit_colors_map))
+                n_total: int = int(n_existing + len(missing_ids))
+                _neuron_qcolors_list, _ = DataSeriesColorHelpers.build_cell_colors(n_total, colormap_name='PAL-relaxed_bright', colormap_source=None, return_255_array=True)
+                for i, aclu_id in enumerate(missing_ids):
+                    unit_colors_map[int(aclu_id)] = _neuron_qcolors_list[n_existing + i]
+                ## END for i, aclu_id in enumerate(missing_ids)...
+            ## END if len(missing_ids) > 0...
+        ## END if unit_colors_map is None...
+        a_spikes_df = deepcopy(spikes_df).spikes.sliced_by_neuron_id(sorted_ids)
+        ## Keep full spike history for raster construction (same as live RankOrder panels), then zoom X to the epoch:
+        a_spikes_df, _neuron_id_to_new_IDX_map = a_spikes_df.spikes.rebuild_fragile_linear_neuron_IDXs()
+
+        raster_setup = new_plot_raster_plot(a_spikes_df, sorted_ids, unit_sort_order=np.arange(n_cells), unit_colors_list=deepcopy(unit_colors_map),
+                                            scatter_plot_kwargs=None, scatter_app_name='pho_pseudo2D_raster_export', defer_show=True, active_context=None, add_debug_header_label=False)
+        _app, _win, plots, _plots_data = raster_setup.app, raster_setup.win, raster_setup.plots, raster_setup.plots_data
+        a_root_plot = plots.root_plot
+        ## Match RankOrderRastersDebugger 1D panel chrome:
+        a_root_plot.setTitle(title='pseudo2D')
+        a_root_plot.hideAxis('left')
+        a_root_plot.showAxis('bottom')
+        a_root_plot.setXRange(float(epoch_t_start), float(epoch_t_stop), padding=0.0)
+        a_root_plot.setAutoPan(False)
+        a_root_plot.setYRange(-0.5, float(n_cells), padding=0.0)
+        try:
+            a_root_plot.getAxis('bottom').setTicks(None) # auto time ticks over the epoch window
+            a_root_plot.getAxis('left').setTicks([])
+            a_root_plot.getAxis('left').setStyle(showValues=False)
+        except Exception:
+            pass
+
+        if include_aclu_labels:
+            new_sorted_raster = getattr(_plots_data, 'new_sorted_raster', None)
+            if new_sorted_raster is not None:
+                aclu_y_values_dict = {int(aclu): float(new_sorted_raster.neuron_y_pos[aclu]) for aclu in new_sorted_raster.neuron_IDs}
+                a_decoder_color_map = {int(k): v for k, v in deepcopy(new_sorted_raster.neuron_colors).items()}
+                RankOrderRastersDebugger._build_neuron_y_labels(a_root_plot, a_decoder_color_map, aclu_y_values_dict)
+            ## END if new_sorted_raster is not None...
+        ## END if include_aclu_labels...
+
+        ## Size the window before export so ImageExporter width-only scaling doesn't leave a tiny plot in a huge frame:
+        _export_h: int = int(desired_height) if (desired_height is not None) else max(480, int(round(float(desired_width) * max(n_cells, 1) / 40.0)))
+        try:
+            _win.resize(int(desired_width), int(_export_h))
+            pg.QtWidgets.QApplication.processEvents()
+        except Exception:
+            pass
+
+        export_kwargs = dict(kwargs)
+        export_kwargs.setdefault('width', int(desired_width))
+        export_kwargs.setdefault('height', int(_export_h))
+        export_pyqtgraph_plot(a_root_plot, savepath=out_path, background=pg.mkColor(0, 0, 0, 0), **export_kwargs)
+        try:
+            _win.close()
+        except Exception:
+            pass
+        if debug_print:
+            print(f'saved Pseudo2D raster to: "{out_path.as_posix()}" (n_cells={n_cells}, t=[{epoch_t_start}, {epoch_t_stop}])')
+        return out_path
+
 
     @function_attributes(short_name=None, tags=['export', 'images', 'marginals', 'testing'], input_requires=[], output_provides=[], uses=['.save_marginals_arrays_as_image'], used_by=['_perform_export_current_epoch_marginal_and_raster_images'], creation_date='2025-05-13 19:45', related_items=[])
     @classmethod
@@ -1081,7 +1287,8 @@ class PosteriorExporting:
                 epoch_id_identifier_str='ripple'
 
         """
-        
+        from neuropy.core.epoch import ensure_dataframe
+
         # root_export_path = Path(r"E:\Dropbox (Personal)\Active\Kamran Diba Lab\Pho-Kamran-Meetings\2024-05-01 - Pseudo2D Again\array_as_image").resolve() # Apogee
         # # root_export_path = Path('/media/halechr/MAX/cloud/University of Michigan Dropbox/Pho Hale/Pho Diba Paper 2023/array_as_image').resolve() # Lab
         
@@ -1146,7 +1353,7 @@ class PosteriorExporting:
         # {k:an_active_filter_epochs_decoder_result.filter_epochs.epochs.find_data_indicies_from_epoch_times(np.atleast_1d(clicked_epoch[0])) for k, an_active_filter_epochs_decoder_result in filtered_decoder_filter_epochs_decoder_result_dict.items()}
         # active_epoch_id: int = int(epoch_data_IDXs[0])
         active_epoch_data_IDX: int = int(epoch_data_IDXs[0])
-        active_epoch_id: int = int(active_filter_epochs_decoder_result.filter_epochs['label'][active_epoch_data_IDX])
+        active_epoch_id: int = int(ensure_dataframe(active_filter_epochs_decoder_result.filter_epochs)['label'][active_epoch_data_IDX])
 
         # active_epoch_id: int = int(epoch_data_IDXs[0]) # assume a single epoch idx
         if debug_print:
@@ -1209,14 +1416,19 @@ class PosteriorExporting:
 
 
 
-    @function_attributes(short_name=None, tags=['marginal', 'export'], input_requires=[], output_provides=[], uses=['cls._test_export_marginals_for_figure'], used_by=[], creation_date='2024-09-06 00:00', related_items=[])
+    @function_attributes(short_name=None, tags=['marginal', 'export', 'figure-S2'], input_requires=[], output_provides=[], uses=['cls._test_export_marginals_for_figure'], used_by=[], creation_date='2024-09-06 00:00', related_items=[])
     @classmethod
     def _perform_export_current_epoch_marginal_and_raster_images(cls, _out_ripple_rasters: "RankOrderRastersDebugger", directional_merged_decoders_result, filtered_decoder_filter_epochs_decoder_result_dict, active_session_context, root_export_path: Path, epoch_id_identifier_str='lap',
-                                                                 desired_width = 2048, desired_height = 720, debug_print=False, **kwargs,
+                                                                 desired_width = 2048, desired_height = 720, debug_print=False, include_pseudo2D_raster: bool = True, **kwargs,
                                                                  ):
         """ Exports all rasters, marginals, and posteriors as images
 
         Called on `_out_ripple_rasters: RankOrderRastersDebugger`
+
+        include_pseudo2D_raster: when True (default), also writes `pseudo2D_raster.png` for
+        `directional_merged_decoders_result.all_directional_pf1D_Decoder` spikes and appends that
+        path after the four 1D raster paths in `_out_rasters_save_paths`. The 4-column merged stack
+        still uses only the first four rasters.
         
         Usage:        
             from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorExporting
@@ -1294,12 +1506,36 @@ class PosteriorExporting:
         # ==================================================================================================================== #
 
         # Save out the actual raster-plots ___________________________________________________________________________________ #
+        ## save_figure syncs every panel (1D + Pseudo2D dock) to clicked_epoch X-range with matching bottom time ticks.
         _out_rasters_save_paths = _out_ripple_rasters.save_figure(export_path=a_specific_epoch_type_specific_folder,
                                                                 width=desired_width,
                                                                 #    height=desired_height,
                                                                 **kwargs,
                                                                 )
-        # _out_rasters_save_paths
+        # _out_rasters_save_paths — four 1D decoder rasters (+ pseudo2D if already docked in the widget)
+
+        _already_has_pseudo2D_raster: bool = any((Path(p).name == 'pseudo2D_raster.png') for p in _out_rasters_save_paths)
+        if include_pseudo2D_raster and (not _already_has_pseudo2D_raster):
+            ## Fallback when the live widget has no Pseudo2D dock: render a matching PNG via Agg/PyQt helper
+            pseudo2D_decoder = getattr(directional_merged_decoders_result, 'all_directional_pf1D_Decoder', None)
+            if pseudo2D_decoder is not None:
+                _unit_colors_map = getattr(getattr(_out_ripple_rasters, 'plots_data', None), 'unsorted_unit_colors_map', None)
+                _pseudo2D_raster_path = cls.save_pseudo2D_decoder_raster_as_image(
+                    pseudo2D_decoder=pseudo2D_decoder,
+                    spikes_df=_out_ripple_rasters.global_spikes_df,
+                    epoch_t_start=float(clicked_epoch[0]),
+                    epoch_t_stop=float(clicked_epoch[1]),
+                    export_path=a_specific_epoch_type_specific_folder,
+                    desired_width=desired_width,
+                    desired_height=desired_height,
+                    debug_print=debug_print,
+                    unit_colors_map=_unit_colors_map,
+                )
+                _out_rasters_save_paths.append(_pseudo2D_raster_path)
+            elif debug_print:
+                print('WARN: include_pseudo2D_raster=True but directional_merged_decoders_result.all_directional_pf1D_Decoder is None; skipping Pseudo2D raster.')
+            ## END if pseudo2D_decoder is not None...
+        ## END if include_pseudo2D_raster and (not _already_has_pseudo2D_raster)...
 
         # OUTPUTS: ripple_specific_folder, _out_rasters_save_paths
         out_image_save_tuple_dict = cls._test_export_marginals_for_figure(directional_merged_decoders_result=directional_merged_decoders_result,
@@ -1311,9 +1547,11 @@ class PosteriorExporting:
         # out_image_save_tuple_dict
 
         ## INPUTS: _out_rasters_save_paths, out_image_save_tuple_dict[-1]
+        ## Keep 4-column stack on the four 1D rasters only (Pseudo2D path may be appended at index 4).
+        _one_d_raster_paths = list(_out_rasters_save_paths)[:4]
 
         # Open the images
-        _raster_imgs = [Image.open(i) for i in _out_rasters_save_paths]
+        _raster_imgs = [Image.open(i) for i in _one_d_raster_paths]
         # Open the images
         _posterior_imgs = [Image.open(i) for i in list(out_image_save_tuple_dict[-1].values())]
             
@@ -1324,7 +1562,7 @@ class PosteriorExporting:
         # _out_all_decoders_posteriors_and_rasters_stack_image = horizontal_image_stack([vertical_image_stack([a_posterior_img, a_raster_img], padding=0, v_overlap=a_posterior_img.size[-1]) for a_raster_img, a_posterior_img in zip(_raster_imgs, _posterior_imgs)], padding=5) # posterior is inset to the top of the raster (raster image is taller).
 
         ## Save merged image:
-        merged_img_save_path = _out_rasters_save_paths[0].parent.resolve().joinpath(f'all_decoders_posteriors_and_rasters_stack_image.png').resolve()
+        merged_img_save_path = _one_d_raster_paths[0].parent.resolve().joinpath(f'all_decoders_posteriors_and_rasters_stack_image.png').resolve()
         _out_all_decoders_posteriors_and_rasters_stack_image.save(merged_img_save_path) # Save image to file
         print(f'saved image to: "{merged_img_save_path.as_posix()}"')
         # _out_save_tuples.append((_out_all_decoders_posteriors_and_rasters_stack_image, _sub_img_path))
@@ -1377,8 +1615,10 @@ class PosteriorExporting:
             """
             active_found_export_format_name: str = None
             a_decoder_name = 'long_LR' ## temp
-            _a_partial_dict = out_custom_formats_dict[f'{a_decoding_epoch_name}.{a_decoder_name}']
-            
+            try:
+                _a_partial_dict = out_custom_formats_dict[f'{a_decoding_epoch_name}.{a_decoder_name}']
+            except (KeyError, TypeError):
+                return None, 0
 
             ## find the appropriate `active_found_export_format_name`
             for an_export_format_name in export_format_name_options:
@@ -1392,6 +1632,23 @@ class PosteriorExporting:
             
             return active_found_export_format_name, num_epochs
 
+
+        def _subfn_resolve_layout_format_name(requested_format_name: str, out_custom_formats_dict, a_decoding_epoch_name: str, export_format_name_options: List[str]) -> Optional[str]:
+            """ Use requested layout format if present on long_LR; otherwise fall back through export_format_name_options. """
+            active_config_key: str = f'{a_decoding_epoch_name}.long_LR'
+            try:
+                _a_partial_dict = out_custom_formats_dict[active_config_key]
+            except (KeyError, TypeError):
+                return None
+            if requested_format_name in _a_partial_dict:
+                return requested_format_name
+            for an_export_format_name in export_format_name_options:
+                if an_export_format_name in _a_partial_dict:
+                    if progress_print and (an_export_format_name != requested_format_name):
+                        print(f'\tpost_export_build_combined_images: falling back from requested format "{requested_format_name}" to "{an_export_format_name}" for {a_decoding_epoch_name}', flush=True)
+                    return an_export_format_name
+            ## END for an_export_format_name in export_format_name_options...
+            return None
 
 
         if custom_merge_layout_dict is None:
@@ -1410,253 +1667,269 @@ class PosteriorExporting:
                 ## find the appropriate `active_found_export_format_name`
                 active_found_export_format_name, num_epochs = _subfn_try_find_existing_format(out_custom_formats_dict=out_custom_formats_dict, export_format_name_options=export_format_name_options)
                 if active_found_export_format_name is None:
-                    raise KeyError('skipping')
+                    print(f'\tpost_export_build_combined_images: no usable 1D export format for a_decoding_epoch_name="{a_decoding_epoch_name}" (searched {export_format_name_options}); skipping.', flush=True)
+                    continue
 
                 ## Iterate through each epoch:
                 for epoch_IDX in np.arange(num_epochs):
                     if (included_epoch_idxs is None) or ((included_epoch_idxs is not None) and (epoch_IDX in included_epoch_idxs)):
                         if progress_print:
-                            print(f'{a_decoding_epoch_name}[{epoch_IDX}]: processing...')
-                            
-                        _tmp_curr_merge_layout_raster_imgs = []
-                        for row_idx, a_merge_layout_row in enumerate(custom_merge_layout_dict):
-                            ## row_idx is actually the column index...
-                            
-                            ## Doing a single row
-                            _tmp_curr_col_raster_imgs = []
-                            if (debug_print and progress_print):
-                                print(f'epoch_IDX: {epoch_IDX}')
-                        
-                            if (debug_print and progress_print):
-                                print(f'\trow_idx: {row_idx}')
-                            for col_idx, a_merge_layout_col in enumerate(a_merge_layout_row):
-                                ## col_idx is actually the decoder index and is redundant
+                            print(f'{a_decoding_epoch_name}[{epoch_IDX}]: processing...', flush=True)
+                        try:
+                            _tmp_curr_merge_layout_raster_imgs = []
+                            for row_idx, a_merge_layout_row in enumerate(custom_merge_layout_dict):
+                                ## row_idx is actually the column index...
                                 
-                                # vertical stack
+                                ## Doing a single row
+                                _tmp_curr_col_raster_imgs = []
                                 if (debug_print and progress_print):
-                                    print(f'\t\tcol_idx: {col_idx}')
-                                # _tmp_curr_raster_imgs = []
-                                #TODO 2025-09-03 18:58: - [ ] This is excessively nested and iterates incorreclty
-                                for decoder_IDX, a_decoder_name in enumerate(active_1D_decoder_names):
-                                    ## get the single decoder image for this format:
-                                    # a_config = out_custom_formats_dict[f'{a_decoding_epoch_name}.{a_decoder_name}'][active_found_export_format_name][epoch_IDX] # a HeatmapExportConfig
-                                    if (debug_print and progress_print):
-                                        print(f'\t\t\tdecoder[{decoder_IDX}]:', end='\t')
-                                        
-                                    active_config_key: str = f'{a_decoding_epoch_name}.{a_decoder_name}'
-                                    active_config_full_specifier: str = f'{active_config_key}["{a_merge_layout_col}"][epoch_IDX: {epoch_IDX}]'
-                                    a_config: HeatmapExportConfig = out_custom_formats_dict[active_config_key][a_merge_layout_col][epoch_IDX] # a HeatmapExportConfig
-                                    # a_config.posterior_saved_path ## the saved image file
-                                    an_active_img = deepcopy(a_config.posterior_saved_image) ## the actual image object
-                                    if (debug_print and progress_print):
-                                        print(f'{active_config_full_specifier}', end=':\t')
-                                        print(f' .size (w, h): original {an_active_img.size}', end='\t')   
-
-                                    an_active_img = an_active_img.reduce(factor=(1, 4)) ## scale image down by 1/4 in height but leave the original width
-                                    # an_active_img = an_active_img.reduce(factor=(4, 1)) ## scale image down by 1/4 in width but leave the original height
-                                    curr_img_size = deepcopy(an_active_img.size)
+                                    print(f'epoch_IDX: {epoch_IDX}', flush=True)
+                            
+                                if (debug_print and progress_print):
+                                    print(f'\trow_idx: {row_idx}', flush=True)
+                                for col_idx, a_merge_layout_col in enumerate(a_merge_layout_row):
+                                    ## col_idx is actually the decoder index and is redundant
+                                    resolved_format_name: Optional[str] = _subfn_resolve_layout_format_name(requested_format_name=a_merge_layout_col, out_custom_formats_dict=out_custom_formats_dict, a_decoding_epoch_name=a_decoding_epoch_name, export_format_name_options=export_format_name_options)
+                                    if resolved_format_name is None:
+                                        raise KeyError(f'no layout format available for requested "{a_merge_layout_col}" under {a_decoding_epoch_name} (options={export_format_name_options})')
                                     
+                                    # vertical stack
                                     if (debug_print and progress_print):
-                                        print(f'scaled {an_active_img.size}')
-                                        
-                                    ## Add overlay text
-                                    # an_active_img = ImageOperationsAndEffects.add_overlayed_text(an_active_img, a_decoder_name, font_size=48, text_color="#FF00EACA",
-                                    #                                                                     #  inverse_scale_factor=(2, 1),
-                                    #                                                                     stroke_width=1, stroke_fill="#000000",
-                                    #                                                                      )
-                                    ## Decoder label to the left, and only on the first col
-                                    if should_add_col_row_labels and (col_idx == 0) and (row_idx == 0):
-                                        ## note, these aren't really the row/col index because they're kinda hardcoded rn.
-                                        a_decoder_name_label: str = active_1D_decoder_name_to_label_dict[a_decoder_name] ## a_decoder_name: just the name like 'long_LR'
-                                        an_active_img = ImageOperationsAndEffects.add_boxed_adjacent_label(an_active_img, a_decoder_name_label, image_edge='left', font_size=48, text_color="#000000",
-                                                                                                            background_color=(255, 255, 255, 0),
-                                                                                                            # fixed_label_region_size = [_out_row_stack.width, 62]
-                                                                                                            ) ## why is this size unchanged from before adding the label?
+                                        print(f'\t\tcol_idx: {col_idx}', flush=True)
+                                    # _tmp_curr_raster_imgs = []
+                                    #TODO 2025-09-03 18:58: - [ ] This is excessively nested and iterates incorreclty
+                                    for decoder_IDX, a_decoder_name in enumerate(active_1D_decoder_names):
+                                        ## get the single decoder image for this format:
+                                        # a_config = out_custom_formats_dict[f'{a_decoding_epoch_name}.{a_decoder_name}'][active_found_export_format_name][epoch_IDX] # a HeatmapExportConfig
+                                        if (debug_print and progress_print):
+                                            print(f'\t\t\tdecoder[{decoder_IDX}]:', end='\t', flush=True)
+                                            
+                                        active_config_key: str = f'{a_decoding_epoch_name}.{a_decoder_name}'
+                                        active_config_full_specifier: str = f'{active_config_key}["{resolved_format_name}"][epoch_IDX: {epoch_IDX}]'
+                                        a_config: HeatmapExportConfig = out_custom_formats_dict[active_config_key][resolved_format_name][epoch_IDX] # a HeatmapExportConfig
+                                        # Load from path when PIL was not retained (memory-safe export)
+                                        an_active_img = a_config.get_posterior_image()
+                                        if (debug_print and progress_print):
+                                            print(f'{active_config_full_specifier}', end=':\t', flush=True)
+                                            print(f' .size (w, h): original {an_active_img.size}', end='\t', flush=True)   
+
+                                        an_active_img = an_active_img.reduce(factor=(1, 4)) ## scale image down by 1/4 in height but leave the original width
+                                        # an_active_img = an_active_img.reduce(factor=(4, 1)) ## scale image down by 1/4 in width but leave the original height
                                         curr_img_size = deepcopy(an_active_img.size)
                                         
-                                    if (debug_print and progress_print):
-                                        print(f'\t\t\t\tpre-append img_size: {an_active_img.size}')
-                                    _tmp_curr_col_raster_imgs.append(an_active_img)
-                                ## END for decoder_IDX, a_d...
-                            ## Build merged row image:
-                            # separator_color=f'#ff0000'
-                            _out_single_col_stack = vertical_image_stack(_tmp_curr_col_raster_imgs, padding=5, separator_color=separator_color)
-                            
-                            # _out_row_stack = horizontal_image_stack(_tmp_curr_row_raster_imgs, padding=5, separator_color=separator_color)
-                            if (debug_print and progress_print):
-                                print(f'\t_out_single_col_stack .size - {_out_single_col_stack.size}')
+                                        if (debug_print and progress_print):
+                                            print(f'scaled {an_active_img.size}', flush=True)
+                                            
+                                        ## Add overlay text
+                                        # an_active_img = ImageOperationsAndEffects.add_overlayed_text(an_active_img, a_decoder_name, font_size=48, text_color="#FF00EACA",
+                                        #                                                                     #  inverse_scale_factor=(2, 1),
+                                        #                                                                     stroke_width=1, stroke_fill="#000000",
+                                        #                                                                      )
+                                        ## Decoder label to the left, and only on the first col
+                                        if should_add_col_row_labels and (col_idx == 0) and (row_idx == 0):
+                                            ## note, these aren't really the row/col index because they're kinda hardcoded rn.
+                                            a_decoder_name_label: str = active_1D_decoder_name_to_label_dict[a_decoder_name] ## a_decoder_name: just the name like 'long_LR'
+                                            an_active_img = ImageOperationsAndEffects.add_boxed_adjacent_label(an_active_img, a_decoder_name_label, image_edge='left', font_size=48, text_color="#000000",
+                                                                                                                background_color=(255, 255, 255, 0),
+                                                                                                                # fixed_label_region_size = [_out_row_stack.width, 62]
+                                                                                                                ) ## why is this size unchanged from before adding the label?
+                                            curr_img_size = deepcopy(an_active_img.size)
+                                            
+                                        if (debug_print and progress_print):
+                                            print(f'\t\t\t\tpre-append img_size: {an_active_img.size}', flush=True)
+                                        _tmp_curr_col_raster_imgs.append(an_active_img)
+                                    ## END for decoder_IDX, a_decoder_name in enumerate(active_1D_decoder_names)...
+                                ## END for col_idx, a_merge_layout_col in enumerate(a_merge_layout_row)...
+                                ## Build merged row image:
+                                # separator_color=f'#ff0000'
+                                _out_single_col_stack = vertical_image_stack(_tmp_curr_col_raster_imgs, padding=5, separator_color=separator_color)
                                 
-                            ## Add top normalization labels:
-                            # [row_idx]
-                            
-                            if should_add_col_row_labels and (row_idx < len(normalization_column_labels)):
-                                normalization_label_text: str = normalization_column_labels[row_idx] # 'global'      
-                                _out_single_col_stack = ImageOperationsAndEffects.add_boxed_adjacent_label(_out_single_col_stack, normalization_label_text, image_edge='top', font_size=48, text_color="#000000",
-                                                                                                    background_color=(255, 255, 255, 0),
-                                                                                                    fixed_label_region_size = [_out_single_col_stack.width, 62]
-                                                                                                    )
+                                # _out_row_stack = horizontal_image_stack(_tmp_curr_row_raster_imgs, padding=5, separator_color=separator_color)
                                 if (debug_print and progress_print):
-                                    print(f'\t\t post normalization label text added: _out_single_col_stack .size - {_out_single_col_stack.size}')
+                                    print(f'\t_out_single_col_stack .size - {_out_single_col_stack.size}', flush=True)
                                     
-                            _tmp_curr_merge_layout_raster_imgs.append(_out_single_col_stack)
+                                ## Add top normalization labels:
+                                # [row_idx]
+                                
+                                if should_add_col_row_labels and (row_idx < len(normalization_column_labels)):
+                                    normalization_label_text: str = normalization_column_labels[row_idx] # 'global'      
+                                    _out_single_col_stack = ImageOperationsAndEffects.add_boxed_adjacent_label(_out_single_col_stack, normalization_label_text, image_edge='top', font_size=48, text_color="#000000",
+                                                                                                        background_color=(255, 255, 255, 0),
+                                                                                                        fixed_label_region_size = [_out_single_col_stack.width, 62]
+                                                                                                        )
+                                    if (debug_print and progress_print):
+                                        print(f'\t\t post normalization label text added: _out_single_col_stack .size - {_out_single_col_stack.size}', flush=True)
+                                        
+                                _tmp_curr_merge_layout_raster_imgs.append(_out_single_col_stack)
 
-                        ## END for row_idx, a_merge_layout_row in enumerate(custom_merge_layout_dict)
+                            ## END for row_idx, a_merge_layout_row in enumerate(custom_merge_layout_dict)...
                         
 
-                        ## Build merged all rows image:
-                        # separator_color=f'#66ff00' 
-                        _out_vstack = horizontal_image_stack(_tmp_curr_merge_layout_raster_imgs, padding=25, separator_color=separator_color) # , separator_color=separator_color
-                        # _out_vstack = vertical_image_stack(_tmp_curr_merge_layout_raster_imgs, padding=35, separator_color=separator_color)
-                        if (debug_print and progress_print):
-                            print(f'\t_out_vstack - ALL MERGED ROWS .size - {_out_vstack.size} (w, h)', end='\t')
-                                                    
-                        _out_vstack = _out_vstack.reduce(factor=(2, 1)) ## scale image down by 1/2 in width but leave the original height
-                        if (debug_print and progress_print):
-                            print(f'scaled .size - {_out_vstack.size}')
-
-                        _tmp_curr_merge_layout_raster_imgs = [_out_vstack, ] # combined image with both columns concatenated is back
-                        # if progress_print:
-                        #     print(f'_out_vstack.size: {_out_vstack.size}')
-                            
-                        ## get the multicolor iamge last:
-                        if should_use_raw_rgba_export_image:
-                            try:
-                                a_config: HeatmapExportConfig = out_custom_formats_dict[f'{a_decoding_epoch_name}.{pseudo_2D_decoder_name}']['raw_rgba'][epoch_IDX] # a HeatmapExportConfig
-                                _tmp_curr_merge_layout_raster_imgs.append(a_config.posterior_saved_image)
-                                if (debug_print and progress_print):
-                                    print(f'\t\traw_RGBA a_config.posterior_saved_image.size: {a_config.posterior_saved_image.size}')
-                            except KeyError as e:
-                                # KeyError: "Invalid keys: '['laps', 'long_LR']'"
-                                print(f"\tcould not get multicolor image data for out_custom_formats_dict[f'{a_decoding_epoch_name}.{pseudo_2D_decoder_name}']['raw_rgba'][{epoch_IDX}], key error: {e}\n\tskipping.")    
-                                pass
-                            except Exception as e:
-                                raise
-
-                        else:
-                            ## GET Text
-                            # post_render_image_functions_dict_list: List[Dict[str, Callable]] = _build_image_export_functions_dict(a_decoder_decoded_epochs_result=a_decoder_decoded_epochs_result)
-                            epoch_id_text: str = f"{a_decoding_epoch_name}[{epoch_IDX}] r{row_idx}" # normalization_column_labels[row_idx] # 'global'      
-                            _label_kwargs = ImagePostRenderFunctionSets._get_export_color_scheme_kwargs(is_prepare_for_publication=True)
-                            
-                            ## INPUTS: a_config
-                            active_epoch_info: Dict = a_config.posterior_epoch_info
-                            assert active_epoch_info is not None
-                            active_epoch_info_dict = active_epoch_info['epoch_info_dict']
-                            assert active_epoch_info_dict is not None
-                            active_captured_single_epoch_result: SingleEpochDecodedResult = active_epoch_info['active_captured_single_epoch_result']
-                            # curr_post_render_image_functions_dict = active_epoch_info['curr_post_render_image_functions_dict'] ## pre-built functions to call
-                            # active_save_posterior_as_image_export_format_kwargs = active_epoch_info.get('active_save_posterior_as_image_export_format_kwargs', None)
-                            
-                            # active_captured_single_epoch_result.start_t
-
-                            # epoch_id_text: str = f"{active_epoch_info_dict['delta_aligned_start_t']}"
-
-                            # ==================================================================================================================================================================================================================================================================================== #
-                            # From `_build_mergedColorDecoders_image_export_functions_dict` 2025-09-04 08:31                                                                                                                                                                                                       #
-                            # ==================================================================================================================================================================================================================================================================================== #
-                            # Prepare a multi-line, sideways label _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
-                            complete_epoch_identifier_str = ''
-                            active_epoch_id: int = active_epoch_info_dict.get('label', None)
-                            if active_epoch_id is not None:
-                                active_epoch_id = int(active_epoch_id)
-                                # complete_epoch_identifier_str = f"{complete_epoch_identifier_str}lbl[{active_epoch_id:03d}]" # 2025-06-03 - 'p_x_given_n[067]'
-                                complete_epoch_identifier_str = f"{complete_epoch_identifier_str}L{active_epoch_id:03d}"
-                            else:
-                                print(f'falling back to plain epoch IDXs because label was not found!')
-                                active_epoch_data_IDX: int = active_captured_single_epoch_result.epoch_data_index
-                                if active_epoch_data_IDX is not None:
-                                    complete_epoch_identifier_str = f'{complete_epoch_identifier_str}IDX{active_epoch_data_IDX:03d}'
-
-                            ## OUTPUTS: complete_epoch_identifier_str
-                            is_post_delta: bool = (active_epoch_info_dict['pre_post_delta_category'] != 'pre-delta')
-
-                            ## get pre/post delta label:
-                            # earliest_t = active_captured_single_epoch_result.time_bin_edges[0] # as in `_build_mergedColorDecoders_image_export_functions_dict`
-                            earliest_t = active_epoch_info_dict['delta_aligned_start_t']
-                            # earliest_t_ms = earliest_t * 1e-3
-                            earliest_t_str: str = "{:08.4f}".format(earliest_t)
-
-                            # earliest_t_str: str = f"{earliest_t:.4f}"
-
-                            curr_x_axis_label_str: str = f''
-                            if not is_post_delta:
-                                #  curr_x_axis_label_str = f'PRE'
-                                    side = 'left'
-                                    epoch_rect_color = '#4169E1'
-
-                            else:
-                                # curr_x_axis_label_str = f'POST'
-                                side = 'right'
-                                epoch_rect_color = '#DC143C'
-
-                            if len(complete_epoch_identifier_str) > 0:
-                                curr_x_axis_label_str = f"{complete_epoch_identifier_str}: {earliest_t_str}" ## add separator if needed for time
-                            else:
-                                curr_x_axis_label_str = f"{earliest_t_str}" # // 2025-06-03 09:10 working
-
-
-
-
-                            ## INPUTS: _label_kwargs
-                            # _out_vstack = ImageOperationsAndEffects.add_boxed_adjacent_label(_out_vstack, epoch_id_text, image_edge='bottom', font_size=24, text_color="#000000",
-                            #                                         background_color=(255, 255, 255, 0),
-                            #                                         fixed_label_region_size = [_out_vstack.width, _label_kwargs['fixed_label_region_height']]
-                            #                                         )
-
+                            ## Build merged all rows image:
+                            # separator_color=f'#66ff00' 
+                            _out_vstack = horizontal_image_stack(_tmp_curr_merge_layout_raster_imgs, padding=25, separator_color=separator_color) # , separator_color=separator_color
+                            # _out_vstack = vertical_image_stack(_tmp_curr_merge_layout_raster_imgs, padding=35, separator_color=separator_color)
                             if (debug_print and progress_print):
-                                print(f'\t\t\tactive_epoch_info_dict: {active_epoch_info_dict}')
-                                print(f'\t\t\tcurr_x_axis_label_str: "{curr_x_axis_label_str}"')
+                                print(f'\t_out_vstack - ALL MERGED ROWS .size - {_out_vstack.size} (w, h)', end='\t')
+                                                        
+                            _out_vstack = _out_vstack.reduce(factor=(2, 1)) ## scale image down by 1/2 in width but leave the original height
+                            if (debug_print and progress_print):
+                                print(f'scaled .size - {_out_vstack.size}')
 
-                            # ==================================================================================================================================================================================================================================================================================== #
-                            # Call the post-render functions, which do things like: Add bottom time label, adding colored border, etc                                                                                                                                                                                                                                                                #
-                            # ==================================================================================================================================================================================================================================================================================== #    
-                            # if curr_post_render_image_functions_dict is not None:
-                            #     for a_render_fn_name, a_render_fn in curr_post_render_image_functions_dict.items():
-                            #         if (debug_print and progress_print):
-                            #             print(f'\t\t\tperforming: {a_render_fn_name}')
-                            #         _out_vstack = a_render_fn(_out_vstack)
+                            _tmp_curr_merge_layout_raster_imgs = [_out_vstack, ] # combined image with both columns concatenated is back
+                            # if progress_print:
+                            #     print(f'_out_vstack.size: {_out_vstack.size}')
+                                
+                            ## get the multicolor iamge last:
+                            if should_use_raw_rgba_export_image:
+                                try:
+                                    a_config: HeatmapExportConfig = out_custom_formats_dict[f'{a_decoding_epoch_name}.{pseudo_2D_decoder_name}']['raw_rgba'][epoch_IDX] # a HeatmapExportConfig
+                                    _raw_rgba_img = a_config.get_posterior_image()
+                                    _tmp_curr_merge_layout_raster_imgs.append(_raw_rgba_img)
+                                    if (debug_print and progress_print):
+                                        print(f'\t\traw_RGBA size: {_raw_rgba_img.size}', flush=True)
+                                except KeyError as e:
+                                    # KeyError: "Invalid keys: '['laps', 'long_LR']'"
+                                    print(f"\tcould not get multicolor image data for out_custom_formats_dict[f'{a_decoding_epoch_name}.{pseudo_2D_decoder_name}']['raw_rgba'][{epoch_IDX}], key error: {e}\n\tskipping.")    
+                                    pass
+                                except Exception as e:
+                                    raise
 
-                            # _label_kwargs = ImagePostRenderFunctionSets._get_export_color_scheme_kwargs(is_prepare_for_publication=True)
-                            _out_vstack = ImageOperationsAndEffects.add_bottom_label(_out_vstack, label_text=curr_x_axis_label_str, **(_label_kwargs | dict(text_color=epoch_rect_color)))
-                            # _out_vstack = ImageOperationsAndEffects.add_bottom_label(_out_vstack, label_text=epoch_id_text, **_label_kwargs)
-                            # create_label_function = ImageOperationsAndEffects.create_fn_builder(ImageOperationsAndEffects.add_bottom_label, **_label_kwargs) #  text_color=(255, 255, 255), background_color=(66, 66, 66), font_size=font_size, fixed_label_region_height=fixed_label_region_height
-                            # create_half_width_rectangle_function = ImageOperationsAndEffects.create_fn_builder(ImageOperationsAndEffects.add_half_width_rectangle, height_fraction = 0.1)
+                            else:
+                                ## GET Text
+                                # post_render_image_functions_dict_list: List[Dict[str, Callable]] = _build_image_export_functions_dict(a_decoder_decoded_epochs_result=a_decoder_decoded_epochs_result)
+                                epoch_id_text: str = f"{a_decoding_epoch_name}[{epoch_IDX}] r{row_idx}" # normalization_column_labels[row_idx] # 'global'      
+                                _label_kwargs = ImagePostRenderFunctionSets._get_export_color_scheme_kwargs(is_prepare_for_publication=True)
+                                
+                                ## INPUTS: a_config
+                                active_epoch_info: Dict = a_config.posterior_epoch_info
+                                assert active_epoch_info is not None
+                                active_epoch_info_dict = active_epoch_info['epoch_info_dict']
+                                assert active_epoch_info_dict is not None
+                                # Lightweight metadata only (no retained SingleEpochDecodedResult — avoids OOM on high-PBE sessions)
+                                
+                                # Prepare a multi-line, sideways label _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+                                complete_epoch_identifier_str = ''
+                                is_post_delta: bool = (active_epoch_info_dict['pre_post_delta_category'] != 'pre-delta')
+                                track_prefix: str = 'S' if is_post_delta else 'L'
+                                active_epoch_id: int = active_epoch_info_dict.get('label', None)
+                                if active_epoch_id is not None:
+                                    active_epoch_id = int(active_epoch_id)
+                                    # complete_epoch_identifier_str = f"{complete_epoch_identifier_str}lbl[{active_epoch_id:03d}]" # 2025-06-03 - 'p_x_given_n[067]'
+                                    complete_epoch_identifier_str = f"{complete_epoch_identifier_str}{track_prefix}{active_epoch_id:03d}"
+                                else:
+                                    print(f'falling back to plain epoch IDXs because label was not found!', flush=True)
+                                    active_epoch_data_IDX: int = active_epoch_info.get('epoch_data_index', epoch_IDX)
+                                    if active_epoch_data_IDX is not None:
+                                        complete_epoch_identifier_str = f'{complete_epoch_identifier_str}IDX{int(active_epoch_data_IDX):03d}'
+
+                                ## OUTPUTS: complete_epoch_identifier_str
+
+                                ## get pre/post delta label:
+                                # earliest_t = active_captured_single_epoch_result.time_bin_edges[0] # as in `_build_mergedColorDecoders_image_export_functions_dict`
+                                earliest_t = active_epoch_info_dict['delta_aligned_start_t']
+                                # earliest_t_ms = earliest_t * 1e-3
+                                earliest_t_str: str = "{:08.4f}".format(earliest_t)
+
+                                # earliest_t_str: str = f"{earliest_t:.4f}"
+
+                                curr_x_axis_label_str: str = f''
+                                if not is_post_delta:
+                                    #  curr_x_axis_label_str = f'PRE'
+                                        side = 'left'
+                                        epoch_rect_color = '#4169E1'
+
+                                else:
+                                    # curr_x_axis_label_str = f'POST'
+                                    side = 'right'
+                                    epoch_rect_color = '#DC143C'
+
+                                if len(complete_epoch_identifier_str) > 0:
+                                    curr_x_axis_label_str = f"{complete_epoch_identifier_str}: {earliest_t_str}" ## add separator if needed for time
+                                else:
+                                    curr_x_axis_label_str = f"{earliest_t_str}" # // 2025-06-03 09:10 working
+
+
+
+
+                                ## INPUTS: _label_kwargs
+                                # _out_vstack = ImageOperationsAndEffects.add_boxed_adjacent_label(_out_vstack, epoch_id_text, image_edge='bottom', font_size=24, text_color="#000000",
+                                #                                         background_color=(255, 255, 255, 0),
+                                #                                         fixed_label_region_size = [_out_vstack.width, _label_kwargs['fixed_label_region_height']]
+                                #                                         )
+
+                                if (debug_print and progress_print):
+                                    print(f'\t\t\tactive_epoch_info_dict: {active_epoch_info_dict}')
+                                    print(f'\t\t\tcurr_x_axis_label_str: "{curr_x_axis_label_str}"')
+
+                                # ==================================================================================================================================================================================================================================================================================== #
+                                # Call the post-render functions, which do things like: Add bottom time label, adding colored border, etc                                                                                                                                                                                                                                                                #
+                                # ==================================================================================================================================================================================================================================================================================== #    
+                                # if curr_post_render_image_functions_dict is not None:
+                                #     for a_render_fn_name, a_render_fn in curr_post_render_image_functions_dict.items():
+                                #         if (debug_print and progress_print):
+                                #             print(f'\t\t\tperforming: {a_render_fn_name}')
+                                #         _out_vstack = a_render_fn(_out_vstack)
+
+                                # _label_kwargs = ImagePostRenderFunctionSets._get_export_color_scheme_kwargs(is_prepare_for_publication=True)
+                                _out_vstack = ImageOperationsAndEffects.add_bottom_label(_out_vstack, label_text=curr_x_axis_label_str, **(_label_kwargs | dict(text_color=epoch_rect_color)))
+                                # _out_vstack = ImageOperationsAndEffects.add_bottom_label(_out_vstack, label_text=epoch_id_text, **_label_kwargs)
+                                # create_label_function = ImageOperationsAndEffects.create_fn_builder(ImageOperationsAndEffects.add_bottom_label, **_label_kwargs) #  text_color=(255, 255, 255), background_color=(66, 66, 66), font_size=font_size, fixed_label_region_height=fixed_label_region_height
+                                # create_half_width_rectangle_function = ImageOperationsAndEffects.create_fn_builder(ImageOperationsAndEffects.add_half_width_rectangle, height_fraction = 0.1)
+                                
+                                _tmp_curr_merge_layout_raster_imgs = [_out_vstack, ]
+                                
+
+                            # a_config.posterior_saved_image ## the actual image object
+                            a_posterior_saved_path: Path = a_config.posterior_saved_path ## the saved image file
+                            merged_dir = a_posterior_saved_path.parent.parent.parent.joinpath('combined', 'multi')
+                            merged_dir.mkdir(exist_ok=True, parents=True)
+                            a_merged_posterior_export_path: Path = merged_dir.joinpath(a_posterior_saved_path.name) # '_temp_individual_posteriors/2025-05-30/gor01_one_2006-6-12_15-55-31/ripple/combined/multi/p_x_given_n[2].png'
                             
-                            _tmp_curr_merge_layout_raster_imgs = [_out_vstack, ]
-                            
+                            ## Build merged all rows image:
+                            # separator_color=f'#006eff' 
+                            # if len(_tmp_curr_merge_layout_raster_imgs) > 1:
+                            _out_vstack = vertical_image_stack(_tmp_curr_merge_layout_raster_imgs, padding=10, separator_color=separator_color)
+                            # else:
+                            #     _out_vstack = _tmp_curr_merge_layout_raster_imgs[0] ## just get the only real image
+                            if (debug_print and progress_print):
+                                print(f'final _out_vstack.size: {_out_vstack.size}')
+                            # Paths-only for batch memory safety (do not retain every multi composite PIL)
 
-                        # a_config.posterior_saved_image ## the actual image object
-                        a_posterior_saved_path: Path = a_config.posterior_saved_path ## the saved image file
-                        merged_dir = a_posterior_saved_path.parent.parent.parent.joinpath('combined', 'multi')
-                        merged_dir.mkdir(exist_ok=True, parents=True)
-                        a_merged_posterior_export_path: Path = merged_dir.joinpath(a_posterior_saved_path.name) # '_temp_individual_posteriors/2025-05-30/gor01_one_2006-6-12_15-55-31/ripple/combined/multi/p_x_given_n[2].png'
-                        
-                        ## Build merged all rows image:
-                        # separator_color=f'#006eff' 
-                        # if len(_tmp_curr_merge_layout_raster_imgs) > 1:
-                        _out_vstack = vertical_image_stack(_tmp_curr_merge_layout_raster_imgs, padding=10, separator_color=separator_color)
-                        # else:
-                        #     _out_vstack = _tmp_curr_merge_layout_raster_imgs[0] ## just get the only real image
-                        if (debug_print and progress_print):
-                            print(f'final _out_vstack.size: {_out_vstack.size}')
-                        _out_final_merged_images.append(_out_vstack)
-
-                        ## save it
-                        ## a_merged_posterior_export_path, _out_vstack
-                        _out_vstack.save(a_merged_posterior_export_path) # Save image to file
-                        _out_final_merged_image_save_paths.append(a_merged_posterior_export_path)
+                            ## save it
+                            ## a_merged_posterior_export_path, _out_vstack
+                            _out_vstack.save(a_merged_posterior_export_path) # Save image to file
+                            _out_final_merged_image_save_paths.append(a_merged_posterior_export_path)
+                            if progress_print:
+                                print(f'\tsaved combined/multi: "{a_merged_posterior_export_path}"', flush=True)
+                            # Do not retain every multi composite in RAM (paths are enough for batch); close opened images
+                            try:
+                                _out_vstack.close()
+                            except Exception:
+                                pass
+                            for _tmp_im in _tmp_curr_merge_layout_raster_imgs:
+                                try:
+                                    if (_tmp_im is not None) and hasattr(_tmp_im, 'close'):
+                                        _tmp_im.close()
+                                except Exception:
+                                    pass
+                            ## END for _tmp_im in _tmp_curr_merge_layout_raster_imgs...
 
                         ## END for col_idx, a_merge_layout_col in enumerate(a_merge_layout_row)...
                         
+                        except (KeyError, AssertionError, TypeError, IndexError, ValueError) as e:
+                            print(f'\tpost_export_build_combined_images: {a_decoding_epoch_name}[{epoch_IDX}] failed with {type(e).__name__}: {e}\n\tskipping epoch.', flush=True)
+                            continue
+
                 ## END for epoch_IDX in np.arange(num_epochs)...
             except KeyError as e:
                 # KeyError: "Invalid keys: '['laps', 'long_LR']'"
-                print(f'\tcould not get export data for a_decoding_epoch_name: "{a_decoding_epoch_name}", key error: {e}\n\tskipping.')    
-                # continue
-                raise
+                print(f'\tpost_export_build_combined_images: could not get export data for a_decoding_epoch_name: "{a_decoding_epoch_name}", key error: {e}\n\tskipping.', flush=True)
+                continue
             
             except Exception as e:
-                raise
+                print(f'\tpost_export_build_combined_images: unexpected error for a_decoding_epoch_name: "{a_decoding_epoch_name}": {e}\n\tskipping.', flush=True)
+                continue
             
         ## END for a_decoding_epoch_name in epoch_name_list
 
@@ -1715,26 +1988,46 @@ class LoadedPosteriorContainer:
     file_path: Optional[Path] = field(default=None)
     session_key_parts: List = field(default=Factory(list))
     custom_replay_parts: List = field(default=Factory(list))
-    
+    time_bin_size: Optional[float] = field(default=None)
+
     ripple_data_field_dict: Dict = field(default=Factory(dict))
 
     _decoder_names = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
-    
+    _TBIN_FILENAME_REGEX = re.compile(r'[_-]tbin-([0-9]*\.?[0-9]+)', re.IGNORECASE)
+
 
     @property
     def all_parts_tuple(self) -> Tuple:
         """The ripple_img_dict property."""
         return tuple([*self.session_key_parts, *self.custom_replay_parts])
-    
+
     @property
     def full_complete_context_key(self) -> str:
         """The 'kdiba/gor01/one/2006-6-08_14-26-15/withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0' property."""
         return '/' + ('/'.join(list(self.all_parts_tuple))).lstrip('/') ## ensure starting forward-slash
-    
+
+    @property
+    def full_complete_context_key_with_tbin(self) -> str:
+        """Session/replay key plus `/tbin-{time_bin_size}` when known."""
+        if self.time_bin_size is None:
+            return self.full_complete_context_key
+        return f'{self.full_complete_context_key}/tbin-{self.time_bin_size}'
+
     @property
     def ripple_img_dict(self):
         """The ripple_img_dict property."""
         return self.ripple_data_field_dict['p_x_given_n_grey']
+
+
+    @classmethod
+    def parse_time_bin_size_from_path(cls, load_path: Optional[Union[Path, str]]) -> Optional[float]:
+        """Parse `_tbin-0.025` from a decoded-posteriors HDF5 filename."""
+        if load_path is None:
+            return None
+        match = cls._TBIN_FILENAME_REGEX.search(Path(load_path).name)
+        if match is None:
+            return None
+        return float(match.group(1))
 
 
     @classmethod
@@ -1758,8 +2051,9 @@ class LoadedPosteriorContainer:
                 a_decoder_name: [v for v in _out_ripple_only_dict[a_decoder_name][active_var_key]] for a_decoder_name in decoder_names
             }
 
-        _obj = cls(file_path=load_path, 
-                   ripple_data_field_dict=ripple_data_field_dict, session_key_parts=session_key_parts, custom_replay_parts=custom_replay_parts)
+        _obj = cls(file_path=load_path,
+                   ripple_data_field_dict=ripple_data_field_dict, session_key_parts=session_key_parts, custom_replay_parts=custom_replay_parts,
+                   time_bin_size=cls.parse_time_bin_size_from_path(load_path))
         # ripple_img_dict = ripple_data_field_dict['p_x_given_n_grey']
 
         return _obj
@@ -1769,14 +2063,24 @@ class LoadedPosteriorContainer:
     def load_batch_hdf5_exports(cls, exported_posterior_data_h5_files: List[Path]) -> Dict[str, "LoadedPosteriorContainer"]:
         """ 
         
-        all_sessions_exported_posteriors_list = LoadedPosteriorContainer.load_batch_hdf5_exports(exported_posterior_data_h5_files=exported_posterior_data_h5_files)
+        all_sessions_exported_posteriors_dict, all_sessions_exported_posteriors_data_only_dict = LoadedPosteriorContainer.load_batch_hdf5_exports(exported_posterior_data_h5_files=exported_posterior_data_h5_files)
         
         """
         exported_posterior_data_h5_files = [Path(v).resolve() for v in exported_posterior_data_h5_files] ## should parse who name and stuff... but we don't.
-        all_sessions_exported_posteriors_list: List["LoadedPosteriorContainer"] = [cls.init_from_load_path(load_path=hdf_load_path) for hdf_load_path in exported_posterior_data_h5_files] ## need to export those globally unique identifiers for each aclu within a session
-        # _global_output_dict = {tuple([*v.session_key_parts, *v.custom_replay_parts]):v for v in all_sessions_exported_posteriors_list}
-        all_sessions_exported_posteriors_dict = {v.full_complete_context_key:v for v in all_sessions_exported_posteriors_list}
-        all_sessions_exported_posteriors_data_only_dict = {v.full_complete_context_key:deepcopy(v.ripple_data_field_dict) for v in all_sessions_exported_posteriors_list}
+        all_sessions_exported_posteriors_list: List["LoadedPosteriorContainer"] = []
+        for hdf_load_path in exported_posterior_data_h5_files:
+            try:
+                all_sessions_exported_posteriors_list.append(cls.init_from_load_path(load_path=hdf_load_path)) ## need to export those globally unique identifiers for each aclu within a session
+            except Exception as e:
+                print(f'WARN: failed to load decoded posteriors HDF5 file "{hdf_load_path.as_posix()}": {e}')
+        ## END for hdf_load_path in exported_posterior_data_h5_files...
+        all_sessions_exported_posteriors_dict = {}
+        all_sessions_exported_posteriors_data_only_dict = {}
+        for v in all_sessions_exported_posteriors_list:
+            key: str = v.full_complete_context_key_with_tbin
+            all_sessions_exported_posteriors_dict[key] = v
+            all_sessions_exported_posteriors_data_only_dict[key] = deepcopy(v.ripple_data_field_dict)
+        ## END for v in all_sessions_exported_posteriors_list....
 
         return all_sessions_exported_posteriors_dict, all_sessions_exported_posteriors_data_only_dict
     
@@ -1785,44 +2089,414 @@ class LoadedPosteriorContainer:
         #     all_cells_first_spike_time_df_loaded, global_spikes_df_loaded, global_spikes_dict_loaded, first_spikes_dict_loaded, extra_dfs_dict_loaded = a_first_spike_time_tuple ## unpack
 
 
+from neuropy.utils.indexing_helpers import find_nearest_time
+
+
 @metadata_attributes(short_name=None, tags=['export', 'posterior', 'datasource', 'plotting'], input_requires=[], output_provides=[], uses=[], used_by=['DataFrameFilter'], creation_date='2024-12-16 22:28', related_items=[])
 @define(slots=False, eq=False, repr=False)
 class PosteriorPlottingDatasource:
-    """ a datasource that provides posteriors
-    
+    """Datasource that looks up HDF5-loaded epoch posteriors for DataFrameFilter hover preview.
+
+    Keys are session/replay paths like `/kdiba/gor01/one/2006-6-09_1-22-43/withNormalComputedReplays-...`.
+    Each key maps to a list of tbin entries: `{time_bin_size, epoch_starts, p_x_given_n_grey, ...}`.
+
     from pyphoplacecellanalysis.Pho2D.data_exporting import PosteriorPlottingDatasource
-    
+
+    all_sessions_exported_posteriors_dict, _ = LoadedPosteriorContainer.load_batch_hdf5_exports(decoded_posteriors_h5_files)
+    posterior_datasource = PosteriorPlottingDatasource.from_loaded_containers(all_sessions_exported_posteriors_dict)
+
     """
+    DECODER_NAMES = ['long_LR', 'long_RL', 'short_LR', 'short_RL']
+    _TBIN_KEY_REGEX = re.compile(r'/tbin-([0-9]*\.?[0-9]+)$', re.IGNORECASE)
+
     data_field_dict: Dict = field(default=Factory(dict))
     plot_heatmap_fn: Callable = field(default=None)
 
-    def get_posterior_data(self, session_name: str, custom_replay_name: str, a_variable_name:str='p_x_given_n_grey', a_decoder_name: str='long_LR', last_selected_idx: Optional[int] = 0):
-        """ 
-        
+
+    @classmethod
+    def from_loaded_containers(cls, loaded, plot_heatmap_fn: Callable = None) -> "PosteriorPlottingDatasource":
+        """Wrap LoadedPosteriorContainer dicts/lists (or already-built datasources) into a hover lookup table."""
+        if loaded is None:
+            return cls(plot_heatmap_fn=plot_heatmap_fn)
+        if isinstance(loaded, cls):
+            if plot_heatmap_fn is not None and loaded.plot_heatmap_fn is None:
+                loaded.plot_heatmap_fn = plot_heatmap_fn
+            return loaded
+        obj = cls(plot_heatmap_fn=plot_heatmap_fn)
+        if isinstance(loaded, LoadedPosteriorContainer):
+            obj._ingest_container(loaded)
+            return obj
+        if isinstance(loaded, dict):
+            seen_ids = set()
+            for k, v in loaded.items():
+                if isinstance(v, LoadedPosteriorContainer):
+                    ident = id(v)
+                    if ident in seen_ids:
+                        continue
+                    seen_ids.add(ident)
+                    obj._ingest_container(v, fallback_key=str(k))
+                elif isinstance(v, dict):
+                    obj._ingest_raw_or_field_dict(v, context_key=str(k))
+            ## END for k, v in loaded.items()....
+
+            return obj
+        if isinstance(loaded, (list, tuple)):
+            for v in loaded:
+                if isinstance(v, LoadedPosteriorContainer):
+                    obj._ingest_container(v)
+                elif isinstance(v, dict):
+                    obj._ingest_raw_or_field_dict(v)
+            ## END for v in loaded....
+
+            return obj
+        raise TypeError(f'from_loaded_containers expected LoadedPosteriorContainer, dict, list, or PosteriorPlottingDatasource, got {type(loaded)}')
+
+
+    @classmethod
+    def _session_identity_leaf(cls, session_name: str) -> str:
+        """`kdiba_gor01_one_2006-6-09_1-22-43` or `/kdiba/gor01/one/2006-6-09_1-22-43` → `2006-6-09_1-22-43`."""
+        s = str(session_name).strip().strip('/')
+        if not s:
+            return s
+        if '/' in s:
+            s = s.split('/')[-1]
+        parts = s.split('_')
+        if (len(parts) >= 2) and parts[-2][:1].isdigit():
+            return '_'.join(parts[-2:])
+        return s
+
+
+    @classmethod
+    def build_session_path(cls, session_name: str, format_name: Optional[str] = None, animal: Optional[str] = None, exper_name: Optional[str] = None) -> str:
+        """Build `/format/animal/exper/session` when those columns exist; otherwise keep session_name as-is."""
+        session_name = str(session_name).strip()
+        leaf: str = cls._session_identity_leaf(session_name)
+        if format_name and animal and exper_name:
+            return '/' + '/'.join([str(format_name).strip('/'), str(animal).strip('/'), str(exper_name).strip('/'), leaf.strip('/')])
+        if session_name.count('/') >= 3:
+            return '/' + session_name.lstrip('/')
+        # `kdiba_gor01_one_2006-6-09_1-22-43` -> `/kdiba/gor01/one/2006-6-09_1-22-43`
+        parts = session_name.split('_')
+        if (len(parts) >= 4) and (not parts[0][:1].isdigit()):
+            return '/' + '/'.join(parts[:3] + ['_'.join(parts[3:])])
+        return '/' + (leaf or session_name).lstrip('/')
+
+
+    @classmethod
+    def _normalize_context_key(cls, key: str) -> str:
+        key = '/' + str(key).replace('\\', '/').lstrip('/')
+        while '//' in key:
+            key = key.replace('//', '/')
+        return key
+
+
+    @classmethod
+    def _split_context_key(cls, context_key: str) -> Tuple[str, Optional[float]]:
+        """Split `/session/replay/tbin-0.025` into (`/session/replay`, 0.025)."""
+        key = cls._normalize_context_key(context_key)
+        match = cls._TBIN_KEY_REGEX.search(key)
+        if match is None:
+            return key, None
+        return key[:match.start()], float(match.group(1))
+
+
+    @classmethod
+    def _epoch_start_from_edges_or_centers(cls, time_bin_edges, t_bin_centers) -> float:
+        if time_bin_edges is not None:
+            edges = np.asarray(time_bin_edges).ravel()
+            if edges.size > 0:
+                return float(edges[0])
+        if t_bin_centers is not None:
+            centers = np.asarray(t_bin_centers).ravel()
+            if centers.size > 0:
+                return float(centers[0])
+        return np.nan
+
+
+    @classmethod
+    def _as_ripple_data_field_dict(cls, maybe_dict: Dict, epochs_name: Optional[str] = None) -> Optional[Dict]:
+        """Normalize either a ripple_data_field_dict or a raw HDF5 `_out_dict` (decoder -> epochs_name -> fields)."""
+        if (not isinstance(maybe_dict, dict)) or (len(maybe_dict) == 0):
+            return None
+        if 'p_x_given_n_grey' in maybe_dict or 'p_x_given_n' in maybe_dict:
+            return maybe_dict
+        decoder_names = [dn for dn in cls.DECODER_NAMES if dn in maybe_dict and isinstance(maybe_dict[dn], dict)]
+        if len(decoder_names) == 0:
+            decoder_names = [k for k, v in maybe_dict.items() if isinstance(v, dict) and any(ek in v for ek in ('ripple', 'laps'))]
+        if len(decoder_names) == 0:
+            return None
+        sample = maybe_dict[decoder_names[0]]
+        if epochs_name is None:
+            epochs_name = 'ripple' if 'ripple' in sample else ('laps' if 'laps' in sample else None)
+        if epochs_name is None or (not isinstance(sample.get(epochs_name), dict)):
+            return None
+        field_names = list(sample[epochs_name].keys())
+        if ('p_x_given_n_grey' not in field_names) and ('p_x_given_n' not in field_names):
+            return None
+        out: Dict = {}
+        for field in field_names:
+            out[field] = {}
+            for decoder_name in decoder_names:
+                epoch_dict = maybe_dict.get(decoder_name, {}).get(epochs_name, {})
+                if field in epoch_dict:
+                    out[field][decoder_name] = list(epoch_dict[field])
+            ## END for decoder_name in decoder_names....
+        ## END for field in field_names....
+
+        return out
+
+
+    @classmethod
+    def _n_epochs_from_variable_dict(cls, variable_dict: Dict) -> int:
+        for decoder_name in cls.DECODER_NAMES:
+            values = variable_dict.get(decoder_name)
+            if values is not None:
+                return len(values)
+        ## END for decoder_name in cls.DECODER_NAMES....
+
+        if len(variable_dict) > 0:
+            return len(next(iter(variable_dict.values())))
+        return 0
+
+
+    def _ingest_raw_or_field_dict(self, maybe_dict: Dict, context_key: Optional[str] = None, time_bin_size: Optional[float] = None, file_path=None):
+        """Ingest a field-dict or a raw HDF5 `_out_dict` (decoder → ripple/laps → fields)."""
+        if (not isinstance(maybe_dict, dict)) or (len(maybe_dict) == 0):
+            return
+        if ('p_x_given_n_grey' in maybe_dict) or ('p_x_given_n' in maybe_dict):
+            self._ingest_data_field_dict(maybe_dict, context_key=context_key, time_bin_size=time_bin_size, file_path=file_path, epochs_name='ripple')
+            return
+        ingested_any: bool = False
+        for epochs_name in ('ripple', 'laps'):
+            converted = self._as_ripple_data_field_dict(maybe_dict, epochs_name=epochs_name)
+            if converted is None:
+                continue
+            self._ingest_data_field_dict(converted, context_key=context_key, time_bin_size=time_bin_size, file_path=file_path, epochs_name=epochs_name)
+            ingested_any = True
+        ## END for epochs_name in ('ripple', 'laps')....
+
+        if not ingested_any:
+            converted = self._as_ripple_data_field_dict(maybe_dict)
+            if converted is not None:
+                self._ingest_data_field_dict(converted, context_key=context_key, time_bin_size=time_bin_size, file_path=file_path)
+
+
+    def _ingest_data_field_dict(self, data_field_dict: Dict, context_key: Optional[str] = None, time_bin_size: Optional[float] = None, file_path=None, epochs_name: Optional[str] = None):
+        """Ingest a ripple_data_field_dict (`p_x_given_n_grey`, `time_bin_edges`, ...)."""
+        if not isinstance(data_field_dict, dict):
+            return
+        if 'p_x_given_n_grey' not in data_field_dict:
+            if 'p_x_given_n' in data_field_dict:
+                data_field_dict = dict(data_field_dict)
+                data_field_dict['p_x_given_n_grey'] = data_field_dict['p_x_given_n']
+            else:
+                return
+        session_replay_key: str = '/'
+        parsed_tbin: Optional[float] = time_bin_size
+        if context_key is not None:
+            session_replay_key, key_tbin = self._split_context_key(context_key)
+            if parsed_tbin is None:
+                parsed_tbin = key_tbin
+        grey = data_field_dict.get('p_x_given_n_grey', {})
+        edges = data_field_dict.get('time_bin_edges', {})
+        centers = data_field_dict.get('t_bin_centers', {})
+        n_epochs: int = self._n_epochs_from_variable_dict(grey)
+        epoch_starts = np.full((n_epochs,), np.nan, dtype=float)
+        epoch_stops = np.full((n_epochs,), np.nan, dtype=float)
+        ref_decoder = next((d for d in self.DECODER_NAMES if d in edges and len(edges[d]) > 0), None)
+        ref_center_decoder = next((d for d in self.DECODER_NAMES if d in centers and len(centers[d]) > 0), None)
+        ref_edges = edges.get(ref_decoder) if ref_decoder is not None else None
+        ref_centers = centers.get(ref_center_decoder) if ref_center_decoder is not None else None
+        for i in range(n_epochs):
+            e = ref_edges[i] if (ref_edges is not None and i < len(ref_edges)) else None
+            c = ref_centers[i] if (ref_centers is not None and i < len(ref_centers)) else None
+            epoch_starts[i] = self._epoch_start_from_edges_or_centers(e, c)
+            if e is not None:
+                e_arr = np.asarray(e).ravel()
+                if e_arr.size > 0:
+                    try:
+                        epoch_stops[i] = float(e_arr[-1])
+                    except Exception:
+                        pass
+            if (not np.isfinite(epoch_stops[i])) and (c is not None):
+                c_arr = np.asarray(c).ravel()
+                if c_arr.size > 0:
+                    try:
+                        epoch_stops[i] = float(c_arr[-1])
+                    except Exception:
+                        pass
+        ## END for i in range(n_epochs)....
+
+        if epochs_name is None:
+            key_leaf = str(session_replay_key).strip('/').split('/')[-1]
+            if key_leaf in ('ripple', 'laps'):
+                epochs_name = key_leaf
+            else:
+                epochs_name = 'ripple'
+        entry = {
+            'time_bin_size': parsed_tbin,
+            'epochs_name': epochs_name,
+            'epoch_starts': epoch_starts,
+            'epoch_stops': epoch_stops,
+            'p_x_given_n_grey': grey,
+            'p_x_given_n': data_field_dict.get('p_x_given_n', {}),
+            'time_bin_edges': edges,
+            't_bin_centers': centers,
+            'file_path': file_path,
+        }
+        self.data_field_dict.setdefault(session_replay_key, []).append(entry)
+
+
+    def _ingest_container(self, container: LoadedPosteriorContainer, fallback_key: Optional[str] = None):
+        context_key: str = container.full_complete_context_key
+        if (not context_key) or (context_key == '/'):
+            context_key = fallback_key or '/'
+        tbin = container.time_bin_size
+        if tbin is None:
+            tbin = LoadedPosteriorContainer.parse_time_bin_size_from_path(container.file_path)
+        if tbin is None and fallback_key is not None:
+            _, tbin = self._split_context_key(fallback_key)
+        self._ingest_data_field_dict(container.ripple_data_field_dict, context_key=context_key, time_bin_size=tbin, file_path=container.file_path)
+
+
+    def _fuzzy_find_entries(self, session_path: str, custom_replay_name: str) -> List[Dict]:
+        session_token: str = str(session_path).strip('/')
+        replay_token: str = str(custom_replay_name).strip('/') if custom_replay_name else ''
+        session_leaf: str = self._session_identity_leaf(session_path)
+        exact_replay: List[Dict] = []
+        session_only: List[Dict] = []
+        for key, entries in self.data_field_dict.items():
+            key_norm = str(key).strip('/')
+            session_in_key: bool = bool(session_token) and (session_token in key_norm)
+            leaf_in_key: bool = bool(session_leaf) and (session_leaf in key_norm)
+            if (not session_in_key) and (not leaf_in_key):
+                continue
+            if replay_token and (key_norm.endswith('/' + replay_token) or key_norm.endswith(replay_token) or (f'/{replay_token}/' in ('/' + key_norm + '/'))):
+                exact_replay.extend(entries)
+                continue
+            session_only.extend(entries)
+        ## END for key, entries in self.data_field_dict.items()....
+
+        return exact_replay if exact_replay else session_only
+
+
+    def _select_tbin_entry(self, entries: List[Dict], time_bin_size: Optional[float]) -> Optional[Dict]:
+        """Pick the entry for `time_bin_size`. Never silently substitute a *different known* tbin.
+
+        Ripple epoch starts are shared across tbins, so falling back to another tbin would still
+        nearest-match `start_t` and return the wrong-resolution posterior.
         """
-        '/kdiba_gor01_one_2006-6-09_1-22-43/withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0'
-        '/kdiba/gor01/one/2006-6-09_1-22-43/withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0'
+        if not entries:
+            return None
+        known = [e for e in entries if e.get('time_bin_size') is not None]
+        unknown = [e for e in entries if e.get('time_bin_size') is None]
+        if time_bin_size is None:
+            if len(entries) == 1:
+                return entries[0]
+            # Prefer a single known tbin if unambiguous; otherwise require an explicit request.
+            if len(known) == 1 and len(unknown) == 0:
+                return known[0]
+            if len(unknown) == 1 and len(known) == 0:
+                return unknown[0]
+            return None
+        target = float(time_bin_size)
+        for entry in known:
+            if np.isclose(float(entry['time_bin_size']), target, atol=1e-6, rtol=1e-4):
+                return entry
+        ## END for entry in known....
 
-        session_name = session_name.replace('_', '/', 3) # '/kdiba_gor01_one_2006-6-09_1-22-43' -> '/kdiba/gor01/one/2006-6-09_1-22-43'
-        # if last_selected_idx is None:
-        #     # df_filter.hover_posterior_data.ripple_img_dict
-        #     # df_filter.hover_posterior_preview_figure_widget.add_heatmap()
-        full_key: str = f'/{session_name}/{custom_replay_name}'
-        assert full_key in self.data_field_dict, f"full_key: '{full_key}' was not in self.data_field_dict: {list(self.data_field_dict.keys())}"
-        a_heatmap_img = self.data_field_dict[full_key][a_variable_name][a_decoder_name][last_selected_idx]
-        return a_heatmap_img
+        # Raw notebook loads often omit tbin on the entry; allow unknown only when no conflicting known tbins exist.
+        if (len(unknown) > 0) and (len(known) == 0):
+            return unknown[0]
+        return None
 
-    # def _plot_hoverred_heatmap_preview_posterior(self, session_name: str, custom_replay_name: str, last_selected_idx: Optional[int] = 0):
-    #     # if last_selected_idx is None:
-    #     #     # df_filter.hover_posterior_data.ripple_img_dict
-    #     #     # df_filter.hover_posterior_preview_figure_widget.add_heatmap()
-    #     full_key: str = f'/{session_name}/{custom_replay_name}'
-    #     assert full_key in self.data_field_dict, f"full_key: '{full_key}' was not in self.data_field_dict: {list(self.data_field_dict.keys())}"
-    #     a_heatmap_img = self.data_field_dict[full_key]['long_LR'][last_selected_idx]
-        
-    #     # a_heatmap_img = df_filter.hover_posterior_data.ripple_img_dict['long_LR'][last_selected_idx]    
-        
-    #     ## update the plot
-    #     if self.plot_heatmap_fn is not None:
-    #         self.plot_heatmap_fn(
-    #     df_filter.hover_posterior_preview_figure_widget.add_heatmap(z=a_heatmap_img, showscale=False, name='selected_posterior', )
+
+    def get_posterior_data(self, session_name: str, custom_replay_name: str, a_variable_name: str = 'p_x_given_n_grey', a_decoder_name: str = 'long_LR', last_selected_idx: Optional[int] = 0,
+                           start_t: Optional[float] = None, time_bin_size: Optional[float] = None, format_name: Optional[str] = None, animal: Optional[str] = None, exper_name: Optional[str] = None,
+                           return_all_decoders: bool = False, epochs_name: Optional[str] = None, return_match_info: bool = False, max_allowed_time_deviation: float = 0.01, debug_print: bool = False):
+        """Look up greyscale posterior image(s) for an epoch.
+
+        Prefer `start_t` (+ session/replay/tbin) over scatter `last_selected_idx`.
+        Missing session/tbin/images returns None. A nearest start with
+        ``abs(matched_time_difference) > max_allowed_time_deviation`` asserts.
+
+        If `return_match_info=True`, returns `(images_or_none, match_info_dict)` where match_info includes
+        `epoch_idx`, `matched_start`, `matched_time_difference`, `entry_time_bin_size`, and `n_entries_considered`.
+        """
+        def _ret(images, match_info):
+            return (images, match_info) if return_match_info else images
+
+
+        match_info: Dict[str, Any] = {'epoch_idx': None, 'matched_start': None, 'matched_time_difference': None, 'entry_time_bin_size': None, 'n_entries_considered': 0, 'session_path': None}
+        if session_name is None:
+            return _ret(None, match_info)
+        session_path: str = self.build_session_path(session_name, format_name=format_name, animal=animal, exper_name=exper_name)
+        match_info['session_path'] = session_path
+        replay_part: str = str(custom_replay_name).strip('/') if custom_replay_name else ''
+        full_key: str = self._normalize_context_key(f'{session_path}/{replay_part}' if replay_part else session_path)
+        entries = self.data_field_dict.get(full_key)
+        if not entries:
+            entries = self.data_field_dict.get(self._normalize_context_key(session_path))
+        if not entries:
+            entries = self._fuzzy_find_entries(session_path, custom_replay_name)
+        if not entries:
+            if debug_print:
+                print(f'get_posterior_data: no entries for session_path={session_path!r} replay={replay_part!r}')
+            return _ret(None, match_info)
+        if epochs_name:
+            named = [e for e in entries if str(e.get('epochs_name') or 'ripple') == str(epochs_name)]
+            if not named:
+                if debug_print:
+                    print(f'get_posterior_data: no entries with epochs_name={epochs_name!r}; available={[e.get("epochs_name") for e in entries]}')
+                return _ret(None, match_info)
+            entries = named
+        match_info['n_entries_considered'] = len(entries)
+        entry = self._select_tbin_entry(entries, time_bin_size)
+        if entry is None:
+            if debug_print:
+                print(f'get_posterior_data: no tbin match for time_bin_size={time_bin_size!r}; available={[e.get("time_bin_size") for e in entries]}')
+            return _ret(None, match_info)
+        match_info['entry_time_bin_size'] = entry.get('time_bin_size')
+        epoch_idx: Optional[int] = None
+        if start_t is not None:
+            # Prefer nearest epoch *start* (same as RankOrderRastersDebugger). The old
+            # `_match_epoch_index` containment walk with ~0.5s tolerance returned the first
+            # overlapping padded interval and was confirmed wrong.
+            epoch_starts = np.asarray(entry.get('epoch_starts', np.array([])), dtype=float)
+            if (epoch_starts.size == 0) or (not np.any(np.isfinite(epoch_starts))):
+                return _ret(None, match_info)
+            # Always take the nearest start (no silent None from find_nearest_time); assert if too far.
+            # NDArray path uses searchsorted and assumes ascending order (unlike the DataFrame path, which sorts).
+            _arr, epoch_idx, closest_time, matched_time_difference = find_nearest_time(epoch_starts, target_time=float(start_t), max_allowed_deviation=None)
+            match_info['matched_start'] = closest_time
+            match_info['matched_time_difference'] = matched_time_difference
+            match_info['epoch_idx'] = epoch_idx
+            if epoch_idx is None:
+                if debug_print:
+                    print(f'get_posterior_data: find_nearest_time returned no index for start_t={start_t}')
+                return _ret(None, match_info)
+            assert abs(float(matched_time_difference)) <= float(max_allowed_time_deviation), (
+                f'get_posterior_data: matched_time_difference={matched_time_difference} exceeds max_allowed_time_deviation={max_allowed_time_deviation} '
+                f'(start_t={start_t}, matched_start={closest_time}, epoch_idx={epoch_idx}, session_path={session_path!r}, time_bin_size={entry.get("time_bin_size")!r})'
+            )
+        elif last_selected_idx is not None:
+            epoch_idx = int(last_selected_idx)
+            match_info['epoch_idx'] = epoch_idx
+        if epoch_idx is None:
+            return _ret(None, match_info)
+        variable_dict = entry.get(a_variable_name) or entry.get('p_x_given_n_grey') or entry.get('p_x_given_n') or {}
+        if return_all_decoders:
+            out = {}
+            for decoder_name in self.DECODER_NAMES:
+                imgs = variable_dict.get(decoder_name, [])
+                if epoch_idx < len(imgs):
+                    out[decoder_name] = imgs[epoch_idx]
+            ## END for decoder_name in self.DECODER_NAMES....
+            return _ret((out if out else None), match_info)
+
+
+        imgs = variable_dict.get(a_decoder_name, [])
+        if epoch_idx >= len(imgs):
+            return _ret(None, match_info)
+        return _ret(imgs[epoch_idx], match_info)
+

@@ -28,6 +28,7 @@ from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContex
 from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContextComparingDisplayFunctions.LongShortTrackComparingDisplayFunctions import LongShortTrackComparingDisplayFunctions
 
 from pyphoplacecellanalysis.General.Mixins.ExportHelpers import FileOutputManager, FigureOutputLocation, ContextToPathMode	
+from pyphoplacecellanalysis.General.Mixins.DisplayHelpers import apply_display_suffix_to_display_output
 
 
 def has_good_str_value(a_str_val) -> bool:
@@ -203,8 +204,11 @@ def add_neuron_identity_info_if_needed(computation_result, active_config):
         len(active_config.plotting_config.pf_colors)
     except (AttributeError, KeyError, TypeError):
         # add the attributes 
-        active_config.plotting_config.pf_neuron_identities, active_config.plotting_config.pf_sort_ind, active_config.plotting_config.pf_colors, active_config.plotting_config.pf_colormap, active_config.plotting_config.pf_listed_colormap = get_neuron_identities(computation_result.computed_data['pf2D'])
-
+        if 'pf2D' in computation_result.computed_data:
+            active_config.plotting_config.pf_neuron_identities, active_config.plotting_config.pf_sort_ind, active_config.plotting_config.pf_colors, active_config.plotting_config.pf_colormap, active_config.plotting_config.pf_listed_colormap = get_neuron_identities(computation_result.computed_data['pf2D'])
+        else:
+            print(f'failed to set display properties because missing computation_result.computed_data["pf2D"]')
+            raise
     except Exception as e:
         # other exception
         print(f'Unexpected exception e: {e}')
@@ -517,10 +521,15 @@ class PipelineWithDisplayPipelineStageMixin:
             
             # Note that there may be different numbers of neurons included in the different configs (which include different epochs/filters) so a single one-size-fits-all approach to assigning color identities won't work here.
             if an_active_config_name in self.computation_results:
-                self.active_configs[an_active_config_name] = add_neuron_identity_info_if_needed(self.computation_results[an_active_config_name], self.active_configs[an_active_config_name])
-                self.active_configs[an_active_config_name] = add_custom_plotting_options_if_needed(self.active_configs[an_active_config_name], should_smooth_maze=should_smooth_maze)
-                self.active_configs[an_active_config_name] = update_figure_files_output_path(self.computation_results[an_active_config_name], self.active_configs[an_active_config_name], root_output_dir=root_output_dir)
-        
+
+                try:
+                    self.active_configs[an_active_config_name] = add_neuron_identity_info_if_needed(self.computation_results[an_active_config_name], self.active_configs[an_active_config_name])
+                    self.active_configs[an_active_config_name] = add_custom_plotting_options_if_needed(self.active_configs[an_active_config_name], should_smooth_maze=should_smooth_maze)
+                    self.active_configs[an_active_config_name] = update_figure_files_output_path(self.computation_results[an_active_config_name], self.active_configs[an_active_config_name], root_output_dir=root_output_dir)
+
+                except BaseException as e:
+                    print(f'encountered exception e: {e} while trying to setupt display for an_active_config_name: {an_active_config_name}. Skipping and continuing.')
+
         self.reload_default_display_functions() # reload default display functions first
 
 
@@ -540,6 +549,9 @@ class PipelineWithDisplayPipelineStageMixin:
         
         assert self.can_display, "Current self.stage must already be a DisplayPipelineStage. Call self.prepare_for_display to reach this step."
         debug_print = kwargs.get('debug_print', False)
+        display_suffix = kwargs.pop('display_suffix', None)
+        if display_suffix is not None:
+            display_suffix = display_suffix.strip() or None
         
         if display_function is None:
             # Default display function is `._display_normal`
@@ -634,6 +646,8 @@ class PipelineWithDisplayPipelineStageMixin:
 
             curr_display_output = display_function(self.computation_results[active_session_configuration_name], self.active_configs[active_session_configuration_name], owning_pipeline=self, active_config_name=active_session_configuration_name, **kwargs)
             
+        if display_suffix is not None:
+            apply_display_suffix_to_display_output(curr_display_output, display_suffix)
     
         ## Build the final display context: 
         found_display_fcn_index = self.registered_display_functions.index(display_function)
@@ -681,7 +695,7 @@ class PipelineWithDisplaySavingMixin:
         return active_identifying_session_ctx.merging_context('display_', display_subcontext)
 
     @function_attributes(short_name=None, tags=['save','figure'], input_requires=[], output_provides=[], uses=['build_and_write_to_file'], used_by=[], creation_date='2023-06-14 19:26', related_items=[])
-    def output_figure(self, final_context: IdentifyingContext, fig, context_tuple_join_character='_', write_vector_format:bool=False, write_png:bool=True, debug_print=True, override_fig_man: Optional[FileOutputManager]=None, **kwargs):
+    def output_figure(self, final_context: IdentifyingContext, fig, context_tuple_join_character='_', write_vector_format:bool=False, write_png:bool=True, write_svg:bool=False, debug_print=True, override_fig_man: Optional[FileOutputManager]=None, **kwargs):
         """ outputs the figure using the provided context. 
         
         Usage:
@@ -699,7 +713,7 @@ class PipelineWithDisplaySavingMixin:
         # figures_parent_out_path, fig_save_basename = fig_man.get_figure_output_parent_and_basename(final_context, make_folder_if_needed=True)
         # active_out_figure_paths = perform_write_to_file(fig, final_context, figures_parent_out_path=figures_parent_out_path, write_vector_format=write_vector_format, write_png=write_png, register_output_file_fn=self.register_output_file)
         # final_context = final_context.adding_context_if_missing(self.sess.get_context()) # add the session context if it's missing
-        active_out_figure_paths = build_and_write_to_file(fig, final_context, fig_man=fig_man, context_tuple_join_character=context_tuple_join_character, write_vector_format=write_vector_format, write_png=write_png, register_output_file_fn=self.register_output_file, **kwargs)
+        active_out_figure_paths = build_and_write_to_file(fig, final_context, fig_man=fig_man, context_tuple_join_character=context_tuple_join_character, write_vector_format=write_vector_format, write_png=write_png, write_svg=write_svg, register_output_file_fn=self.register_output_file, **kwargs)
         return active_out_figure_paths, final_context
 
 

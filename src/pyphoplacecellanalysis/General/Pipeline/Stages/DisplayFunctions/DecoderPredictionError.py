@@ -2,7 +2,7 @@ from matplotlib.offsetbox import AnchoredText
 import numpy as np
 from nptyping import NDArray
 import pandas as pd
-from typing import Dict, List, Tuple, Optional, Callable, Union, Any
+from typing import Dict, List, Tuple, Optional, Callable, Union, Any, ClassVar
 from typing_extensions import TypeAlias
 import nptyping as ND
 from nptyping import NDArray
@@ -206,9 +206,15 @@ class DefaultDecoderDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Disp
         Inputs:
             most_likely_positions_mode: 'standard'|'corrected'
         
+
+        Usage:
         
-        ax = destination_plot.ui.matplotlib_view_widget.ax,
-        variable_name = 'x',
+            from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import DefaultDecoderDisplayFunctions
+
+            DefaultDecoderDisplayFunctions._display_plot_decoded_epoch_slices(
+            ax = destination_plot.ui.matplotlib_view_widget.ax,
+            variable_name = 'x',
+
         
         """
         from neuropy.utils.mixins.binning_helpers import find_minimum_time_bin_duration
@@ -1490,31 +1496,116 @@ from pyphoplacecellanalysis.GUI.Qt.Mixins.PaginationMixins import PaginatedPlotD
 class RadonTransformPlotData:
     line_y: np.ndarray = field()
     line_fn: Callable = field()
-    score_text: str = field(default='')
+    radon_text: str = field(default='')
     speed_text: str = field(default='')
     intercept_text: str = field(default='')
     extra_text: Optional[str] = field(default=None)
+    band_polygons: Optional[List[Tuple[NDArray, NDArray]]] = field(default=None)
+    n_neighbours: Optional[int] = field(default=None)
 
-    def build_display_text(self) -> str:
-        """ builds the final display string to be rendered in the label. """
-        final_text = f"{self.score_text}\n{self.speed_text}\n{self.intercept_text}"
+
+    @classmethod
+    def _build_scoring_band_mask(cls, best_y_line_idxs: NDArray, n_pos: int, n_neighbours: int) -> NDArray:
+        """ Vertical scoring window used by radon_transform: rows `best_y_line_idxs[ci] ± n_neighbours`, clipped.
+
+        Out-of-bounds columns (line index outside [0, n_pos)) are left as NaN — those columns use the median fill in compute_score.
+        """
+        best_y_line_idxs = np.asarray(best_y_line_idxs).astype(int)
+        n_t: int = len(best_y_line_idxs)
+        mask = np.full((n_pos, n_t), np.nan, dtype=float)
+        for ci in np.arange(n_t):
+            ri: int = int(best_y_line_idxs[ci])
+            if (ri < 0) or (ri > (n_pos - 1)):
+                continue
+            lo: int = max(0, ri - int(n_neighbours))
+            hi: int = min(n_pos - 1, ri + int(n_neighbours))
+            mask[lo:(hi + 1), ci] = 1.0
+        ## END for ci in np.arange(n_t)....
+
+        return mask
+
+
+    @classmethod
+    def _iter_scoring_band_polygons(cls, mask: NDArray, origin: Tuple[float, float], scale: Tuple[float, float]):
+        """ Yield stair-step (x, y) polygons covering contiguous in-band columns (bin edges in real space). """
+        ox, oy = float(origin[0]), float(origin[1])
+        sx, sy = float(scale[0]), float(scale[1])
+        n_pos, n_t = int(mask.shape[0]), int(mask.shape[1])
+        ci: int = 0
+        while ci < n_t:
+            rows = np.where(np.isfinite(mask[:, ci]))[0]
+            if len(rows) == 0:
+                ci += 1
+                continue
+            run_cols: List[Tuple[int, int, int]] = []
+            while ci < n_t:
+                rows = np.where(np.isfinite(mask[:, ci]))[0]
+                if len(rows) == 0:
+                    break
+                run_cols.append((ci, int(rows[0]), int(rows[-1])))
+                ci += 1
+            ## END while ci < n_t....
+
+            lower_x: List[float] = []
+            lower_y: List[float] = []
+            upper_x: List[float] = []
+            upper_y: List[float] = []
+            for col_i, lo, hi in run_cols:
+                x0 = ox + (col_i * sx)
+                x1 = ox + ((col_i + 1) * sx)
+                y0 = oy + (lo * sy)
+                y1 = oy + ((hi + 1) * sy)
+                lower_x.extend([x0, x1])
+                lower_y.extend([y0, y0])
+                upper_x.extend([x0, x1])
+                upper_y.extend([y1, y1])
+            ## END for col_i, lo, hi in run_cols....
+
+            xs = np.asarray(lower_x + upper_x[::-1], dtype=float)
+            ys = np.asarray(lower_y + upper_y[::-1], dtype=float)
+            yield xs, ys
+        ## END while ci < n_t....
+
+
+    def build_display_text(self, included_keys: Optional[List[str]] = None) -> str:
+        """ builds the final display string to be rendered in the label.
+
+        included_keys: if provided, only include those field names (e.g. ['radon', 'speed']).
+            None means show all available fields. Unknown keys are ignored.
+        """
+        key_to_text = {'radon': self.radon_text, 'speed': self.speed_text, 'intercept': self.intercept_text}
+        if included_keys is None:
+            ordered_keys = ['radon', 'speed', 'intercept']
+        else:
+            seen = set()
+            ordered_keys = []
+            for k in included_keys:
+                if (k in key_to_text) and (k not in seen):
+                    ordered_keys.append(k)
+                    seen.add(k)
+            ## END for k in included_keys....
+
+        parts = [key_to_text[k] for k in ordered_keys if ((key_to_text[k] is not None) and (len(key_to_text[k]) > 0))]
         if (self.extra_text is not None) and (len(self.extra_text) > 0):
-            final_text = f"{final_text}\n{self.extra_text}"
-        return final_text
+            parts.append(self.extra_text)
+        return "\n".join(parts)
     
 
 
 # @define(slots=False, repr=False)
 class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
-    """ Adds the yellow Radon Transform result to the posterior heatmap.
+    """ Adds the yellow Radon Transform fit line and scoring band to the posterior heatmap.
+
+    Corner-score text (`radon` / speed / intercept labels) is owned by `OverlayLabelsPaginatedPlotDataProvider`;
+    this provider still builds `RadonTransformPlotData.radon_text` strings for that consumer.
 
     `.add_data_to_pagination_controller(...)` adds the result to the pagination controller
 
     Data:
         plots_data.radon_transform_data
     Plots:
-        plots['radon_transform']
-        
+        plots['radon_transform']  # {'line', 'band'} per data_idx
+
             _out_pagination_controller.plots_data.radon_transform_data = radon_transform_data
         _out_pagination_controller.plots['radon_transform'] = {}
 
@@ -1523,18 +1614,21 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
 
     from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import RadonTransformPlotDataProvider
 
-
+    History:
+        Corner `radon_text` artists were previously drawn here; stacking helpers
+        `_reposition_radon_text_below_wcorr` / `_overlay_stack_anchor_artist` / `_resolve_radon_label_bbox_y`
+        / `_axes_y_below_anchored_artist` removed when label ownership moved to OverlayLabels.
     """
     callback_identifier_string: str = 'plot_radon_transform_line_data'
-    plots_group_identifier_key: str = 'radon_transform' # _out_pagination_controller.plots['weighted_corr']
+    plots_group_identifier_key: str = 'radon_transform' # _out_pagination_controller.plots['radon_transform']
     plots_group_data_identifier_key: str = 'radon_transform_data'
     
-    provided_params: Dict[str, Any] = dict(enable_radon_transform_info = True)
+    provided_params: Dict[str, Any] = dict(enable_radon_transform_info=True, enable_radon_transform_line=True, enable_radon_transform_scoring_band=True, radon_transform_margin=4.0, radon_transform_n_neighbours=None)
     provided_plots_data: Dict[str, Any] = {'radon_transform_data': None}
     provided_plots: Dict[str, Any] = {'radon_transform': {}}
 
-    column_names: List[str] = ['score', 'velocity', 'intercept', 'speed']
-    
+    column_names: List[str] = ['radon', 'velocity', 'intercept', 'speed']
+
 
     @classmethod
     def get_provided_callbacks(cls) -> Dict[str, Dict]:
@@ -1542,8 +1636,9 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
                 {'plot_radon_transform_line_data': cls._callback_update_curr_single_epoch_slice_plot}
         }
 
+
     @classmethod
-    def _subfn_build_radon_transform_plotting_data(cls, active_filter_epochs_df: pd.DataFrame, num_filter_epochs: int, time_bin_containers: List["BinningContainer"], radon_transform_column_names: Optional[List[str]]=None):
+    def _subfn_build_radon_transform_plotting_data(cls, active_filter_epochs_df: pd.DataFrame, num_filter_epochs: int, time_bin_containers: List["BinningContainer"], radon_transform_column_names: Optional[List[str]]=None, pos_bin_edges: Optional[NDArray]=None, n_neighbours: Optional[int]=None):
         """ Builds the Radon-transform data to a single decoder.
         
         2023-05-30 - Add the radon-transformed linear fits to each epoch to the stacked epoch plots:
@@ -1551,7 +1646,7 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
         Usage:
             from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import _build_radon_transform_plotting_data
             
-            radon_transform_data = _build_radon_transform_plotting_data(active_filter_epochs_df = curr_results_obj.active_filter_epochs.to_dataframe().copy(),
+            radon_transform_data = _build_radon_transform_plotting_data(active_filter_epochs_df = ensure_dataframe(curr_results_obj.active_filter_epochs).copy(),
                 num_filter_epochs = ,
                 time_bin_containers = curr_results_obj.all_included_filter_epochs_decoder_result.time_bin_containers)
 
@@ -1559,94 +1654,113 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
         _build_radon_transform_plotting_data
 
         RadonTransformPlotDataProvider._subfn_build_radon_transform_plotting_data
+
+        radon_transform_column_names: display-text allow-list (e.g. ['radon'] or ['radon','speed','intercept']).
+            Structural columns velocity/intercept/speed are always loaded from the DF for the fit line.
+            The radon quality value is read from DF column `'score'` (pipeline/radon_transform naming).
+
+        Geometry note: `radon_transform` returns `-velocity` while `intercept` was fit with the un-negated slope,
+        so the correct real-space line is `y = intercept - velocity_df * t`.
         
         """
         if radon_transform_column_names is None:
-            radon_transform_column_names = deepcopy(cls.column_names) #['score', 'velocity', 'intercept', 'speed'] # use default
-            
-        # `active_filter_epochs_df` native columns approach
-        if not np.isin(radon_transform_column_names, active_filter_epochs_df.columns).all():
-            print(f'no radon transform columns present in the the active_filter_epochs_df. Skipping.')
-            radon_transform_data = None
+            display_text_keys = deepcopy(cls.column_names) #['radon', 'velocity', 'intercept', 'speed'] # use default
         else:
-            if len(radon_transform_column_names) == 0:
-                return None ## no allowed columns
-            
-            epochs_linear_fit_df = active_filter_epochs_df[radon_transform_column_names].copy() # get the `epochs_linear_fit_df` as a subset of the filter epochs df
-            #TODO 2024-11-25 11:59: - [ ] Error, hard-coded names assume that we want to plot all four columns!
-            
-            score_col_name, velocity_col_name, intercept_col_name, speed_col_name = radon_transform_column_names # extract the column names from the provided list
-            # epochs_linear_fit_df approach
-            assert num_filter_epochs == np.shape(epochs_linear_fit_df)[0]
+            display_text_keys = deepcopy(radon_transform_column_names)
 
-            radon_transform_data = {}
+        if len(display_text_keys) == 0:
+            return None ## no allowed display columns
 
-            for epoch_idx, epoch_vel, epoch_intercept, epoch_score, epoch_speed in zip(np.arange(num_filter_epochs), epochs_linear_fit_df[velocity_col_name].values, epochs_linear_fit_df[intercept_col_name].values, epochs_linear_fit_df[score_col_name].values, epochs_linear_fit_df[speed_col_name].values):
-                # build the discrete line over the centered time bins:
-                # nt: int = time_bin_containers[epoch_idx].num_bins # .step, .variable_extents
-                # dt: float = time_bin_containers[epoch_idx].edge_info.step
-                # half_dt: float = (0.5 * dt)
-                # epoch_time_bin_edges = time_bin_containers[epoch_idx].edges
-                # t_start, t_end = epoch_time_bin_edges[0], epoch_time_bin_edges[-1]
+        # Structural columns required for the radon fit line (independent of display-text subset)
+        structural_col_names = ['velocity', 'intercept', 'speed']
+        required_df_col_names = deepcopy(structural_col_names)
+        # DF column is still named 'score'; load it when radon text is requested or the column is present
+        if ('radon' in display_text_keys) or ('score' in active_filter_epochs_df.columns):
+            if 'score' in active_filter_epochs_df.columns:
+                required_df_col_names = ['score'] + structural_col_names
 
+        # `active_filter_epochs_df` native columns approach — require structural cols, not the display subset
+        if not np.isin(structural_col_names, active_filter_epochs_df.columns).all():
+            print(f'no radon transform structural columns (velocity/intercept/speed) present in the active_filter_epochs_df. Skipping.')
+            return None
 
-                # ## 2024-05-06 - Compute new epoch_intercepts aligned with the proper time bin. The ones computed are aligned with (0, 0)
-                epoch_time_bin_centers = deepcopy(time_bin_containers[epoch_idx].centers)
-                t_start, t_end = epoch_time_bin_centers[0], epoch_time_bin_centers[-1]
-                # epoch_intercept_old = epoch_intercept
-                # epoch_intercept = epoch_intercept_old - (epoch_vel * epoch_time_bin_centers[0])
+        epochs_linear_fit_df = active_filter_epochs_df[[c for c in required_df_col_names if c in active_filter_epochs_df.columns]].copy()
+        assert num_filter_epochs == np.shape(epochs_linear_fit_df)[0]
 
-                # duration: float = t_end - t_start
-                # time_bin_containers[epoch_idx].edge_info
-                # time_mid: float = nt * dt / 2
-                
-                ## Hacky `epoch_time_bins` methods that might have been used to work around a bug in plotting the posterior
-                # epoch_time_bins = time_bin_containers[epoch_idx].centers
-                # epoch_time_bins = epoch_time_bins - epoch_time_bins[0] # all values should be relative to the start of the epoch - TODO NOTE: this makes it so t=0.0 is the center of the first time bin:
-                #TODO 2024-02-15 12:19: - [ ] MAYBE THE CENTER of the epoch, not the start!!
-                # epoch_time_bins = epoch_time_bins - time_mid
-                # Try subtracting another half o a time bin width just for fun:
-                # epoch_time_bins = epoch_time_bins - (0.5 * dt)
+        display_key_set = set(display_text_keys)
+        want_radon_text: bool = ('radon' in display_key_set)
+        want_speed_text: bool = ('speed' in display_key_set)
+        want_intercept_text: bool = ('intercept' in display_key_set)
 
-                # # epoch_intercept occurs at the left edge of the epoch, meaning t=0.0 relative times:
-                # epoch_time_bins = time_bin_containers[epoch_idx].edges
-                # epoch_time_bins = epoch_time_bins - epoch_time_bins[0] # all values should be relative to the start of the epoch 
+        # Scoring-band geometry (optional): needs pos bin edges + n_neighbours
+        xbin = None
+        dx: Optional[float] = None
+        x0_center: Optional[float] = None
+        n_pos: Optional[int] = None
+        resolved_n_neighbours: Optional[int] = None
+        if pos_bin_edges is not None:
+            xbin = np.asarray(pos_bin_edges, dtype=float)
+            dx = float(np.nanmean(np.diff(xbin)))
+            x0_center = float(xbin[0]) + (dx / 2.0)
+            n_pos = int(len(xbin) - 1)
+            if n_neighbours is not None:
+                resolved_n_neighbours = int(n_neighbours)
 
-                # epoch_line_fn = lambda t: (epoch_vel * (t - epoch_time_bins[0])) + epoch_intercept
-                # epoch_line_eqn = (epoch_vel * epoch_time_bins) + epoch_intercept
+        radon_transform_data = {}
 
-                # first_bin_center_epoch_intercept: float = epoch_intercept + (epoch_vel * half_dt)
-                # epoch_line_fn = lambda t: (epoch_vel * (t - t_start)) + epoch_intercept # first_bin_center_epoch_intercept
-                # epoch_line_fn = lambda t, vel_bound=epoch_vel, t_start_bound=t_start, icpt_bound=epoch_intercept: (vel_bound * (t - t_start_bound)) + icpt_bound # Attempt to fix the issue with the function by binding each loop variable as a default value.
+        has_score_col: bool = ('score' in epochs_linear_fit_df.columns) # DF column name from radon_transform
+        for epoch_idx in np.arange(num_filter_epochs):
+            epoch_vel = epochs_linear_fit_df['velocity'].values[epoch_idx]
+            epoch_intercept = epochs_linear_fit_df['intercept'].values[epoch_idx]
+            epoch_speed = epochs_linear_fit_df['speed'].values[epoch_idx]
+            epoch_radon = epochs_linear_fit_df['score'].values[epoch_idx] if has_score_col else None
 
-                epoch_line_fn = lambda t, vel_bound=epoch_vel, t_start_bound=t_start, icpt_bound=epoch_intercept: (vel_bound * t) + icpt_bound # Attempt to fix the issue with the function by binding each loop variable as a default value.
+            # ## 2024-05-06 - Compute new epoch_intercepts aligned with the proper time bin. The ones computed are aligned with (0, 0)
+            epoch_time_bin_centers = deepcopy(time_bin_containers[epoch_idx].centers)
+            t_start, t_end = epoch_time_bin_centers[0], epoch_time_bin_centers[-1]
 
-                # # epoch_line_eqn = (epoch_vel * epoch_time_bins) + first_bin_center_epoch_intercept
-                # epoch_line_eqn = np.array([epoch_line_fn(x) for x in time_bin_containers[epoch_idx].centers])
-                # epoch_line_fn = lambda t: (epoch_vel * t) + epoch_intercept # first_bin_center_epoch_intercept
-                # epoch_line_eqn = (epoch_vel * epoch_time_bins) + first_bin_center_epoch_intercept
-                epoch_line_eqn = np.array([epoch_line_fn(x) for x in time_bin_containers[epoch_idx].centers]) # this works when plotted with 
+            # DF stores -velocity (sign flip on return) with intercept fit to +velocity; geometric line is intercept - velocity_df * t
+            epoch_line_fn = lambda t, vel_bound=epoch_vel, t_start_bound=t_start, icpt_bound=epoch_intercept: icpt_bound - (vel_bound * t)
+            epoch_line_eqn = np.array([epoch_line_fn(x) for x in time_bin_containers[epoch_idx].centers])
 
-                # resample at midpoints
-                with np.printoptions(precision=3, suppress=True, threshold=5):
-                    score_text = f"score: " + str(np.array([epoch_score])).lstrip("[").rstrip("]") # output is just the number, as initially it is '[0.67]' but then the [ and ] are stripped.
+            band_polygons: Optional[List[Tuple[NDArray, NDArray]]] = None
+            if (xbin is not None) and (dx is not None) and (x0_center is not None) and (n_pos is not None) and (resolved_n_neighbours is not None):
+                best_y_line_idxs = np.rint((epoch_line_eqn - x0_center) / dx).astype(int)
+                mask = RadonTransformPlotData._build_scoring_band_mask(best_y_line_idxs=best_y_line_idxs, n_pos=n_pos, n_neighbours=resolved_n_neighbours)
+                edges = np.asarray(time_bin_containers[epoch_idx].edges, dtype=float)
+                dt: float = float(np.nanmedian(np.diff(edges))) if (len(edges) > 1) else 1.0
+                band_polygons = list(RadonTransformPlotData._iter_scoring_band_polygons(mask=mask, origin=(float(edges[0]), float(xbin[0])), scale=(dt, dx)))
+
+            # resample at midpoints — only populate text for keys in the display allow-list
+            with np.printoptions(precision=3, suppress=True, threshold=5):
+                if want_radon_text and (epoch_radon is not None):
+                    radon_text = f"radon: " + str(np.array([epoch_radon])).lstrip("[").rstrip("]") # output is just the number, as initially it is '[0.67]' but then the [ and ] are stripped.
+                else:
+                    radon_text = ''
+                if want_speed_text:
                     speed_text = f"speed: " + str(np.array([epoch_speed])).lstrip("[").rstrip("]")
+                else:
+                    speed_text = ''
+                if want_intercept_text:
                     intercept_text = f"intcpt: " + str(np.array([epoch_intercept])).lstrip("[").rstrip("]")
+                else:
+                    intercept_text = ''
 
-                radon_transform_data[epoch_idx] = RadonTransformPlotData(line_y=epoch_line_eqn, line_fn=epoch_line_fn, score_text=score_text, speed_text=speed_text, intercept_text=intercept_text, extra_text=None)
+            radon_transform_data[epoch_idx] = RadonTransformPlotData(line_y=epoch_line_eqn, line_fn=epoch_line_fn, radon_text=radon_text, speed_text=speed_text, intercept_text=intercept_text, extra_text=None, band_polygons=band_polygons, n_neighbours=resolved_n_neighbours)
+        ## END for epoch_idx in np.arange(num_filter_epochs)....
 
         return radon_transform_data
 
 
     @classmethod
-    def decoder_build_single_radon_transform_data(cls, curr_results_obj, included_columns=None):
+    def decoder_build_single_radon_transform_data(cls, curr_results_obj, included_columns=None, pos_bin_edges=None, n_neighbours=None):
         """ builds for a single decoder. """
         if included_columns is not None:
             included_columns = [v for v in deepcopy(cls.column_names) if v in included_columns] # only allow the included columns
         else:
             included_columns = deepcopy(cls.column_names) # allow all default column names
         
-        curr_radon_transform_column_names: List[str] = deepcopy(included_columns) #['score', 'velocity', 'intercept', 'speed']
+        curr_radon_transform_column_names: List[str] = deepcopy(included_columns) #['radon', 'velocity', 'intercept', 'speed']
         num_filter_epochs:int = curr_results_obj.num_filter_epochs # AttributeError: 'LeaveOneOutDecodingAnalysisResult' object has no attribute 'num_filter_epochs'
         # num_filter_epochs:int = len(curr_results_obj.active_filter_epochs) # LeaveOneOutDecodingAnalysisResult does have this though
         
@@ -1657,7 +1771,8 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
 
         return cls._subfn_build_radon_transform_plotting_data(active_filter_epochs_df=active_filter_epochs_df.copy(),
                                                                     num_filter_epochs=num_filter_epochs, time_bin_containers=time_bin_containers,
-                                                                    radon_transform_column_names=curr_radon_transform_column_names)
+                                                                    radon_transform_column_names=curr_radon_transform_column_names,
+                                                                    pos_bin_edges=pos_bin_edges, n_neighbours=n_neighbours)
             
     
 
@@ -1698,7 +1813,7 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
         for a_name in track_templates.get_decoder_names():
             curr_results_obj = decoder_decoded_epochs_result_dict[a_name]
             # curr_radon_transform_column_names: List[str] = decoder_radon_transform_result_columns_dict[a_name]
-            curr_radon_transform_column_names: List[str] = deepcopy(included_columns) #['score', 'velocity', 'intercept', 'speed']
+            curr_radon_transform_column_names: List[str] = deepcopy(included_columns) #['radon', 'velocity', 'intercept', 'speed']
             # print(f'curr_radon_transform_column_names: {curr_radon_transform_column_names}')
             num_filter_epochs:int = curr_results_obj.num_filter_epochs
             time_bin_containers: List[BinningContainer] = deepcopy(curr_results_obj.time_bin_containers)
@@ -1718,90 +1833,66 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
 
     @classmethod
     def _callback_update_curr_single_epoch_slice_plot(cls, curr_ax, params: "VisualizationParameters", plots_data: "RenderPlotsData", plots: "RenderPlots", ui: "PhoUIContainer", data_idx:int, curr_time_bins, *args, epoch_slice=None, curr_time_bin_container=None, **kwargs): # curr_posterior, curr_most_likely_positions, debug_print:bool=False
-        """ 2023-05-30 - Based off of `_helper_update_decoded_single_epoch_slice_plot` to enable plotting radon transform lines on paged decoded epochs
-
-        Needs only: curr_time_bins, plots_data, i
-        Accesses: plots_data.epoch_slices[i,:], plots_data.global_pos_df, params.variable_name, params.xbin, params.enable_flat_line_drawing
-
-        Called with:
-
-        self.params, self.plots_data, self.plots, self.ui = a_callback(curr_ax, self.params, self.plots_data, self.plots, self.ui, curr_slice_idxs, curr_time_bins, curr_posterior, curr_most_likely_positions, debug_print=self.params.debug_print)
-
-        
+        """ Draw radon fit line + scoring band only. Corner labels are owned by OverlayLabelsPaginatedPlotDataProvider.
         """
-        from neuropy.utils.matplotlib_helpers import add_inner_title
-        from neuropy.utils.matplotlib_helpers import ValueFormatter
-        from neuropy.utils.matplotlib_helpers import AnchoredCustomText
+        from matplotlib.patches import Polygon
 
         def _subfn_build_kwargs(curr_ax):
-            # line_alpha = 0.2  # Faint line
-            # marker_alpha = 0.8  # More opaque markers
+            radon_theme_color: str = '#ffee00' ## a dark yellow/orange
+            # Solid yellow line (same theme as former radon score text stroke)
+            line_kwargs = dict(scalex=False, scaley=False, label='computed radon transform', linestyle='-', linewidth=0.5, color=radon_theme_color, alpha=0.85, marker=None, zorder=3)
 
-            line_alpha = 0.8  # Faint line
-            marker_alpha = 0.8  # More opaque markers
-            text_kwargs = dict(strokewidth=5, stroke_foreground='k', stroke_alpha=0.85, text_foreground='#e5ff00', text_alpha=0.8)
+            fn_rgb255_to_rgbF = lambda arr: [(float(v)/float(255)) for v in arr]
+            fRGB_band_facecolor = fn_rgb255_to_rgbF([235, 192, 52])
+            fRGB_band_edgecolor = fn_rgb255_to_rgbF([235, 177, 52])
             
-            # Get the axes bounding box in figure coordinates
-            a_fig = curr_ax.get_figure()
-            bbox = curr_ax.get_position()
-            half_x_margin_width = (1.0 - bbox.width) / 2.0
-            half_y_margin_width = (1.0 - bbox.ymax) / 2.0
-            bbox_offset_magnitude: Tuple[float,float] = (half_x_margin_width, half_y_margin_width)
-            # bbox_offset_magnitude: float = params.setdefault('bbox_offset_magnitude', 0.075)
+            band_kwargs = dict(facecolor=(*fRGB_band_facecolor, 0.35), edgecolor=(*fRGB_band_edgecolor, 0.85), linewidth=1.0)
 
-            ## Positioning kwargs:
-            text_kwargs |= dict(loc='upper left', 
-                                    # horizontalalignment='center', ## DOES NOTHING?
-                                    #verticalalignment='center', ## BREAKS IT
-                                    # multialignment='r', ## BREAKS IT
-                                    # horizontalalignment='right',  
-                                    rotation=45, #transform=curr_ax.transAxes,
-                                    # bbox_to_anchor=(-bbox_offset_magnitude, (1.0 + bbox_offset_magnitude)), bbox_transform=curr_ax.transAxes,                        
-                                    bbox_to_anchor=(-bbox_offset_magnitude[0], (1.0 + bbox_offset_magnitude[1])), bbox_transform=curr_ax.transAxes, transform=a_fig.transFigure,
-                                    ) # oriented in upper-right corner, at a diagonal angle
-            
-
-            plot_kwargs = dict(scalex=False, scaley=False, label=f'computed radon transform', linestyle='none', linewidth=0, color='#e5ff00', alpha=line_alpha,
-                                marker='+', markersize=2, markerfacecolor='#e5ff00', markeredgecolor='#e5ff00') # , markerfacealpha=marker_alpha, markeredgealpha=marker_alpha
-
-            return text_kwargs, plot_kwargs
+            return line_kwargs, band_kwargs
 
 
         # BEGIN FUNCTION BODY ________________________________________________________________________________________________ #
-        text_kwargs, plot_kwargs = _subfn_build_kwargs(curr_ax)
-        debug_print = kwargs.pop('debug_print', True)
+        line_kwargs, band_kwargs = _subfn_build_kwargs(curr_ax)
+        debug_print = kwargs.pop('debug_print', False)
 
         ## Extract the visibility:
         should_enable_radon_transform_info: bool = params.enable_radon_transform_info
-        use_AnchoredCustomText: bool = params.setdefault('use_AnchoredCustomText', True)
-        if use_AnchoredCustomText:
-            custom_value_formatter = ValueFormatter()
-        else:
-            custom_value_formatter = None
-
+        should_enable_radon_transform_line: bool = bool(params.setdefault('enable_radon_transform_line', True)) and should_enable_radon_transform_info
+        should_enable_radon_transform_scoring_band: bool = bool(params.setdefault('enable_radon_transform_scoring_band', True)) and should_enable_radon_transform_info
 
         if debug_print:
             print(f'{params.name}: _callback_update_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})')
         
-        # Add replay score text to top-right corner:
-        final_text =  plots_data.radon_transform_data[data_idx].build_display_text()
-
         extant_plots = plots[cls.plots_group_identifier_key].get(data_idx, {})
         extant_line = extant_plots.get('line', None)
-        extant_score_text = extant_plots.get('score_text', None)
-        # plot the radon transform line on the epoch:    
-        if (extant_line is not None) or (extant_score_text is not None):
-            # already exists, clear the existing ones. 
-            # Let's assume we want to remove the 'Quadratic' line (line2)
+        extant_band = extant_plots.get('band', None)
+        # Legacy key may remain from older pages; drop orphaned radon_text if present
+        extant_radon_text = extant_plots.get('radon_text', None)
+        if (extant_line is not None) or (extant_band is not None) or (extant_radon_text is not None):
             if extant_line is not None:
                 extant_line.remove()
             extant_line = None
-            if extant_score_text is not None:
-                extant_score_text.remove()
-            extant_score_text = None
-            # Is .clear() needed? Why doesn't it remove the heatmap as well?
-            # curr_ax.clear()
-            pass
+            if extant_radon_text is not None:
+                extant_radon_text.remove()
+            extant_radon_text = None
+            if extant_band is not None:
+                for band_artist in list(extant_band):
+                    band_artist.remove()
+                ## END for band_artist in list(extant_band)....
+            extant_band = None
+
+        # Soft-guard: never let a missing/partial radon dataset raise here, since (with should_suppress_callback_exceptions=False) that would abort every later on_render_page callback (overlay labels, heuristics, ...) for this axis.
+        radon_transform_data = getattr(plots_data, 'radon_transform_data', None)
+        radon_data_item = None
+        if (radon_transform_data is not None) and (len(radon_transform_data) > 0):
+            radon_data_item = radon_transform_data.get(data_idx, None)
+        if radon_data_item is None:
+            if should_enable_radon_transform_info and debug_print:
+                n_entries = (len(radon_transform_data) if (radon_transform_data is not None) else 0)
+                print(f'WARNING: RadonTransformPlotDataProvider: plots_data.radon_transform_data ({n_entries} entries) has no entry for data_idx: {data_idx}. Skipping radon line/band for this axis.')
+            plots[cls.plots_group_identifier_key][data_idx] = {'line': None, 'band': []}
+            return params, plots_data, plots, ui
+        ## END if radon_data_item is None...
 
         if curr_time_bin_container is not None:
             actual_time_bins = curr_time_bin_container.centers
@@ -1816,113 +1907,50 @@ class RadonTransformPlotDataProvider(PaginatedPlotDataProvider):
                 
             actual_time_bins = deepcopy(curr_time_bins)
 
-        ## Plot the line plot. Could update this like I did for the text?        
-        if should_enable_radon_transform_info:
-            ## Perform plotting of the radon transform lines:
-            if extant_line is not None:
-                # extant_line.remove()
-                if extant_line.axes is None:
-                    # Re-add the line to the axis if necessary
-                    curr_ax.add_artist(extant_line)
-            
+        # Scoring band (orange stair-step polygons) — below the yellow line
+        radon_band_artists = []
+        if should_enable_radon_transform_scoring_band:
+            band_polygons = getattr(radon_data_item, 'band_polygons', None)
+            if band_polygons is not None:
+                for xs, ys in band_polygons:
+                    poly = Polygon(np.column_stack([xs, ys]), closed=True, **band_kwargs, zorder=2)
+                    curr_ax.add_patch(poly)
+                    radon_band_artists.append(poly)
+                ## END for xs, ys in band_polygons....
 
-                # curr_line_y = np.array([plots_data.radon_transform_data[data_idx].line_fn(x) for x in actual_time_bins]) # dynamic line computed from function
-                curr_line_y = plots_data.radon_transform_data[data_idx].line_y
-                real_line_extrapolated_t = np.squeeze(curr_time_bins)
-                real_line_extrapolated_x = np.interp(real_line_extrapolated_t, xp=np.squeeze(actual_time_bins), fp=np.squeeze(curr_line_y))
-
-                extant_line.set_data(real_line_extrapolated_t, real_line_extrapolated_x)
-                # extant_line.set_data(actual_time_bins, curr_line_y)
-                # extant_line.set_data(curr_time_bins, plots_data.radon_transform_data[data_idx].line_y)
-                radon_transform_plot = extant_line
-            else:
-                # exception from below: `ValueError: x and y must have same first dimension, but have shapes (4,) and (213,)`
-                # radon_transform_plot, = curr_ax.plot(curr_time_bins, plots_data.radon_transform_data[data_idx].line_y, **plot_kwargs) # exception: Can not put single artist in more than one figure
-
-                # curr_line_y = np.array([plots_data.radon_transform_data[data_idx].line_fn(x) for x in actual_time_bins]) # dynamic line computed from function
-                curr_line_y = plots_data.radon_transform_data[data_idx].line_y
-                real_line_extrapolated_t = np.squeeze(curr_time_bins)
-                real_line_extrapolated_x = np.interp(real_line_extrapolated_t, xp=np.squeeze(actual_time_bins), fp=np.squeeze(curr_line_y))
-
-                radon_transform_plot, = curr_ax.plot(real_line_extrapolated_t, real_line_extrapolated_x, **plot_kwargs)
-
-                # radon_transform_plot, = curr_ax.plot(actual_time_bins, curr_line_y, **plot_kwargs)
+        ## Plot the yellow geometric radon line
+        if should_enable_radon_transform_line:
+            curr_line_y = radon_data_item.line_y
+            real_line_extrapolated_t = np.squeeze(curr_time_bins)
+            real_line_extrapolated_x = np.interp(real_line_extrapolated_t, xp=np.squeeze(actual_time_bins), fp=np.squeeze(curr_line_y))
+            radon_transform_plot, = curr_ax.plot(real_line_extrapolated_t, real_line_extrapolated_x, **line_kwargs)
         else:
-            ## Remove the existing one
-            if extant_line is not None:
-                extant_line.remove()
             radon_transform_plot = None
 
-
-        # Text Labels ________________________________________________________________________________________________________ #
-        if (extant_score_text is not None):
-            # already exists, update the existing one:
-            assert isinstance(extant_score_text, (AnchoredText, AnchoredCustomText)), f"extant_score_text is of type {type(extant_score_text)} but is expected to be of type AnchoredText."
-            anchored_text: Union[AnchoredText, AnchoredCustomText] = extant_score_text
-
-            if should_enable_radon_transform_info:
-                # if we want to see the radon transform info:
-                if anchored_text.axes is None:
-                    # Re-add the anchored text if necessary
-                    curr_ax.add_artist(anchored_text)
-
-                # Update the text afterwards:
-                if use_AnchoredCustomText:
-                    # anchored_text.update_text(unformatted_text_block=final_text) ## Update is currently broken
-                    anchored_text.remove()
-                    anchored_text = None
-                    anchored_text = add_inner_title(curr_ax, final_text, use_AnchoredCustomText=use_AnchoredCustomText, custom_value_formatter=custom_value_formatter, **text_kwargs)
-                    anchored_text.patch.set_ec("none")
-                    anchored_text.set_alpha(0.4)
-                else:
-                    anchored_text.txt.set_text(final_text)
-
-
-            else:
-                ## Otherwise we need to hide the existing text or remove it:
-                if curr_ax.axes is not None:
-                    anchored_text.remove() # remove it
-                anchored_text = None
-
-        else:
-            ## Create a new one:
-            if should_enable_radon_transform_info:
-                # if we want to see the radon transform info:
-                anchored_text: Union[AnchoredText, AnchoredCustomText] = add_inner_title(curr_ax, final_text, use_AnchoredCustomText=use_AnchoredCustomText, custom_value_formatter=custom_value_formatter, **text_kwargs)
-                anchored_text.patch.set_ec("none")
-                anchored_text.set_alpha(0.4)
-            else:
-                anchored_text = None # remain with no score text
-
-
-        # Store the plot objects for future updates:
-        plots[cls.plots_group_identifier_key][data_idx] = {'line':radon_transform_plot, 'score_text':anchored_text}
+        # Store the plot objects for future updates (text labels live under plots['overlay_labels']):
+        plots[cls.plots_group_identifier_key][data_idx] = {'line': radon_transform_plot, 'band': radon_band_artists}
         
         if debug_print:
             print(f'\t success!')
-
-        # If you are in an interactive environment, you might need to refresh the figure.
-        # curr_ax.figure.canvas.draw()
 
         return params, plots_data, plots, ui
 
 
 
 
-
-
-
-
-
-
 # ==================================================================================================================== #
-# Score: Weighted Correlation                                                                                          #
+# Overlay Labels (wcorr / heuristic / radon corner text)                                                               #
 # ==================================================================================================================== #
 is_integer = lambda v: isinstance(v, (int, np.integer))
 is_float = lambda v: isinstance(v, (float, np.floating))
 
 @define(slots=False, repr=False)
-class WeightedCorrelationPlotData:
+class OverlayLabelsPlotData:
+    """ Per-epoch DF-derived corner-label strings (wcorr / heuristic scores).
+
+    History:
+        Formerly named `WeightedCorrelationPlotData`.
+    """
 
     data_values_dict: Dict[str, Optional[Any]] = field(factory=dict)
     column_formatting_fn_dict: Dict[str, Optional[Callable]] = field(factory=dict)
@@ -1934,20 +1962,27 @@ class WeightedCorrelationPlotData:
     should_include_epoch_times: bool = field(default=False)
     
     ## class properties:
+    # Outward-facing label themes: wcorr block (blue) vs heuristic scores (green)
+    # ClassVar so attrs does not turn these into instance fields (cls.WCORR_LABEL_KEYS must work)
+    WCORR_LABEL_KEYS: ClassVar[List[str]] = ['wcorr', 'best_overall_wcorr', 'P_decoder', 'pearsonr']
+    HEURISTIC_LABEL_KEYS: ClassVar[List[str]] = [
+        'travel', 'coverage', 'avg_jump_cm', 'max_jump', 'max_jump_cm', 'max_jump_cm_per_sec', 'ratio_jump_valid_bins',
+        'total_congruent_direction_change', 'longest_sequence_length',
+        'continuous_seq_sort', 'continuous_seq_len_ratio_no_repeats', 'main_contiguous_subsequence_len',
+        'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_len_ratio_ignoring_intrusions_and_repeats', 'mseq_tcov', 'mseq_dtrav',
+        'forwardicity',
+    ]
+
     @classmethod
     def get_column_names(cls) -> List[str]:
         """ any possible column that you might want to include from the dataframe can be hard-coded here in each derived class 
         """
         # from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import HeuristicReplayScoring
         
-        return ['wcorr', 'P_decoder', 'pearsonr',
-                'travel', 'coverage', 'avg_jump_cm', 'max_jump', 'max_jump_cm', 'max_jump_cm_per_sec', 'ratio_jump_valid_bins',
-                'total_congruent_direction_change', 'longest_sequence_length', # 'continuous_seq_sort', 'continuous_seq_len_ratio_no_repeats', 'main_contiguous_subsequence_len',
-                'mseq_len', 'mseq_len_ignoring_intrusions', 'mseq_len_ignoring_intrusions_and_repeats', 'mseq_len_ratio_ignoring_intrusions_and_repeats', 'mseq_tcov', 'mseq_dtrav', 'mseq_dtrav',
-        ] #+ HeuristicReplayScoring.get_all_score_computation_col_names()
+        return list(cls.WCORR_LABEL_KEYS) + list(cls.HEURISTIC_LABEL_KEYS)
 
     @classmethod
-    def init_from_df_row_tuple_and_formatting_fn_dict(cls, a_tuple: Tuple, column_formatting_fn_dict: Dict[str, Optional[Callable]]) -> "WeightedCorrelationPlotData":
+    def init_from_df_row_tuple_and_formatting_fn_dict(cls, a_tuple: Tuple, column_formatting_fn_dict: Dict[str, Optional[Callable]]) -> "OverlayLabelsPlotData":
         a_tuple_dict = a_tuple._asdict()
         all_df_column_keys: List[str] = list(a_tuple_dict.keys())
         curr_formatted_strings = {k:column_formatting_fn_dict[k](v) for k,v in a_tuple_dict.items() if ((k in column_formatting_fn_dict) and (column_formatting_fn_dict.get(k, None) is not None))}
@@ -1959,7 +1994,7 @@ class WeightedCorrelationPlotData:
     
 
     @classmethod
-    def init_batch_from_epochs_df(cls, active_filter_epochs_df: pd.DataFrame, should_include_epoch_times:bool=False, included_columns=None) -> Dict[float, "WeightedCorrelationPlotData"]:
+    def init_batch_from_epochs_df(cls, active_filter_epochs_df: pd.DataFrame, should_include_epoch_times:bool=False, included_columns=None) -> Dict[float, "OverlayLabelsPlotData"]:
         if included_columns is not None:
             included_columns = [v for v in deepcopy(cls.get_column_names()) if v in included_columns] # only allow the included columns
         else:
@@ -1996,6 +2031,7 @@ class WeightedCorrelationPlotData:
 
             column_formatting_fn_dict = {'start':None, 'stop':None, 'label':None, 'duration':None,
                 'wcorr': (lambda v:f"wcorr: {default_float_formatting_fn(v)}"),
+                'best_overall_wcorr': (lambda v:f"best_overall_wcorr: {default_float_formatting_fn(v)}"),
                 'P_decoder':(lambda v:f"$P_i$: {default_float_formatting_fn(v)}"),
                 'pearsonr':(lambda v:f"$\\rho$: {default_float_formatting_fn(v)}"),
                 'travel':(lambda v:f"travel: {default_float_formatting_fn(v)}"),
@@ -2005,7 +2041,7 @@ class WeightedCorrelationPlotData:
                 'max_jump_cm':(lambda v:f"max_jump_cm: {default_float_formatting_fn(v)}"),
                 'max_jump_cm_per_sec':(lambda v:f"max_jump_cm: {default_float_formatting_fn(v)}"),
                 'ratio_jump_valid_bins':(lambda v:f"max_jump_cm: {default_float_formatting_fn(v)}"),
-                'total_congruent_direction_change':(lambda v:f"tot_$\Delta$_con_dir: {default_float_formatting_fn(v)}"),
+                'total_congruent_direction_change':(lambda v:f"tot_$\\Delta$_con_dir: {default_float_formatting_fn(v)}"),
                 'longest_sequence_length':(lambda v:f"longest_seq: {default_int_formatting_fn(v)}"),
                 # 'continuous_seq_sort':(lambda v:f"seq_srt: {default_float_formatting_fn(v)}"),
                 'continuous_seq_sort':default_smart_formatting_fn_factory(short_name='seq_srt'),
@@ -2017,7 +2053,8 @@ class WeightedCorrelationPlotData:
                 'mseq_len_ignoring_intrusions_and_repeats':default_smart_formatting_fn_factory(short_name='mseq_len_-intru_-repeats'),
                 'mseq_len_ratio_ignoring_intrusions_and_repeats':default_smart_formatting_fn_factory(short_name='mseq_len_ratio_-intru_-repeats'),
                 'mseq_tcov':default_smart_formatting_fn_factory(short_name='mseq_tcov'),
-                'mseq_dtrav':default_smart_formatting_fn_factory(short_name='mseq_dtrav'),                            
+                'mseq_dtrav':default_smart_formatting_fn_factory(short_name='mseq_dtrav'),
+                'forwardicity':default_smart_formatting_fn_factory(short_name='fwdicty'),
             }
 
             # actually_present_column_formatting_fn_dict = {k:v for k, v in column_formatting_fn_dict.items() if k in actually_present_df_column_names} # this version requires all columns to be defined in the above  `column_formatting_fn_dict`, see below
@@ -2030,59 +2067,145 @@ class WeightedCorrelationPlotData:
         return wcorr_data
 
 
-    def build_display_text(self) -> str:
-        """ builds the final display string to be rendered in the label. """
-        formatted_data_strings_values: List[str] = [v for v in self.data_formatted_strings_dict.values() if ((v is not None) and (len(v) > 0))]
+    def build_display_text(self, included_keys: Optional[List[str]] = None) -> str:
+        """ builds the final display string to be rendered in the label.
+
+        included_keys: if provided, only include those field names (e.g. ['wcorr', 'pearsonr']).
+            None means show all available fields. Unknown keys are ignored.
+        """
+        if included_keys is None:
+            formatted_items = list(self.data_formatted_strings_dict.items())
+        else:
+            included_set = set(included_keys)
+            formatted_items = [(k, v) for k, v in self.data_formatted_strings_dict.items() if k in included_set]
+
+        formatted_data_strings_values: List[str] = [v for k, v in formatted_items if ((v is not None) and (len(v) > 0))]
         return "\n".join(formatted_data_strings_values)
     
 
     
 
 # @define(slots=False, repr=False)
-class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
-    """ NOTE: This class currently provides more than just weighted correlation data, in fact it is suitable for rendering any subplot-dependent computed quantity.
-    Currently displays: WCorr, P_decoder (1D decoder probability of the four different decoders), simple correlation pearson r value
+class OverlayLabelsPaginatedPlotDataProvider(PaginatedPlotDataProvider):
+    """ Corner-score overlay labels for paginated decoded-epoch slices.
+
+    Draws stacked AnchoredCustomText blocks: wcorr (blue), heuristic scores (green), radon (yellow).
+    Radon line/band geometry remains on `RadonTransformPlotDataProvider`; radon label strings are read
+    from `plots_data.radon_transform_data[data_idx].build_display_text(...)`.
 
     Data:
-        plots_data.weighted_corr_data
+        plots_data.overlay_labels_data  # DF-derived wcorr/heuristic (optional)
+        plots_data.radon_transform_data  # optional; used for radon corner text only
     Plots:
-        plots['weighted_corr']
+        plots['overlay_labels']  # {'wcorr_text', 'heuristic_text', 'radon_text'} keyed by curr_ax
         
     Usage:
-        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import WeightedCorrelationPlotter
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import OverlayLabelsPaginatedPlotDataProvider, OverlayLabelsPlotData
+
+    History:
+        Formerly `WeightedCorrelationPaginatedPlotDataProvider` / `WeightedCorrelationPlotData`.
+        Former plots key `weighted_corr`, plots_data key `weighted_corr_data`.
+        Former params: `enable_weighted_correlation_info`, `enable_weighted_corr_data_provider_modify_axes_rect`,
+        `weighted_corr_text_original_figure_rect`, `weighted_corr_text_was_axes_rect_modified`.
+        Former builder: `decoder_build_single_weighted_correlation_data`.
+        Former callback id: `plot_wcorr_data`.
+        Radon corner text previously lived on `RadonTransformPlotDataProvider`.
     """
-    plots_group_identifier_key: str = 'weighted_corr' # _out_pagination_controller.plots['weighted_corr']
+    plots_group_identifier_key: str = 'overlay_labels' # _out_pagination_controller.plots['overlay_labels']
 
     # text_color: str = '#ff886a' # an orange
     # text_color: str = '#42D142' # a light green
     # text_color: str = '#66FF00' # a light green
     text_color: str = '#013220' # a very dark forest green
+    theme_stroke_color: str = '#00B0FF' # bright blue outline for wcorr block (mirrors radon's yellow stroke style)
+    heuristic_theme_stroke_color: str = '#00C853' # green outline for heuristic score lines (coverage, mseq_*, …)
+    radon_theme_stroke_color: str = '#ffee00' # yellow outline for radon score lines
+    overlay_label_font_size: float = 9.5 # standardized pt size for all corner labels (wcorr/heuristic/radon)
 
-    provided_params: Dict[str, Any] = dict(enable_weighted_correlation_info=True, enable_weighted_corr_data_provider_modify_axes_rect=False, weighted_corr_text_original_figure_rect=None, weighted_corr_text_was_axes_rect_modified=False)
-    provided_plots_data: Dict[str, Any] = {'weighted_corr_data': None}
-    provided_plots: Dict[str, Any] = {'weighted_corr': {}}
+    # Above heuristic sequence hlines (~5) and direction-change lines (~22)
+    OVERLAY_LABEL_ZORDER: int = 50
+    OVERLAY_RADON_LABEL_ZORDER: int = OVERLAY_LABEL_ZORDER + 1
+
+    provided_params: Dict[str, Any] = dict(enable_overlay_labels_info=True, enable_overlay_labels_modify_axes_rect=False, overlay_labels_text_original_figure_rect=None, overlay_labels_text_was_axes_rect_modified=False)
+    provided_plots_data: Dict[str, Any] = {'overlay_labels_data': None}
+    provided_plots: Dict[str, Any] = {'overlay_labels': {}}
     column_names: List[str] = ['wcorr', 'P_decoder', 'pearsonr', 'travel', 'coverage', 'total_congruent_direction_change', 'longest_sequence_length', 'avg_jump_cm']
 
     @classmethod
     def get_column_names(cls) -> List[str]:
-        return WeightedCorrelationPlotData.get_column_names()
-    
+        return OverlayLabelsPlotData.get_column_names()
+
+
+    @classmethod
+    def _axes_y_below_anchored_artist(cls, curr_ax, anchored_artist, pad_axes: float = 0.0, fallback_y: float = 0.78) -> float:
+        """Legacy: measure window extent for stack Y. Prefer `_overlay_stack_y_below` for placement."""
+        if anchored_artist is None:
+            return float(fallback_y)
+        try:
+            fig = curr_ax.get_figure()
+            renderer = fig.canvas.get_renderer()
+            # Prefer last text line extent (tighter stack) when available
+            text_areas = getattr(anchored_artist, 'text_areas', None)
+            if text_areas:
+                bbox_disp = text_areas[-1]._text.get_window_extent(renderer=renderer)
+            else:
+                bbox_disp = anchored_artist.get_window_extent(renderer=renderer)
+            bbox_axes = bbox_disp.transformed(curr_ax.transAxes.inverted())
+            y = float(bbox_axes.y0) - float(pad_axes)
+            return max(y, 0.05)
+        except Exception:
+            return float(fallback_y)
+
+
+    @classmethod
+    def _overlay_label_line_count(cls, final_text: str) -> int:
+        """Number of display lines in an overlay label string (0 if empty)."""
+        if (final_text is None) or (not str(final_text).strip()):
+            return 0
+        return int(str(final_text).count('\n') + 1)
+
+
+    @classmethod
+    def _overlay_line_height_axes(cls, curr_ax, font_size_pt: float, line_spacing: float = 1.25) -> float:
+        """Axes-fraction height of one overlay label line for the current axes pixel height."""
+        try:
+            ax_height_px = float(curr_ax.get_window_extent().height)
+            if ax_height_px <= 0:
+                return 0.08
+            dpi = float(curr_ax.get_figure().dpi)
+            return (float(font_size_pt) * float(line_spacing) * dpi / 72.0) / ax_height_px
+        except Exception:
+            return 0.08
+
+
+    @classmethod
+    def _overlay_stack_y_below(cls, curr_ax, n_lines_above: int, font_size_pt: float, line_spacing: float = 1.25, gap_lines: float = 0.0, top_y: float = 0.97) -> float:
+        """Return axes-fraction Y for the top of the next stacked label below `n_lines_above` lines.
+
+        Deterministic equal steps from `top_y` (inset below the spine so the first line is not clipped).
+        """
+        if int(n_lines_above) <= 0:
+            return float(top_y)
+        line_h_axes = cls._overlay_line_height_axes(curr_ax, font_size_pt=font_size_pt, line_spacing=line_spacing)
+        y = float(top_y) - (float(n_lines_above) * line_h_axes) - (float(gap_lines) * line_h_axes)
+        return max(float(y), 0.02)
+
 
     @classmethod
     def get_provided_callbacks(cls) -> Dict[str, Dict]:
         return {'on_render_page_callbacks': 
-                {'plot_wcorr_data': cls._callback_update_curr_single_epoch_slice_plot}
+                {'plot_overlay_labels_data': cls._callback_update_curr_single_epoch_slice_plot}
         }
         
 
     @classmethod
-    def decoder_build_single_weighted_correlation_data(cls, curr_results_obj, included_columns=None):
+    def decoder_build_single_overlay_labels_data(cls, curr_results_obj, included_columns=None):
         """ builds for a single decoder. 
         Usage:
 
         """
         active_filter_epochs_df: pd.DataFrame = ensure_dataframe(curr_results_obj.active_filter_epochs)
-        wcorr_data = WeightedCorrelationPlotData.init_batch_from_epochs_df(active_filter_epochs_df=active_filter_epochs_df.copy(), included_columns=included_columns)
+        wcorr_data = OverlayLabelsPlotData.init_batch_from_epochs_df(active_filter_epochs_df=active_filter_epochs_df.copy(), included_columns=included_columns)
         return wcorr_data
 
 
@@ -2098,9 +2221,9 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
         self.params, self.plots_data, self.plots, self.ui = a_callback(curr_ax, self.params, self.plots_data, self.plots, self.ui, curr_slice_idxs, curr_time_bins, curr_posterior, curr_most_likely_positions, debug_print=self.params.debug_print)
 
         Data:
-            plots_data.weighted_corr_data
+            plots_data.overlay_labels_data
         Plots:
-            plots['weighted_corr']
+            plots['overlay_labels']
 
         """
         import matplotlib as mpl
@@ -2109,9 +2232,9 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
         from matplotlib.offsetbox import AnchoredText
         from neuropy.utils.matplotlib_helpers import AnchoredCustomText, ValueFormatter
 
-        debug_print = kwargs.pop('debug_print', True)
+        debug_print = kwargs.pop('debug_print', False)
         if debug_print:
-            print(f'WeightedCorrelationPaginatedPlotDataProvider._callback_update_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})')
+            print(f'OverlayLabelsPaginatedPlotDataProvider._callback_update_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})')
         
         if epoch_slice is not None:
             if debug_print:
@@ -2146,8 +2269,8 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
             # print(f'curr_ax_right_edge: {curr_ax_right_edge}')
         
         ## Extract the visibility:
-        should_enable_weighted_correlation_info: bool = params.enable_weighted_correlation_info
-        enable_weighted_corr_data_provider_modify_axes_rect: bool = params.enable_weighted_corr_data_provider_modify_axes_rect
+        should_enable_overlay_labels_info: bool = params.enable_overlay_labels_info
+        enable_overlay_labels_modify_axes_rect: bool = params.enable_overlay_labels_modify_axes_rect
 
         use_AnchoredCustomText: bool = params.setdefault('use_AnchoredCustomText', True)
         if use_AnchoredCustomText:
@@ -2158,8 +2281,8 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
             custom_value_formatter = None
 
 
-        weighted_corr_text_original_figure_rect = params.weighted_corr_text_original_figure_rect
-        weighted_corr_text_was_axes_rect_modified: bool = params.weighted_corr_text_was_axes_rect_modified
+        overlay_labels_text_original_figure_rect = params.overlay_labels_text_original_figure_rect
+        overlay_labels_text_was_axes_rect_modified: bool = params.overlay_labels_text_was_axes_rect_modified
 
 
         def _helper_build_text_kwargs_angled_upper_right_corner(a_curr_ax):
@@ -2176,7 +2299,7 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
             # extra_text_kwargs = dict(loc='upper center', stroke_alpha=0.35, strokewidth=5, stroke_foreground='k', text_foreground=f'{cls.text_color}', font_size=13, text_alpha=0.8)
             # extra_text_kwargs = dict(loc='upper left', stroke_alpha=0.35, strokewidth=4, stroke_foreground='k', text_foreground=f'{cls.text_color}', font_size=11, text_alpha=0.7)
             # text_kwargs = dict(stroke_alpha=0.8, strokewidth=4, stroke_foreground='k', text_foreground=f'{cls.text_color}', font_size=10, text_alpha=0.75)
-            text_kwargs = dict(stroke_alpha=0.8, strokewidth=5, stroke_foreground='w', text_foreground=f'{cls.text_color}', font_size=11, text_alpha=0.75)
+            text_kwargs = dict(stroke_alpha=0.8, strokewidth=5, stroke_foreground='w', text_foreground=f'{cls.text_color}', font_size=9.5, text_alpha=0.75)
 
             font_prop = font_manager.FontProperties(family=found_matplotlib_font_name, # 'Source Code Pro'
                                 #   size=10,
@@ -2213,7 +2336,7 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
             # text_kwargs = dict(loc='upper center', stroke_alpha=0.35, strokewidth=5, stroke_foreground='k', text_foreground=f'{cls.text_color}', font_size=13, text_alpha=0.8)
             # text_kwargs = dict(loc='upper left', stroke_alpha=0.35, strokewidth=4, stroke_foreground='k', text_foreground=f'{cls.text_color}', font_size=11, text_alpha=0.7)
             # text_kwargs = dict(stroke_alpha=0.8, strokewidth=4, stroke_foreground='k', text_foreground=f'{cls.text_color}', font_size=10, text_alpha=0.75)
-            text_kwargs = dict(stroke_alpha=0.8, strokewidth=5, stroke_foreground='w', text_foreground=f'{cls.text_color}', font_size=11, text_alpha=0.75)
+            text_kwargs = dict(stroke_alpha=0.8, strokewidth=5, stroke_foreground='w', text_foreground=f'{cls.text_color}', font_size=9.5, text_alpha=0.75)
 
             font_prop = font_manager.FontProperties(family=found_matplotlib_font_name, # 'Source Code Pro'
                                 #   size=10,
@@ -2292,7 +2415,8 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
                                 )
             text_kwargs['fontproperties'] = font_prop
 
-            ## Positioning kwargs:
+            ## Positioning kwargs: axes-relative only (no fig.transFigure — that drifts across subplot rows)
+            # Inset from x=1.0 so rightmost digits / stroke are not clipped by the right spine.
             text_kwargs |= dict(loc='upper right',
                                     # horizontalalignment='center', ## DOES NOTHING?
                                     #verticalalignment='center', ## BREAKS IT
@@ -2300,7 +2424,7 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
                                     horizontalalignment='right',  
                                     # rotation=-45, #transform=a_curr_ax.transAxes,
                                     # bbox_to_anchor=((1.0 + bbox_offset_magnitude[0]), (1.0 + bbox_offset_magnitude[1])), bbox_transform=a_curr_ax.transAxes, transform=a_fig.transFigure, ## good
-                                    bbox_to_anchor=(1.0, 1.0), bbox_transform=a_curr_ax.transAxes, transform=a_fig.transFigure,
+                                    bbox_to_anchor=(0.96, 1.0), bbox_transform=a_curr_ax.transAxes,
                                     # bbox_to_anchor=((1.0 + bbox_offset_magnitude), (1.0 + bbox_offset_magnitude)), bbox_transform=a_curr_ax.transAxes,                        
                                     ) # oriented in upper-right corner, at a diagonal angle
 
@@ -2334,7 +2458,7 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
 
 
         ## first try to adjust the subplots
-        if enable_weighted_corr_data_provider_modify_axes_rect:
+        if enable_overlay_labels_modify_axes_rect:
             layout_engine = a_fig.get_layout_engine()
             if isinstance(layout_engine, mpl.layout_engine.ConstrainedLayoutEngine):
                 if debug_print:
@@ -2343,19 +2467,19 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
                 # Adjust the right margin
                 curr_layout_rect = deepcopy(layout_engine.__dict__['_params'].get('rect', None)) # {'_params': {'h_pad': 0.04167, 'w_pad': 0.04167, 'hspace': 0.02, 'wspace': 0.02, 'rect': (0, 0, 1, 1)}, '_compress': False}
                 ## original rect to restore upon remove
-                if(weighted_corr_text_original_figure_rect is None) and (not params.weighted_corr_text_was_axes_rect_modified):
+                if(overlay_labels_text_original_figure_rect is None) and (not params.overlay_labels_text_was_axes_rect_modified):
                     ## set the curr_layout_rect
                     if debug_print:
                         print(f'\t curr_layout_rect: {curr_layout_rect}')
-                    weighted_corr_text_original_figure_rect = curr_layout_rect
-                    params.weighted_corr_text_original_figure_rect = curr_layout_rect ## update the params
+                    overlay_labels_text_original_figure_rect = curr_layout_rect
+                    params.overlay_labels_text_original_figure_rect = curr_layout_rect ## update the params
                     layout_engine.set(rect=(0.0, 0.0, 0.9, 1.0)) # ConstrainedLayoutEngine uses rect = (left, bottom, width, height)
-                    params.weighted_corr_text_was_axes_rect_modified = True
+                    params.overlay_labels_text_was_axes_rect_modified = True
                     if debug_print:
-                        print(f'\t updating layout! params.weighted_corr_text_was_axes_rect_modified will be set to True')
+                        print(f'\t updating layout! params.overlay_labels_text_was_axes_rect_modified will be set to True')
                 else:
                     if debug_print:
-                        print(f'\t will not re-layout, params.weighted_corr_text_was_axes_rect_modified is already True')
+                        print(f'\t will not re-layout, params.overlay_labels_text_was_axes_rect_modified is already True')
             else:
                 if debug_print:
                     print("Other layout engine or none is active.")
@@ -2363,7 +2487,7 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
             # end if isinst...
             text_kwargs = _helper_build_text_kwargs_outside_right(a_curr_ax=curr_ax)
         else:
-            ## Inset internally
+            ## Inset internally — flush top-right (axes-only; no rotation / fig transform)
             text_kwargs = _helper_build_text_kwargs_adjacent_right_lots_of_text(a_curr_ax=curr_ax)
             
         # text_kwargs = _helper_build_text_kwargs_angled_upper_right_corner(a_curr_ax=curr_ax)
@@ -2372,68 +2496,165 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
 
         ## On Lab computer, reduce the stroke_Width
         # text_kwargs.update(stroke_alpha=0.95, strokewidth=1.5, stroke_foreground='w', text_foreground='black', font_size=11.0, text_alpha=0.95) # #TODO 2024-12-17 12:33: - [ ] Reduce the stroke width
-        text_kwargs.update(stroke_alpha=0.75, strokewidth=1.5, stroke_foreground='grey', text_foreground='black', font_size=11.0, text_alpha=0.95)
-        # anchored_text_alpha_override_value: float = 0.4 ## default
-        anchored_text_alpha_override_value: float = 1.0 ## default
+        text_kwargs.update(stroke_alpha=0.55, strokewidth=1.5, stroke_foreground=cls.theme_stroke_color, text_foreground='black', font_size=cls.overlay_label_font_size, text_alpha=0.75)
+        # Keep artist alpha below 1 so heatmap/trajectory remain visible under the labels
+        anchored_text_alpha_override_value: float = 0.4 ## default
         # custom_value_formatter = None ## OVERRIDE custom_value_formatter
         
         
         # data_index_value = data_idx # OLD MODE
         data_index_value = epoch_start_t
 
-        # Add replay score text to top-right corner:
-        assert data_index_value in plots_data.weighted_corr_data, f"plots_data.weighted_corr_data does not contain index {data_index_value}" # AssertionError: plots_data.weighted_corr_data does not contain index 64.08305454952642
-        weighted_corr_data_item: WeightedCorrelationPlotData = plots_data.weighted_corr_data[data_index_value]
-        final_text: str = weighted_corr_data_item.build_display_text()
+        # Add replay score text to top-right corner (wcorr=blue block; heuristic scores=green block below; radon=yellow block at bottom):
+        visible_keys = params.get('visible_overlay_label_keys', None)
+        if visible_keys is None:
+            wcorr_visible_keys = list(OverlayLabelsPlotData.WCORR_LABEL_KEYS)
+            heuristic_visible_keys = list(OverlayLabelsPlotData.HEURISTIC_LABEL_KEYS)
+        else:
+            visible_set = set(visible_keys)
+            wcorr_visible_keys = [k for k in OverlayLabelsPlotData.WCORR_LABEL_KEYS if k in visible_set]
+            heuristic_visible_keys = [k for k in OverlayLabelsPlotData.HEURISTIC_LABEL_KEYS if k in visible_set]
+        ## END if visible_keys is None...
+
+        # DF-derived labels (wcorr/heuristic) are optional: provider may be registered for radon-only labels with an intentionally-empty overlay_labels_data ({}).
+        # Only a None/empty dict is a legitimate soft-skip; a populated dict missing this epoch's key is a real indexing mismatch and must be surfaced.
+        overlay_labels_data = getattr(plots_data, 'overlay_labels_data', None)
+        overlay_labels_data_item: Optional[OverlayLabelsPlotData] = None
+        if (overlay_labels_data is not None) and (len(overlay_labels_data) > 0):
+            overlay_labels_data_item = overlay_labels_data.get(data_index_value, None)
+            if (overlay_labels_data_item is None) and should_enable_overlay_labels_info and debug_print:
+                sample_keys = list(overlay_labels_data.keys())[:5]
+                print(f'WARNING: OverlayLabelsPaginatedPlotDataProvider: plots_data.overlay_labels_data ({len(overlay_labels_data)} entries) has no entry for epoch_start_t: {data_index_value} (data_idx: {data_idx}). Sample keys: {sample_keys}. Skipping wcorr/heuristic labels for this axis.')
+        elif debug_print:
+            print(f'\toverlay_labels_data is None/empty (radon-only registration?); skipping wcorr/heuristic labels')
+        ## END if (overlay_labels_data is not None) and (len(overlay_labels_data) > 0)...
+
+        if overlay_labels_data_item is not None:
+            wcorr_final_text: str = overlay_labels_data_item.build_display_text(included_keys=wcorr_visible_keys)
+            heuristic_final_text: str = overlay_labels_data_item.build_display_text(included_keys=heuristic_visible_keys)
+        else:
+            wcorr_final_text = ''
+            heuristic_final_text = ''
+        should_show_wcorr_text: bool = should_enable_overlay_labels_info and bool(wcorr_final_text and str(wcorr_final_text).strip())
+        should_show_heuristic_text: bool = should_enable_overlay_labels_info and bool(heuristic_final_text and str(heuristic_final_text).strip())
+
+        # Radon corner text (yellow): strings come from RadonTransformPlotData (indexed by data_idx); gated by enable_radon_transform_info
+        should_enable_radon_transform_info: bool = bool(params.get('enable_radon_transform_info', False))
+        radon_transform_data = getattr(plots_data, 'radon_transform_data', None)
+        radon_data_item = None
+        if (radon_transform_data is not None) and (len(radon_transform_data) > 0):
+            radon_data_item = radon_transform_data.get(data_idx, None)
+            if (radon_data_item is None) and should_enable_radon_transform_info and debug_print:
+                print(f'WARNING: OverlayLabelsPaginatedPlotDataProvider: plots_data.radon_transform_data ({len(radon_transform_data)} entries) has no entry for data_idx: {data_idx}. Skipping radon label for this axis.')
+        ## END if (radon_transform_data is not None) and (len(radon_transform_data) > 0)...
+
+        if radon_data_item is not None:
+            radon_final_text: str = radon_data_item.build_display_text(included_keys=visible_keys)
+        else:
+            radon_final_text = ''
+        should_show_radon_text: bool = should_enable_radon_transform_info and bool(radon_final_text and str(radon_final_text).strip())
+
+        def _subfn_upsert_overlay_label(extant_artist, should_show: bool, final_text: str, label_text_kwargs: Dict[str, Any]):
+            """ create/update/remove one AnchoredText/AnchoredCustomText overlay label. """
+            # Zero borderpad so stacked blocks share the same line-step rhythm (no OffsetBox pad inflation).
+            label_text_kwargs = {**label_text_kwargs, 'borderpad': 0.}
+            # After ax.clear(), detached OffsetBoxes are dead — do not re-add_artist; recreate when showing.
+            if (extant_artist is not None) and (extant_artist.axes is None):
+                extant_artist = None
+            if extant_artist is not None:
+                assert isinstance(extant_artist, (AnchoredText, AnchoredCustomText)), f"overlay label is of type {type(extant_artist)} but is expected to be AnchoredText/AnchoredCustomText."
+                if should_show:
+                    if use_AnchoredCustomText:
+                        extant_artist.remove()
+                        extant_artist = add_inner_title(curr_ax, final_text, use_AnchoredCustomText=use_AnchoredCustomText, custom_value_formatter=custom_value_formatter, **label_text_kwargs)
+                        extant_artist.patch.set_ec("none")
+                        extant_artist.set_alpha(anchored_text_alpha_override_value)
+                    else:
+                        extant_artist.txt.set_text(final_text)
+                        _fs = label_text_kwargs.get('font_size', None)
+                        if (_fs is not None) and hasattr(extant_artist.txt, '_text') and (extant_artist.txt._text is not None):
+                            extant_artist.txt._text.set_fontsize(float(_fs))
+                else:
+                    extant_artist.remove()
+                    extant_artist = None
+            else:
+                if should_show:
+                    if debug_print:
+                        print(f'creating new anchored text label for {curr_ax}, final_text: {final_text}')
+                    extant_artist = add_inner_title(curr_ax, final_text, use_AnchoredCustomText=use_AnchoredCustomText, custom_value_formatter=custom_value_formatter, **label_text_kwargs)
+                    extant_artist.patch.set_ec("none")
+                    extant_artist.set_alpha(anchored_text_alpha_override_value)
+                else:
+                    extant_artist = None
+            if extant_artist is not None:
+                extant_artist.set_zorder(cls.OVERLAY_LABEL_ZORDER)
+                # Keep glyphs inside this axes from being clipped by the axes patch; also clear clip path.
+                extant_artist.set_clip_on(False)
+                extant_artist.set_clip_path(None)
+                if hasattr(extant_artist, 'patch') and (extant_artist.patch is not None):
+                    extant_artist.patch.set_clip_on(False)
+                if hasattr(extant_artist, 'txt') and (extant_artist.txt is not None):
+                    extant_artist.txt.set_clip_on(False)
+                    if hasattr(extant_artist.txt, '_text') and (extant_artist.txt._text is not None):
+                        extant_artist.txt._text.set_clip_on(False)
+            return extant_artist
+
 
         ## Build or Update:
         assert cls.plots_group_identifier_key in plots, f"ERROR: key cls.plots_group_identifier_key: {cls.plots_group_identifier_key} is not in plots. plots.keys(): {list(plots.keys())}"
         extant_plots_dict = plots[cls.plots_group_identifier_key].get(curr_ax, {}) ## 2024-02-29 ERROR: there should only be one item per axes (a single page worth), not one per data_index
-        extant_wcorr_text_label = extant_plots_dict.get('wcorr_text', None)
-        # plot the radon transform line on the epoch:    
-        if (extant_wcorr_text_label is not None):
-            # already exists, update the existing ones. 
-            assert isinstance(extant_wcorr_text_label, (AnchoredText, AnchoredCustomText)), f"extant_wcorr_text is of type {type(extant_wcorr_text_label)} but is expected to be of type AnchoredText."
-            anchored_text = extant_wcorr_text_label # AnchoredText or AnchoredCustomText
-            # Check if the AnchoredText object was removed. This happens when ax.clear() is called in `.on_jump_to_page(...)` before the callbacks part
-            if should_enable_weighted_correlation_info:
-                if anchored_text.axes is None:
-                    if debug_print:
-                        print("The AnchoredText object has been removed from the Axes and will be re-added.")
-                    # Re-add the anchored text if necessary
-                    curr_ax.add_artist(anchored_text)
-                # Update the text afterwards:
-                if use_AnchoredCustomText:
-                    # anchored_text.update_text(unformatted_text_block=final_text) ## Update is currently broken
-                    anchored_text.remove()
-                    anchored_text = None
-                    anchored_text = add_inner_title(curr_ax, final_text, use_AnchoredCustomText=use_AnchoredCustomText, custom_value_formatter=custom_value_formatter, **text_kwargs)
-                    anchored_text.patch.set_ec("none")
-                    anchored_text.set_alpha(anchored_text_alpha_override_value)
-                else:
-                    anchored_text.txt.set_text(final_text)
-            else:
-                ## Weighted Correlation info not wanted, clear/hide or remove the label
-                anchored_text.remove()
-                anchored_text = None
 
-        else:
-            ## No existing label:
-            if should_enable_weighted_correlation_info:
-                ## Create a new one:
-                if debug_print:
-                    print(f'creating new anchored text label for {curr_ax}, final_text: {final_text}')
-                anchored_text = add_inner_title(curr_ax, final_text, use_AnchoredCustomText=use_AnchoredCustomText, custom_value_formatter=custom_value_formatter, **text_kwargs) # '#ff001a' loc = 'upper right', 'upper left', 'lower left', 'lower right', 'right', 'center left', 'center right', 'lower center', 'upper center', 'center'
-                anchored_text.patch.set_ec("none")
-                anchored_text.set_alpha(anchored_text_alpha_override_value)
-            else:
-                anchored_text = None
+        # Equal-step top-right stack: inset from top + right spines so glyphs/stroke are not clipped.
+        # On short epoch axes, shrink font so N lines fit in the usable vertical band (avoids bottom cutoff).
+        overlay_stack_right_x: float = 0.96
+        overlay_stack_top_y: float = 0.97
+        overlay_stack_bottom_y: float = 0.02
+        font_size_pt: float = float(cls.overlay_label_font_size)
+        wcorr_n_lines: int = cls._overlay_label_line_count(wcorr_final_text) if should_show_wcorr_text else 0
+        heuristic_n_lines: int = cls._overlay_label_line_count(heuristic_final_text) if should_show_heuristic_text else 0
+        radon_n_lines: int = cls._overlay_label_line_count(radon_final_text) if should_show_radon_text else 0
+        n_stack_lines: int = int(wcorr_n_lines + heuristic_n_lines + radon_n_lines)
+        if n_stack_lines > 0:
+            natural_line_h: float = cls._overlay_line_height_axes(curr_ax, font_size_pt=font_size_pt, line_spacing=1.25)
+            usable_h: float = float(overlay_stack_top_y - overlay_stack_bottom_y)
+            fit_line_h: float = usable_h / float(n_stack_lines)
+            if natural_line_h > fit_line_h:
+                font_size_pt = float(font_size_pt) * (fit_line_h / natural_line_h)
+                text_kwargs['font_size'] = font_size_pt
+                if ('fontproperties' in text_kwargs) and (text_kwargs['fontproperties'] is not None):
+                    text_kwargs['fontproperties'] = text_kwargs['fontproperties'].copy()
+                    text_kwargs['fontproperties'].set_size(font_size_pt)
+            ## END if natural_line_h > fit_line_h...
+        ## END if n_stack_lines > 0...
 
+        wcorr_y: float = float(overlay_stack_top_y)
+        heuristic_y: float = cls._overlay_stack_y_below(curr_ax, wcorr_n_lines, font_size_pt, top_y=overlay_stack_top_y) if (wcorr_n_lines > 0) else wcorr_y
+        radon_y: float = cls._overlay_stack_y_below(curr_ax, (wcorr_n_lines + heuristic_n_lines), font_size_pt, top_y=overlay_stack_top_y) if ((wcorr_n_lines + heuristic_n_lines) > 0) else wcorr_y
+        wcorr_bbox = (overlay_stack_right_x, wcorr_y)
+        heuristic_bbox = (overlay_stack_right_x, heuristic_y)
+        radon_bbox = (overlay_stack_right_x, radon_y)
 
-        # anchored_text.set_alpha(0.95)
+        # Shallow-copy shared inset kwargs per block (stroke + bbox only); avoid deepcopy×3 on the page hot path
+        wcorr_text_kwargs = {**text_kwargs, 'stroke_foreground': cls.theme_stroke_color, 'bbox_to_anchor': wcorr_bbox}
+        anchored_text = _subfn_upsert_overlay_label(extant_plots_dict.get('wcorr_text', None), should_show_wcorr_text, wcorr_final_text, wcorr_text_kwargs)
+        if anchored_text is not None:
+            anchored_text.set_bbox_to_anchor(wcorr_bbox, transform=curr_ax.transAxes)
+
+        # Heuristic score lines (coverage, mseq_*, …): green outline, stacked under wcorr
+        heuristic_text_kwargs = {**text_kwargs, 'stroke_foreground': cls.heuristic_theme_stroke_color, 'bbox_to_anchor': heuristic_bbox}
+        heuristic_anchored_text = _subfn_upsert_overlay_label(extant_plots_dict.get('heuristic_text', None), should_show_heuristic_text, heuristic_final_text, heuristic_text_kwargs)
+        if heuristic_anchored_text is not None:
+            heuristic_anchored_text.set_bbox_to_anchor(heuristic_bbox, transform=curr_ax.transAxes)
+
+        # Radon score lines: yellow outline, stacked under wcorr(+heuristic) by line count; top-right when radon-only
+        radon_text_kwargs = {**text_kwargs, 'stroke_foreground': cls.radon_theme_stroke_color, 'bbox_to_anchor': radon_bbox}
+        radon_anchored_text = _subfn_upsert_overlay_label(extant_plots_dict.get('radon_text', None), should_show_radon_text, radon_final_text, radon_text_kwargs)
+        if radon_anchored_text is not None:
+            radon_anchored_text.set_bbox_to_anchor(radon_bbox, transform=curr_ax.transAxes)
+            radon_anchored_text.set_zorder(cls.OVERLAY_RADON_LABEL_ZORDER)
         
         # Store the plot objects for future updates:
-        plots[cls.plots_group_identifier_key][curr_ax] = {'wcorr_text': anchored_text}
+        plots[cls.plots_group_identifier_key][curr_ax] = {'wcorr_text': anchored_text, 'heuristic_text': heuristic_anchored_text, 'radon_text': radon_anchored_text}
         
         if debug_print:
             print(f'\t success!')
@@ -2442,55 +2663,53 @@ class WeightedCorrelationPaginatedPlotDataProvider(PaginatedPlotDataProvider):
 
     @classmethod
     def _callback_remove_curr_single_epoch_slice_plot(cls, curr_ax, params: "VisualizationParameters", plots_data: "RenderPlotsData", plots: "RenderPlots", ui: "PhoUIContainer", data_idx:int, curr_time_bins, *args, epoch_slice=None, curr_time_bin_container=None, **kwargs): # curr_posterior, curr_most_likely_positions, debug_print:bool=False
-        debug_print = kwargs.pop('debug_print', True)
+        debug_print = kwargs.pop('debug_print', False)
         if debug_print:
-            print(f'WeightedCorrelationPaginatedPlotDataProvider._callback_remove_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})')
+            print(f'OverlayLabelsPaginatedPlotDataProvider._callback_remove_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})')
 
 
-        enable_weighted_corr_data_provider_modify_axes_rect: bool = params.enable_weighted_corr_data_provider_modify_axes_rect
+        enable_overlay_labels_modify_axes_rect: bool = params.enable_overlay_labels_modify_axes_rect
 
 
         import matplotlib as mpl
 
         assert cls.plots_group_identifier_key in plots, f"ERROR: key cls.plots_group_identifier_key: {cls.plots_group_identifier_key} is not in plots. plots.keys(): {list(plots.keys())}"
         extant_plots_dict = plots[cls.plots_group_identifier_key].get(curr_ax, {}) ## 2024-02-29 ERROR: there should only be one item per axes (a single page worth), not one per data_index
-        extant_wcorr_text_label = extant_plots_dict.get('wcorr_text', None)
-        # plot the radon transform line on the epoch:    
-        if (extant_wcorr_text_label is not None):
-            # already exists, update the existing ones. 
-            assert isinstance(extant_wcorr_text_label, AnchoredText), f"extant_wcorr_text is of type {type(extant_wcorr_text_label)} but is expected to be of type AnchoredText."
-            anchored_text: AnchoredText = extant_wcorr_text_label
-            # Check if the AnchoredText object was removed. This happens when ax.clear() is called in `.on_jump_to_page(...)` before the callbacks part
-            ## Weighted Correlation info not wanted, clear/hide or remove the label
-            anchored_text.remove()
-            anchored_text = None
+        for label_key in ('wcorr_text', 'heuristic_text', 'radon_text'):
+            extant_label = extant_plots_dict.get(label_key, None)
+            if extant_label is not None:
+                extant_label.remove()
+            ## END if extant_label is not None...
+        ## END for label_key in ('wcorr_text', 'heuristic_text', 'radon_text')....
+
+        plots[cls.plots_group_identifier_key][curr_ax] = {'wcorr_text': None, 'heuristic_text': None, 'radon_text': None}
 
 
         ## first try to adjust the subplots
-        if enable_weighted_corr_data_provider_modify_axes_rect:
+        if enable_overlay_labels_modify_axes_rect:
             should_force_restore_original_layout: bool = True
             a_fig = curr_ax.get_figure()
             layout_engine = a_fig.get_layout_engine()
             if isinstance(layout_engine, mpl.layout_engine.ConstrainedLayoutEngine):
-                weighted_corr_text_original_figure_rect = params.weighted_corr_text_original_figure_rect
-                weighted_corr_text_was_axes_rect_modified: bool = params.weighted_corr_text_was_axes_rect_modified
+                overlay_labels_text_original_figure_rect = params.overlay_labels_text_original_figure_rect
+                overlay_labels_text_was_axes_rect_modified: bool = params.overlay_labels_text_was_axes_rect_modified
                 # Adjust the right margin
                 # curr_layout_rect = deepcopy(layout_engine.__dict__['_params'].get('rect', None)) # {'_params': {'h_pad': 0.04167, 'w_pad': 0.04167, 'hspace': 0.02, 'wspace': 0.02, 'rect': (0, 0, 1, 1)}, '_compress': False}
                 ## original rect to restore upon remove
-                if (should_force_restore_original_layout or params.weighted_corr_text_was_axes_rect_modified):
+                if (should_force_restore_original_layout or params.overlay_labels_text_was_axes_rect_modified):
                     ## restore the original rect
-                    # assert (weighted_corr_text_original_figure_rect is not None) 
+                    # assert (overlay_labels_text_original_figure_rect is not None) 
                     if debug_print:
-                        print(f'\t restoring original layout! params.weighted_corr_text_was_axes_rect_modified will be set to False')
+                        print(f'\t restoring original layout! params.overlay_labels_text_was_axes_rect_modified will be set to False')
 
-                    # layout_engine.set(rect=weighted_corr_text_original_figure_rect) # ConstrainedLayoutEngine uses rect = (left, bottom, width, height)
+                    # layout_engine.set(rect=overlay_labels_text_original_figure_rect) # ConstrainedLayoutEngine uses rect = (left, bottom, width, height)
                     ## hardcoded
                     layout_engine.set(rect=(0.0, 0.0, 1.0, 1.0)) # ConstrainedLayoutEngine uses rect = (left, bottom, width, height)
-                    params.weighted_corr_text_original_figure_rect = None # None
-                    params.weighted_corr_text_was_axes_rect_modified = False
+                    params.overlay_labels_text_original_figure_rect = None # None
+                    params.overlay_labels_text_was_axes_rect_modified = False
                 else:
                     if debug_print:
-                        print(f'\t params.weighted_corr_text_was_axes_rect_modified was False!')
+                        print(f'\t params.overlay_labels_text_was_axes_rect_modified was False!')
             else:
                 if debug_print:
                     print("Other layout engine or none is active.")
@@ -2531,7 +2750,7 @@ class DecodedPositionsPlotDataProvider(PaginatedPlotDataProvider):
 
 
     """
-    plots_group_identifier_key: str = 'decoded_position_curves' # _out_pagination_controller.plots['weighted_corr']
+    plots_group_identifier_key: str = 'decoded_position_curves' # _out_pagination_controller.plots['overlay_labels']
     
     provided_params: Dict[str, Any] = dict(enable_decoded_most_likely_position_curve = True) # , enable_actual_position_curve = False
     provided_plots_data: Dict[str, Any] = {'decoded_position_curves_data': None}
@@ -2752,7 +2971,7 @@ class TrainTestSplitPlotDataProvider(PaginatedPlotDataProvider):
 
 
     """
-    plots_group_identifier_key: str = 'train_test_split' # _out_pagination_controller.plots['weighted_corr']
+    plots_group_identifier_key: str = 'train_test_split' # _out_pagination_controller.plots['overlay_labels']
     
     provided_params: Dict[str, Any] = dict(enable_train_test_split_decoding_results=True) # , enable_actual_position_curve = False
     provided_plots_data: Dict[str, Any] = {'train_test_split_data': None}
@@ -2953,7 +3172,7 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
 
     Usage:
 
-    from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import DecodedSequenceAndHeuristicsPlotDataProvider
+    from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError import DecodedSequenceAndHeuristicsPlotDataProvider, DecodedSequenceAndHeuristicsPlotData
 
     
     Can extract from owner like:
@@ -2968,9 +3187,16 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
 
 
     """
-    plots_group_identifier_key: str = 'decoded_sequence_and_heuristics_curves' # _out_pagination_controller.plots['weighted_corr']
+    plots_group_identifier_key: str = 'decoded_sequence_and_heuristics_curves' # _out_pagination_controller.plots['overlay_labels']
+
+    # Green theme for sequence triangles / hlines / number outlines (main = brightest)
+    theme_main_color: str = '#00C853'
+    theme_secondary_colors: Tuple[str, ...] = ('#69F0AE', '#00E676', '#A5D6A7', '#81C784')
     
-    provided_params: Dict[str, Any] = {'enable_decoded_sequence_and_heuristics_curve': True, 'show_pre_merged_debug_sequences': False, 'show_heuristic_criteria_filter_epoch_inclusion_status': False} # , enable_actual_position_curve = False
+    provided_params: Dict[str, Any] = {
+        'enable_decoded_sequence_and_heuristics_curve': True, 'show_pre_merged_debug_sequences': False, 'show_heuristic_criteria_filter_epoch_inclusion_status': False,
+        'enable_heuristic_subsequence_debug_mode': False,
+    } # , enable_actual_position_curve = False
     provided_plots_data: Dict[str, Any] = {'decoded_sequence_and_heuristics_curves_data': None}
     provided_plots: Dict[str, Any] = {'decoded_sequence_and_heuristics_curves': {}}
     column_names: List[str] = [] ## #TODO 2024-11-25 13:57: - [ ] Need column names used by this data provider
@@ -2981,6 +3207,109 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
         return {'on_render_page_callbacks': 
                 {'plot_decoded_decoded_sequence_and_heuristics_curves_data': cls._callback_update_curr_single_epoch_slice_plot}
         }
+
+
+    @classmethod
+    def build_heuristic_subsequence_cmap(cls):
+        """ListedColormap: main sequence first (#00C853), then lighter greens for secondary subsequences."""
+        from matplotlib.colors import ListedColormap
+        return ListedColormap([cls.theme_main_color, *cls.theme_secondary_colors], name='heuristic_sequence_greens')
+
+
+    @classmethod
+    def _format_subseq_heuristic_debug_label(cls, row_dict: Dict[str, Any]) -> str:
+        """Bare subsequence pair `(len_excluding_intrusions, track_coverage_score)` with no field names (precision=3)."""
+        with np.printoptions(precision=3, suppress=True, threshold=5):
+            def _fmt_value(v) -> str:
+                if v is None:
+                    return ''
+                try:
+                    if pd.isna(v):
+                        return ''
+                except Exception:
+                    pass
+                if isinstance(v, (int, np.integer)):
+                    return str(np.array([int(v)])).lstrip('[').rstrip(']')
+                if isinstance(v, (float, np.floating)):
+                    if not np.isfinite(float(v)):
+                        return ''
+                    return str(np.array([float(v)])).lstrip('[').rstrip(']')
+                return f'{v}'
+
+            len_txt: str = _fmt_value(row_dict.get('len_excluding_intrusions', None))
+            tcov_txt: str = _fmt_value(row_dict.get('track_coverage_score', None))
+            if (len(len_txt) < 1) and (len(tcov_txt) < 1):
+                return ''
+            if len(len_txt) < 1:
+                return tcov_txt
+            if len(tcov_txt) < 1:
+                return len_txt
+            return f'({len_txt}, {tcov_txt})'
+
+
+    @classmethod
+    def _remove_stored_epoch_artists(cls, stored) -> None:
+        """Best-effort remove of previously stored curve / debug-label artists for one epoch key."""
+        if stored is None:
+            return
+        artists_to_remove = []
+        if isinstance(stored, dict):
+            if ('curves' in stored) or ('debug_labels' in stored):
+                cls._remove_stored_epoch_artists(stored.get('curves', None))
+                for an_artist in (stored.get('debug_labels', None) or []):
+                    artists_to_remove.append(an_artist)
+                ## END for an_artist in (stored.get('debug_labels', None) or [])...
+
+                if stored.get('line', None) is not None:
+                    artists_to_remove.append(stored['line'])
+            else:
+                artists_to_remove = [v for v in stored.values() if v is not None]
+        elif hasattr(stored, 'plots'):
+            try:
+                nested = getattr(stored, 'plots', None)
+                if isinstance(nested, dict):
+                    artists_to_remove = [v for v in nested.values() if v is not None]
+                elif nested is not None:
+                    artists_to_remove = [nested]
+            except Exception:
+                artists_to_remove = []
+        elif hasattr(stored, 'remove'):
+            artists_to_remove = [stored]
+
+        for an_artist in artists_to_remove:
+            try:
+                if hasattr(an_artist, 'remove'):
+                    an_artist.remove()
+            except Exception:
+                pass
+        ## END for an_artist in artists_to_remove....
+
+
+    @classmethod
+    def _draw_subseq_heuristic_debug_labels(cls, curr_ax, partition_result, params: "VisualizationParameters") -> List:
+        """Tiny `(len_excluding_intrusions, track_coverage_score)` labels for every merged subsequence (no inclusion gates)."""
+        sub_df = getattr(partition_result, 'subsequences_df', None)
+        if (sub_df is None) or (int(len(sub_df)) < 1):
+            return []
+
+        debug_label_artists = []
+        for _, row in sub_df.iterrows():
+            len_ign = row['len_excluding_intrusions'] if ('len_excluding_intrusions' in row.index) else np.nan
+            tcov = row['track_coverage_score'] if ('track_coverage_score' in row.index) else np.nan
+            st_t = float(row['start_t']) if (('start_t' in row.index) and pd.notna(row['start_t'])) else np.nan
+            en_t = float(row['end_t']) if (('end_t' in row.index) and pd.notna(row['end_t'])) else np.nan
+            if (not np.isfinite(st_t)) or (not np.isfinite(en_t)) or (en_t <= st_t):
+                continue
+            mid_t: float = 0.5 * (st_t + en_t)
+            label_txt: str = cls._format_subseq_heuristic_debug_label({'len_excluding_intrusions': len_ign, 'track_coverage_score': tcov})
+            if len(label_txt) < 1:
+                continue
+            txt = curr_ax.annotate(label_txt, xy=(mid_t, 0.98), xycoords=('data', 'axes fraction'), ha='center', va='top', fontsize=8.5, fontweight='normal', color='#013220', zorder=40.0, clip_on=False)
+            txt.set_path_effects([patheffects.withStroke(linewidth=0.7, foreground='white', alpha=0.75)])
+            debug_label_artists.append(txt)
+        ## END for _, row in sub_df.iterrows()...
+
+        return debug_label_artists
 
     
     @classmethod
@@ -3092,6 +3421,7 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
         should_enable_plot: bool = params.enable_decoded_sequence_and_heuristics_curve
         # show_pre_merged_debug_sequences: bool = params.show_pre_merged_debug_sequences
         show_pre_merged_debug_sequences: bool = params.setdefault('show_pre_merged_debug_sequences', False)
+        enable_heuristic_subsequence_debug_mode: bool = bool(params.setdefault('enable_heuristic_subsequence_debug_mode', False))
 
 
         show_heuristic_criteria_filter_epoch_inclusion_status: bool = params.setdefault('show_heuristic_criteria_filter_epoch_inclusion_status', False)
@@ -3102,19 +3432,11 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
         if debug_print:
             print(f'{params.name}: _callback_update_curr_single_epoch_slice_plot(..., data_idx: {data_idx}, curr_time_bins: {curr_time_bins})\n\tdata_index_value: {data_index_value}')
     
-        extant_plots = plots[cls.plots_group_identifier_key].get(data_index_value, {})
-        extant_line = extant_plots.get('line', None)
-        # plot the radon transform line on the epoch:    
-        if (extant_line is not None):
-            # already exists, clear the existing ones. 
-            # Let's assume we want to remove the 'Quadratic' line (line2)
-            if extant_line is not None:
-                extant_line.remove()
-            extant_line = None
-            # Is .clear() needed? Why doesn't it remove the heatmap as well?
-            # curr_ax.clear()
-            pass
+        ## Clear any previously stored curves / debug labels for this epoch before redraw or disable:
+        cls._remove_stored_epoch_artists(plots[cls.plots_group_identifier_key].get(data_index_value, None))
 
+        out = None  # initialized so disable / missing-partition paths never leave this unbound
+        debug_label_artists: List = []
 
         ## Plot the line plot. Could update this like I did for the text?        
         if should_enable_plot:
@@ -3132,18 +3454,22 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
                 
                 # Most likely position plots:
                 basic_linestyle = '-' # default
-                common_plot_time_bins_multiple_kwargs = dict(subsequence_line_color_alpha=0.95, arrow_alpha=0.4, enable_axes_formatting=False, defer_show=True) | kwargs
+                active_subsequence_cmap = 'tab10' if enable_heuristic_subsequence_debug_mode else cls.build_heuristic_subsequence_cmap()
+                common_plot_time_bins_multiple_kwargs = dict(subsequence_line_color_alpha=0.95, arrow_alpha=0.4, enable_axes_formatting=False, defer_show=True, subsequence_cmap=active_subsequence_cmap, should_show_non_main_sequence_hlines=bool(enable_heuristic_subsequence_debug_mode)) | kwargs
+                if enable_heuristic_subsequence_debug_mode:
+                    common_plot_time_bins_multiple_kwargs['subsequence_cmap'] = 'tab10' ## force distinct colors after kwargs merge
+                    common_plot_time_bins_multiple_kwargs['should_show_non_main_sequence_hlines'] = True ## default plot_time_bins_multiple hides non-main subsequences
 
                 merged_debug_sequences_kwargs = dict(
-                    sequence_position_hlines_kwargs=dict(linewidth=2, linestyle=basic_linestyle, zorder=10, alpha=1.0), # high-zorder to place it on-top, linestyle is "densely-dashed"
+                    sequence_position_hlines_kwargs=dict(linewidth=2, linestyle=basic_linestyle, zorder=5, alpha=1.0), # above heatmap/radon; below overlay labels (OverlayLabelsPaginatedPlotDataProvider.OVERLAY_LABEL_ZORDER)
                     # sequence_position_hlines_kwargs=dict(linewidth=3, linestyle=basic_linestyle, zorder=9, alpha=1.0),
                     split_vlines_kwargs = dict(should_skip=False),
                     time_bin_edges_vlines_kwargs = dict(should_skip=False),
-                    direction_change_lines_kwargs = dict(should_skip=False),
-                    intrusion_time_bin_shading_kwargs = dict(should_skip=False, facecolor='red', alpha=0.15),
+                    direction_change_lines_kwargs = dict(should_skip=True),
+                    intrusion_time_bin_shading_kwargs = dict(should_skip=True, facecolor='red', alpha=0.15),
                     # main_sequence_position_dots_kwargs = dict(should_skip=False, linewidths=2, marker ="^", edgecolor ="red", s = 100, zorder=1),
-                    main_sequence_position_dots_kwargs = dict(should_skip=False, linewidths=2, marker ="^", edgecolor="#141414F9", s=75, zorder=11, alpha=0.85),
-                    subsequence_relative_bin_idx_labels_kwargs = dict(should_skip=False, should_skip_if_non_main_sequence=False, subseq_idx_text_alpha = 0.95, subseq_idx_text_outline_color = ('color', 'color', 'color', 0.95), subsequence_idx_offset = 4.0),
+                    main_sequence_position_dots_kwargs = dict(should_skip=False, linewidths=0.5, marker ="^", edgecolor="#141414F9", s=75, zorder=11, alpha=0.45),
+                    subsequence_relative_bin_idx_labels_kwargs = dict(should_skip=True, should_skip_if_non_main_sequence=False, subseq_idx_text_alpha = 0.95, subseq_idx_text_outline_color = ('color', 'color', 'color', 0.95), subsequence_idx_offset = 4.0),
                 )
         
                 if show_heuristic_criteria_filter_epoch_inclusion_status:
@@ -3186,10 +3512,9 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
                                                                                          flat_time_window_centers=time_window_centers, flat_time_window_edges=time_window_edges, override_positions_list=merged_split_positions_arrays, 
                                                                                           **common_plot_time_bins_multiple_kwargs, **merged_debug_sequences_kwargs,                                                                                        
                                                                                            )
-                
 
-
-
+                if enable_heuristic_subsequence_debug_mode:
+                    debug_label_artists = cls._draw_subseq_heuristic_debug_labels(curr_ax, a_partition_result, params)
 
                 # if show_pre_merged_debug_sequences:
                     # Add the intermediate debug values to the axes
@@ -3215,15 +3540,12 @@ class DecodedSequenceAndHeuristicsPlotDataProvider(PaginatedPlotDataProvider):
 
 
         else:
-            # ## Remove the existing one
-            # if extant_line is not None:
-            #     extant_line.remove()
-            # most_likely_decoded_position_plot = None
-            raise NotImplementedError(f'have not yet implemented removing')
-            pass
+            ## Disable / remove path: artists already cleared above; leave storage empty
+            out = None
+            debug_label_artists = []
 
         # Store the plot objects for future updates:
-        plots[cls.plots_group_identifier_key][data_index_value] = out # {'line':most_likely_decoded_position_plot}
+        plots[cls.plots_group_identifier_key][data_index_value] = {'curves': out, 'debug_labels': debug_label_artists}
         
         if debug_print:
             print(f'\t success!')
@@ -3388,8 +3710,8 @@ def plot_decoded_epoch_slices_paginated(curr_active_pipeline, curr_results_obj, 
     params_kwargs = kwargs.pop('params_kwargs', {})
     params_kwargs={'skip_plotting_measured_positions': True, 'skip_plotting_most_likely_positions': True,
                     'enable_per_epoch_action_buttons': False,
-                    # 'enable_radon_transform_info': True, 'enable_weighted_correlation_info': True,
-                    'enable_radon_transform_info': enable_radon_transform_info, 'enable_weighted_correlation_info': False,
+                    # 'enable_radon_transform_info': True, 'enable_overlay_labels_info': True,
+                    'enable_radon_transform_info': enable_radon_transform_info, 'enable_overlay_labels_info': False,
                     # 'disable_y_label': True
                     'enable_update_window_title_on_page_change': False, 'build_internal_callbacks': False,
                     }  | params_kwargs
@@ -3935,4 +4257,3 @@ def _temp_debug_draw_update_predicted_position_difference(predicted_positions, m
         active_arrow.set_positions(tuple(predicted_point), tuple(measured_point))
     plt.draw()
     # fig.canvas.draw_idle() # TODO: is this somehow better?
-

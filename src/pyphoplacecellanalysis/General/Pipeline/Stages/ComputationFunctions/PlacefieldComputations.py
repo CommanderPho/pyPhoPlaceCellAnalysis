@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import itertools
 
-from neuropy.analyses.placefields import PlacefieldComputationParameters, perform_compute_placefields
+from neuropy.analyses.placefields import PlacefieldComputationParameters, perform_compute_placefields, perform_compute_placefields_3d
 from copy import deepcopy
 from neuropy.analyses.time_dependent_placefields import PfND_TimeDependent, perform_compute_time_dependent_placefields
 
@@ -11,6 +11,14 @@ from pyphocorehelpers.function_helpers import function_attributes
 from pyphocorehelpers.mixins.member_enumerating import AllFunctionEnumeratingMixin
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.ComputationFunctionRegistryHolder import ComputationFunctionRegistryHolder, computation_precidence_specifying_function, global_function
 from pyphoplacecellanalysis.General.Model.ComputationResults import ComputationResult
+
+
+def _session_skips_1d_placefields(sess) -> bool:
+    """True only for formats that define `skips_1d_placefields` (currently Bapun) and return True for this session. Always False for KDIBA."""
+    from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
+    format_cls = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict().get(getattr(getattr(sess, 'config', None), 'format_name', None))
+    skips_1d_fn = getattr(format_cls, 'skips_1d_placefields', None)
+    return bool(skips_1d_fn(sess)) if (skips_1d_fn is not None) else False
 
 
 class PlacefieldComputations(AllFunctionEnumeratingMixin, metaclass=ComputationFunctionRegistryHolder):
@@ -29,7 +37,20 @@ class PlacefieldComputations(AllFunctionEnumeratingMixin, metaclass=ComputationF
         
         """
         def _initial_placefield_computation(active_session, pf_computation_config, prev_output_result: ComputationResult):
-            prev_output_result.computed_data['pf1D'], prev_output_result.computed_data['pf2D'] = perform_compute_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True)
+            from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
+            format_cls = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict().get(getattr(getattr(active_session, 'config', None), 'format_name', None))
+            uses_3d_only = False
+            if format_cls is not None:
+                try:
+                    uses_3d_only = bool(format_cls.uses_3d_placefields_only(active_session))
+                except Exception:
+                    uses_3d_only = False
+            if uses_3d_only:
+                prev_output_result.computed_data['pf3D'] = perform_compute_placefields_3d(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields3D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True)
+                prev_output_result.computed_data['pf1D'] = None
+                prev_output_result.computed_data['pf2D'] = None
+            else:
+                prev_output_result.computed_data['pf1D'], prev_output_result.computed_data['pf2D'] = perform_compute_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True, skip_1d=_session_skips_1d_placefields(active_session))
             return prev_output_result
         
         """ 
@@ -63,7 +84,19 @@ class PlacefieldComputations(AllFunctionEnumeratingMixin, metaclass=ComputationF
         
         """
         def _initial_time_dependent_placefield_computation(active_session, pf_computation_config, prev_output_result: ComputationResult):
-            prev_output_result.computed_data['pf1D_dt'], prev_output_result.computed_data['pf2D_dt'] = perform_compute_time_dependent_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True)
+            from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
+            format_cls = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict().get(getattr(getattr(active_session, 'config', None), 'format_name', None))
+            uses_3d_only = False
+            if format_cls is not None:
+                try:
+                    uses_3d_only = bool(format_cls.uses_3d_placefields_only(active_session))
+                except Exception:
+                    uses_3d_only = False
+            if uses_3d_only:
+                prev_output_result.computed_data['pf1D_dt'] = None
+                prev_output_result.computed_data['pf2D_dt'] = None
+                return prev_output_result
+            prev_output_result.computed_data['pf1D_dt'], prev_output_result.computed_data['pf2D_dt'] = perform_compute_time_dependent_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True, skip_1d=_session_skips_1d_placefields(active_session))
             return prev_output_result
         """ 
         Access via:

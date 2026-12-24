@@ -1,11 +1,13 @@
 from copy import deepcopy
 import sys
-from typing import List, Optional
+from pathlib import Path
+from typing import Any, List, Optional
 from nptyping import NDArray
 import numpy as np
 import pandas as pd
 
 # NeuroPy (Diba Lab Python Repo) Loading
+from neuropy.core.clusterless_spike_events import ClusterlessSpikeEvents
 from neuropy.utils.mixins.binning_helpers import build_df_discretized_binned_position_columns
 from neuropy.utils.dynamic_container import DynamicContainer # for _perform_two_step_position_decoding_computation
 from neuropy.utils.efficient_interval_search import get_non_overlapping_epochs # used in _subfn_compute_decoded_epochs to get only the valid (non-overlapping) epochs
@@ -14,8 +16,38 @@ from pyphocorehelpers.DataStructure.dynamic_parameters import DynamicParameters
 from pyphoplacecellanalysis.General.Model.ComputationResults import ComputationResult
 from pyphocorehelpers.function_helpers import function_attributes
 from pyphocorehelpers.mixins.member_enumerating import AllFunctionEnumeratingMixin
-from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, BayesianPlacemapPositionDecoder, DecodedFilterEpochsResult, Zhang_Two_Step, ClusterlessRTCPositionDecoder
-from pyphoplacecellanalysis.Analysis.Decoder.rtc_clusterless_adapters import ClusterlessDecodingParameters, build_multiunits_from_array, build_multiunits_from_session
+from pyphoplacecellanalysis.Analysis.Decoder.reconstruction import BasePositionDecoder, BayesianPlacemapPositionDecoder, DecodedFilterEpochsResult, Zhang_Two_Step
+
+# Optional clusterless decoder stacks (RTC / Spyglass) — loaded only when their computation steps run
+_rtc_clusterless_imports_cache: Optional[tuple] = None
+_spyglass_clusterless_imports_cache: Optional[tuple] = None
+
+
+def _get_rtc_clusterless_imports():
+    """Lazy-load replay_trajectory_classification clusterless decoder + adapters (cached per process)."""
+    global _rtc_clusterless_imports_cache
+    if _rtc_clusterless_imports_cache is None:
+        try:
+            from pyphoplacecellanalysis.Analysis.Decoder.rtc_clusterless_decoder import ClusterlessRTCPositionDecoder
+            from pyphoplacecellanalysis.Analysis.Decoder.rtc_clusterless_adapters import ClusterlessDecodingParameters, build_multiunits_from_spike_events, load_clusterless_spike_events
+            _rtc_clusterless_imports_cache = (ClusterlessRTCPositionDecoder, ClusterlessDecodingParameters, build_multiunits_from_spike_events, load_clusterless_spike_events)
+        except ImportError as e:
+            raise ImportError(f"RTC clusterless decoding requires optional dependencies (e.g. replay_trajectory_classification). Original import error: {e}") from e
+    return _rtc_clusterless_imports_cache
+
+
+def _get_spyglass_clusterless_imports():
+    """Lazy-load non_local_detector / Spyglass clusterless decoder + adapters (cached per process)."""
+    global _spyglass_clusterless_imports_cache
+    if _spyglass_clusterless_imports_cache is None:
+        try:
+            from pyphoplacecellanalysis.Analysis.Decoder.spyglass_clusterless_decoder import SpyglassClusterlessDecoder
+            from pyphoplacecellanalysis.Analysis.Decoder.spyglass_clusterless_adapters import SpyglassClusterlessDecodingParameters, build_is_training_mask, build_unitfree_pfnd_from_session, clusterless_events_to_spyglass_spike_lists, epochs_from_pfnd, pfnd_to_spyglass_position_info
+            _spyglass_clusterless_imports_cache = (SpyglassClusterlessDecoder, SpyglassClusterlessDecodingParameters, build_is_training_mask, build_unitfree_pfnd_from_session, clusterless_events_to_spyglass_spike_lists, epochs_from_pfnd, pfnd_to_spyglass_position_info)
+        except ImportError as e:
+            raise ImportError(f"Spyglass clusterless decoding requires optional dependencies (e.g. non_local_detector). Original import error: {e}") from e
+    return _spyglass_clusterless_imports_cache
+
 
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.ComputationFunctionRegistryHolder import ComputationFunctionRegistryHolder, computation_precidence_specifying_function, global_function
 
@@ -29,6 +61,20 @@ from pyphoplacecellanalysis.Analysis.Decoder.decoder_result import LeaveOneOutDe
 # from neuropy.analyses.placefields import perform_compute_placefields
 
 """-------------- Specific Computation Functions to be registered --------------"""
+
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations import _session_skips_1d_placefields
+
+def _session_uses_3d_placefields_only(sess) -> bool:
+    """True only for formats that explicitly opt into 3D-only placefields (e.g. dandi_nwb_001754)."""
+    from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
+    format_cls = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict().get(getattr(getattr(sess, 'config', None), 'format_name', None))
+    if format_cls is None:
+        return False
+    try:
+        return bool(format_cls.uses_3d_placefields_only(sess))
+    except Exception:
+        return False
+
 
 class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=ComputationFunctionRegistryHolder):
     _computationPrecidence = 1 # must be done after PlacefieldComputations
@@ -64,17 +110,39 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
             did_change: bool = (override_decoding_time_bin_size != old_time_bin_size)
             computation_result.computation_config.pf_params.time_bin_size = override_decoding_time_bin_size
             print(f'\tdid_change: {did_change}')
+
+        if _session_uses_3d_placefields_only(computation_result.sess):
+            pf3D = computation_result.computed_data.get('pf3D', None)
+            if (pf3D is not None) and (pf3D.ratemap.n_neurons > 0):
+                computation_result.computed_data['pf3D_Decoder'] = BayesianPlacemapPositionDecoder(time_bin_size=placefield_computation_config.time_bin_size, pf=pf3D, spikes_df=pf3D.filtered_spikes_df.copy(), debug_print=False)
+                computation_result.computed_data['pf3D_Decoder'].compute_all()
+            else:
+                computation_result.computed_data['pf3D_Decoder'] = None
+                print(f"WARN: _perform_position_decoding_computation(...): 3D decoding skipped because pf3D is missing or has zero neurons.")
+            computation_result.computed_data['pf1D_Decoder'] = None
+            computation_result.computed_data['pf2D_Decoder'] = None
+            return computation_result
             
         ## filtered_spikes_df version:
-        computation_result.computed_data['pf1D_Decoder'] = BayesianPlacemapPositionDecoder(time_bin_size=placefield_computation_config.time_bin_size, pf=computation_result.computed_data['pf1D'], spikes_df=computation_result.computed_data['pf1D'].filtered_spikes_df.copy(), debug_print=False)
-        assert (len(computation_result.computed_data['pf1D_Decoder'].is_non_firing_time_bin) == computation_result.computed_data['pf1D_Decoder'].num_time_windows), f"len(self.is_non_firing_time_bin): {len(computation_result.computed_data['pf1D_Decoder'].is_non_firing_time_bin)}, self.num_time_windows: {computation_result.computed_data['pf1D_Decoder'].num_time_windows}"
-        computation_result.computed_data['pf1D_Decoder'].compute_all() # this is what breaks it
+        if _session_skips_1d_placefields(computation_result.sess):
+            computation_result.computed_data['pf1D_Decoder'] = None
+        elif (computation_result.computed_data['pf1D'].ratemap.n_neurons > 0):
+            computation_result.computed_data['pf1D_Decoder'] = BayesianPlacemapPositionDecoder(time_bin_size=placefield_computation_config.time_bin_size, pf=computation_result.computed_data['pf1D'], spikes_df=computation_result.computed_data['pf1D'].filtered_spikes_df.copy(), debug_print=False)
+            assert (len(computation_result.computed_data['pf1D_Decoder'].is_non_firing_time_bin) == computation_result.computed_data['pf1D_Decoder'].num_time_windows), f"len(self.is_non_firing_time_bin): {len(computation_result.computed_data['pf1D_Decoder'].is_non_firing_time_bin)}, self.num_time_windows: {computation_result.computed_data['pf1D_Decoder'].num_time_windows}"
+            computation_result.computed_data['pf1D_Decoder'].compute_all() # this is what breaks it
+        else:
+            print(f"WARN: _perform_position_decoding_computation(...): 1D decoding is not possible because the computation_result.computed_data['pf1D'] has ZERO neurons. Skipping and continuing.")
+            computation_result.computed_data['pf1D_Decoder'] = None
+
 
         if ('pf2D' in computation_result.computed_data) and (computation_result.computed_data.get('pf2D', None) is not None):
-            pf = computation_result.computed_data['pf2D']
+            if (computation_result.computed_data['pf2D'].ratemap.n_neurons > 0):
+                computation_result.computed_data['pf2D_Decoder'] = BayesianPlacemapPositionDecoder(time_bin_size=placefield_computation_config.time_bin_size, pf=computation_result.computed_data['pf2D'], spikes_df=computation_result.computed_data['pf2D'].filtered_spikes_df.copy(), debug_print=False)
+                computation_result.computed_data['pf2D_Decoder'].compute_all() # Changing to fIXED grid_bin_bounds ===> MUCH (10x?) slower than before
+            else:
+                print(f"WARN: _perform_position_decoding_computation(...): 2D decoding is not possible because the computation_result.computed_data['pf2D'] has ZERO neurons. Skipping and continuing.")
+                computation_result.computed_data['pf2D_Decoder'] = None
 
-            computation_result.computed_data['pf2D_Decoder'] = BayesianPlacemapPositionDecoder(time_bin_size=placefield_computation_config.time_bin_size, pf=pf, spikes_df=computation_result.computed_data['pf2D'].filtered_spikes_df.copy(), debug_print=False)
-            computation_result.computed_data['pf2D_Decoder'].compute_all() # Changing to fIXED grid_bin_bounds ===> MUCH (10x?) slower than before
         else:
             computation_result.computed_data['pf2D_Decoder'] = None
             
@@ -82,40 +150,190 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
     
 
     @function_attributes(short_name='position_decoding_clusterless', tags=['decoding', 'position', 'clusterless'],
-                          input_requires=["computation_result.computed_data['pf1D']", "computation_result.computed_data['pf2D']"], output_provides=["computation_result.computed_data['pf1D_ClusterlessDecoder']", "computation_result.computed_data['pf2D_ClusterlessDecoder']"], uses=['ClusterlessRTCPositionDecoder', 'ClusterlessClassifier'], used_by=[], creation_date='2026-06-30 00:00', related_items=[],
+                          input_requires=[], output_provides=["computation_result.computed_data['pf1D_ClusterlessDecoder']", "computation_result.computed_data['pf2D_ClusterlessDecoder']"], uses=['ClusterlessRTCPositionDecoder', 'ClusterlessClassifier'], used_by=[], creation_date='2026-06-30 00:00', related_items=[],
         validate_computation_test=lambda curr_active_pipeline, computation_filter_name='maze': (curr_active_pipeline.computation_results[computation_filter_name].computed_data.get('pf1D_ClusterlessDecoder', None), curr_active_pipeline.computation_results[computation_filter_name].computed_data.get('pf2D_ClusterlessDecoder', None)), is_global=False)
-    def _perform_clusterless_position_decoding_computation(computation_result: ComputationResult, sampling_frequency_hz: Optional[float] = None, time_bin_size: Optional[float] = None, multiunits=None, rtc_time=None, clusterless_params: Optional[ClusterlessDecodingParameters] = None, **kwargs):
+    def _perform_clusterless_position_decoding_computation(computation_result: ComputationResult, sampling_frequency_hz: Optional[float] = None, time_bin_size: Optional[float] = None, clusterless_spike_events: Optional[Any] = None, clusterless_params: Optional[Any] = None, should_defer_compute_all_decoded_times: bool = True, populate_standard_decoder_keys_if_missing: bool = True, force_overwrite_standard_decoder_keys: bool = False, **kwargs):
         """ Builds clusterless 1D & 2D position decoders using replay_trajectory_classification on PfND spatial grids. """
+        ClusterlessRTCPositionDecoder, ClusterlessDecodingParameters, build_multiunits_from_spike_events, load_clusterless_spike_events = _get_rtc_clusterless_imports()
+        if _session_uses_3d_placefields_only(computation_result.sess):
+            computation_result.computed_data['pf1D_ClusterlessDecoder'] = None
+            computation_result.computed_data['pf2D_ClusterlessDecoder'] = None
+            return computation_result
+        from neuropy.core.clusterless_spike_events import default_clusterless_spike_events_path
+        from replay_trajectory_classification import ClusterlessClassifier, Environment, RandomWalk, Uniform, Identity, estimate_movement_var
+
+        sess = computation_result.sess
+        assert sess is not None
+        pos_sampling_rate_Hz: float = float((getattr(sess.position, 'metadata', None) or {}).get('sampling_rate', sess.position_sampling_rate))  ## Hz ##
+        
+        # ... after sess = computation_result.sess ...
+
+        if clusterless_spike_events is None:
+            clusterless_spike_events = getattr(sess, 'clusterless_spike_events', None)
+        if clusterless_spike_events is None:
+            session_basedir = Path(getattr(sess, 'basepath', None) or Path(sess.filePrefix).parent)
+            session_name = getattr(getattr(sess, 'config', None), 'session_name', None) or getattr(sess, 'name', None) or Path(sess.filePrefix).stem
+            clusterless_events_path = default_clusterless_spike_events_path(session_basedir, session_name)
+            if clusterless_events_path.is_file():
+                clusterless_spike_events = load_clusterless_spike_events(clusterless_events_path)
+                sess.clusterless_spike_events = clusterless_spike_events  # cache for reuse
+
+        assert clusterless_spike_events is not None, f'2026-06-30 - requires clusterless_spike_events, but clusterless_spike_events is None'
+        active_events: ClusterlessSpikeEvents = load_clusterless_spike_events(clusterless_spike_events) if isinstance(clusterless_spike_events, (str, Path)) else clusterless_spike_events
+
+
         if time_bin_size is None:
             time_bin_size = getattr(getattr(computation_result.computation_config, 'pf_params', None), 'time_bin_size', None)
+    
+
+        if time_bin_size is not None:
+            print(f'WARN: time_bin_size (time_bin_size: {time_bin_size}) is not currently used in `_perform_clusterless_position_decoding_computation`... ')
+
         if clusterless_params is None:
             if sampling_frequency_hz is None:
-                sampling_frequency_hz = 1000.0 if time_bin_size is None else (1.0 / float(time_bin_size))
-            clusterless_params = ClusterlessDecodingParameters(clusterless_sampling_frequency_hz=float(sampling_frequency_hz))
+                sampling_frequency_hz = 1000.0 # 1000Hz
+                # sampling_frequency_hz = 1000.0 if time_bin_size is None else (1.0 / float(time_bin_size))
+            clusterless_params = ClusterlessDecodingParameters(clusterless_sampling_frequency_hz=float(sampling_frequency_hz), position_sampling_frequency_Hz=float(pos_sampling_rate_Hz))
         else:
             clusterless_params = deepcopy(clusterless_params)
             if sampling_frequency_hz is not None:
                 clusterless_params.clusterless_sampling_frequency_hz = float(sampling_frequency_hz)
-        sess = computation_result.sess
+            if pos_sampling_rate_Hz is not None:
+                clusterless_params.position_sampling_frequency_Hz = float(pos_sampling_rate_Hz)
 
-        def _build_decoder_for_pf(pf):
+        # movement_var = estimate_movement_var(source_pos_df[['x', 'y']].to_numpy(), sampling_frequency=clusterless_params.position_sampling_frequency_Hz)        
+        ## pos_df.metadata.metadata.get('sampling_rate', 120.0) ## Hz
+        pf_params = getattr(computation_result.computation_config, 'pf_params', None)
+        included_epochs = getattr(computation_result.computation_config, 'active_epochs', None)
+
+        def _build_decoder_for_pf(pf, ndim: int):
+            """ captures: active_events, clusterless_params, sess, pf_params, included_epochs """
+            assert active_events is not None, f'2026-06-30 - \t in _build_decoder_for_pf()\t requires active_events, but active_events is None'
+            assert clusterless_params is not None, f'2026-06-30 - \t in _build_decoder_for_pf()\t requires clusterless_params, but clusterless_params is None'
+            if pf is None:
+                decoder = ClusterlessRTCPositionDecoder.from_session(sess, ndim=ndim, pf=None, clusterless_spike_events=active_events, clusterless_params=clusterless_params, computation_config=pf_params, included_epochs=included_epochs, setup_on_init=True, should_compute_all=(not should_defer_compute_all_decoded_times), debug_print=False)
+                return decoder, decoder.pf
+
             pos_df = pf.filtered_pos_df
             source_times = pos_df['t'].to_numpy(dtype=float) if 't' in pos_df.columns else pos_df['t_seconds'].to_numpy(dtype=float)
             t_start = float(source_times.min())
             t_end = float(source_times.max())
-            if multiunits is not None:
-                pf_multiunits, pf_rtc_time = build_multiunits_from_array(multiunits, rtc_time)
-            else:
-                pf_multiunits, pf_rtc_time = build_multiunits_from_session(sess, clusterless_params.clusterless_sampling_frequency_hz, t_start, t_end, spikes_df=pf.filtered_spikes_df.copy())
+            pf_multiunits, pf_rtc_time = build_multiunits_from_spike_events(active_events, t_start=t_start, t_end=t_end, sampling_frequency_hz=clusterless_params.clusterless_sampling_frequency_hz)
             decoder = ClusterlessRTCPositionDecoder(pf=pf, sampling_frequency_hz=clusterless_params.clusterless_sampling_frequency_hz, multiunits=pf_multiunits, rtc_time=pf_rtc_time, clusterless_params=clusterless_params, setup_on_init=True, post_load_on_init=False, debug_print=False)
-            decoder.compute_all()
-            return decoder
+            if not should_defer_compute_all_decoded_times:
+                decoder.compute_all() ## #TODO 2026-07-01 19:02: - [ ] is this full compute really needed? The BasePositionDecoder doesn't compute like this all (doesn't store results).
+            else:
+                print(f'\tWARN: should_defer_compute_all_decoded_times == True, so not running `decoder.compute_all()`.')
+            return decoder, pf
+        ## END def _build_decoder_for_pf(...
 
-        computation_result.computed_data['pf1D_ClusterlessDecoder'] = _build_decoder_for_pf(computation_result.computed_data['pf1D'])
-        if ('pf2D' in computation_result.computed_data) and (computation_result.computed_data.get('pf2D', None) is not None):
-            computation_result.computed_data['pf2D_ClusterlessDecoder'] = _build_decoder_for_pf(computation_result.computed_data['pf2D'])
+        if _session_skips_1d_placefields(sess):
+            pf1D_decoder, resolved_pf1D = None, None
+        else:
+            pf1D_decoder, resolved_pf1D = _build_decoder_for_pf(computation_result.computed_data.get('pf1D', None), ndim=1)
+        if computation_result.computed_data.get('pf1D', None) is None and resolved_pf1D is not None:
+            computation_result.computed_data['pf1D'] = resolved_pf1D
+        computation_result.computed_data['pf1D_ClusterlessDecoder'] = pf1D_decoder
+
+        has_2d_pos = ('y' in sess.position.to_dataframe().columns)
+        existing_pf2D = computation_result.computed_data.get('pf2D', None)
+        if existing_pf2D is not None or has_2d_pos:
+            pf2D_decoder, resolved_pf2D = _build_decoder_for_pf(existing_pf2D, ndim=2)
+            if existing_pf2D is None and resolved_pf2D is not None:
+                computation_result.computed_data['pf2D'] = resolved_pf2D
+            computation_result.computed_data['pf2D_ClusterlessDecoder'] = pf2D_decoder
         else:
             computation_result.computed_data['pf2D_ClusterlessDecoder'] = None
+
+        if populate_standard_decoder_keys_if_missing or force_overwrite_standard_decoder_keys:
+            if force_overwrite_standard_decoder_keys or (computation_result.computed_data.get('pf1D_Decoder', None) is None):
+                if computation_result.computed_data.get('pf1D_ClusterlessDecoder', None) is not None:
+                    computation_result.computed_data['pf1D_Decoder'] = computation_result.computed_data['pf1D_ClusterlessDecoder']
+            if force_overwrite_standard_decoder_keys or (computation_result.computed_data.get('pf2D_Decoder', None) is None):
+                if computation_result.computed_data.get('pf2D_ClusterlessDecoder', None) is not None:
+                    computation_result.computed_data['pf2D_Decoder'] = computation_result.computed_data['pf2D_ClusterlessDecoder']
+
+        return computation_result
+    
+
+    @function_attributes(short_name='position_decoding_spyglass_clusterless', tags=['decoding', 'position', 'clusterless', 'spyglass'],
+                          input_requires=[], output_provides=["computation_result.computed_data['pf1D_SpyglassClusterlessDecoder']", "computation_result.computed_data['pf2D_SpyglassClusterlessDecoder']"], uses=['SpyglassClusterlessDecoder', 'ClusterlessDetector'], used_by=[], creation_date='2026-07-07 00:00', related_items=[],
+        validate_computation_test=lambda curr_active_pipeline, computation_filter_name='maze': (curr_active_pipeline.computation_results[computation_filter_name].computed_data.get('pf1D_SpyglassClusterlessDecoder', None), curr_active_pipeline.computation_results[computation_filter_name].computed_data.get('pf2D_SpyglassClusterlessDecoder', None)), is_global=False)
+    def _perform_spyglass_clusterless_position_decoding_computation(computation_result: ComputationResult, clusterless_spike_events: Optional[Any] = None, spyglass_params: Optional[Any] = None, should_defer_compute_all_decoded_times: bool = True, populate_standard_decoder_keys_if_missing: bool = True, force_overwrite_standard_decoder_keys: bool = False, **kwargs):
+        """ Builds Spyglass/non_local_detector clusterless 1D & 2D position decoders on PfND spatial grids (independent of sorted units). """
+        SpyglassClusterlessDecoder, SpyglassClusterlessDecodingParameters, build_is_training_mask, build_unitfree_pfnd_from_session, clusterless_events_to_spyglass_spike_lists, epochs_from_pfnd, pfnd_to_spyglass_position_info = _get_spyglass_clusterless_imports()
+        if _session_uses_3d_placefields_only(computation_result.sess):
+            computation_result.computed_data['pf1D_SpyglassClusterlessDecoder'] = None
+            computation_result.computed_data['pf2D_SpyglassClusterlessDecoder'] = None
+            return computation_result
+        from neuropy.core.clusterless_spike_events import ClusterlessSpikeEvents, default_clusterless_spike_events_path, load_clusterless_spike_events
+
+        sess = computation_result.sess
+        assert sess is not None
+
+        if clusterless_spike_events is None:
+            clusterless_spike_events = getattr(sess, 'clusterless_spike_events', None)
+        if clusterless_spike_events is None:
+            session_basedir = Path(getattr(sess, 'basepath', None) or Path(sess.filePrefix).parent)
+            session_name = getattr(getattr(sess, 'config', None), 'session_name', None) or getattr(sess, 'name', None) or Path(sess.filePrefix).stem
+            clusterless_events_path = default_clusterless_spike_events_path(session_basedir, session_name)
+            if clusterless_events_path.is_file():
+                clusterless_spike_events = load_clusterless_spike_events(clusterless_events_path)
+                sess.clusterless_spike_events = clusterless_spike_events
+
+        assert clusterless_spike_events is not None, 'requires clusterless_spike_events, but clusterless_spike_events is None'
+        active_events: ClusterlessSpikeEvents = load_clusterless_spike_events(clusterless_spike_events) if isinstance(clusterless_spike_events, (str, Path)) else clusterless_spike_events
+        spike_times, spike_waveform_features = clusterless_events_to_spyglass_spike_lists(active_events)
+
+        if spyglass_params is None:
+            spyglass_params = SpyglassClusterlessDecodingParameters()
+        else:
+            spyglass_params = deepcopy(spyglass_params)
+
+        pf_params = getattr(computation_result.computation_config, 'pf_params', None)
+        included_epochs = getattr(computation_result.computation_config, 'active_epochs', None)
+
+        def _build_spyglass_decoder_for_pf(pf, ndim: int):
+            if pf is None:
+                pf = build_unitfree_pfnd_from_session(sess, ndim=ndim, computation_config=pf_params, included_epochs=included_epochs)
+            position_variable_names = spyglass_params.resolved_position_variable_names(pf)
+            position_info = pfnd_to_spyglass_position_info(pf, upsample_hz=spyglass_params.position_upsample_hz, position_variable_names=position_variable_names)
+            encoding_interval, decoding_interval = epochs_from_pfnd(pf)
+            is_training_mask = build_is_training_mask(position_info, encoding_interval, position_variable_names, pf=pf, use_pf_speed_thresh=spyglass_params.use_pf_speed_thresh_for_training)
+            decoder = SpyglassClusterlessDecoder(pf=pf, position_upsample_hz=spyglass_params.position_upsample_hz, position_info=position_info, spike_times=spike_times, spike_waveform_features=spike_waveform_features, encoding_interval=encoding_interval, decoding_interval=decoding_interval, position_variable_names=position_variable_names, spyglass_params=spyglass_params, is_training_mask=is_training_mask, setup_on_init=True, post_load_on_init=False, debug_print=False)
+            if not should_defer_compute_all_decoded_times:
+                decoder.compute_all()
+            else:
+                print('\tWARN: should_defer_compute_all_decoded_times == True, so not running `decoder.compute_all()`.')
+            return decoder, pf
+        ## END def _build_spyglass_decoder_for_pf(...)
+
+        if _session_skips_1d_placefields(sess):
+            pf1D_decoder, resolved_pf1D = None, None
+        else:
+            pf1D_decoder, resolved_pf1D = _build_spyglass_decoder_for_pf(computation_result.computed_data.get('pf1D', None), ndim=1)
+        if computation_result.computed_data.get('pf1D', None) is None and resolved_pf1D is not None:
+            computation_result.computed_data['pf1D'] = resolved_pf1D
+        computation_result.computed_data['pf1D_SpyglassClusterlessDecoder'] = pf1D_decoder
+
+        has_2d_pos = ('y' in sess.position.to_dataframe().columns)
+        existing_pf2D = computation_result.computed_data.get('pf2D', None)
+        if existing_pf2D is not None or has_2d_pos:
+            pf2D_decoder, resolved_pf2D = _build_spyglass_decoder_for_pf(existing_pf2D, ndim=2)
+            if existing_pf2D is None and resolved_pf2D is not None:
+                computation_result.computed_data['pf2D'] = resolved_pf2D
+            computation_result.computed_data['pf2D_SpyglassClusterlessDecoder'] = pf2D_decoder
+        else:
+            computation_result.computed_data['pf2D_SpyglassClusterlessDecoder'] = None
+
+        if populate_standard_decoder_keys_if_missing or force_overwrite_standard_decoder_keys:
+            if force_overwrite_standard_decoder_keys or (computation_result.computed_data.get('pf1D_Decoder', None) is None):
+                if computation_result.computed_data.get('pf1D_SpyglassClusterlessDecoder', None) is not None:
+                    computation_result.computed_data['pf1D_Decoder'] = computation_result.computed_data['pf1D_SpyglassClusterlessDecoder']
+            if force_overwrite_standard_decoder_keys or (computation_result.computed_data.get('pf2D_Decoder', None) is None):
+                if computation_result.computed_data.get('pf2D_SpyglassClusterlessDecoder', None) is not None:
+                    computation_result.computed_data['pf2D_Decoder'] = computation_result.computed_data['pf2D_SpyglassClusterlessDecoder']
+
         return computation_result
     
 
@@ -126,6 +344,10 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
     def _perform_two_step_position_decoding_computation(computation_result: ComputationResult, debug_print=False, ndim: int=2, **kwargs):
         """ Builds the Zhang Velocity/Position For 2-step Bayesian Decoder for 2D Placefields
         """
+        if _session_uses_3d_placefields_only(computation_result.sess):
+            computation_result.computed_data['pf1D_TwoStepDecoder'] = None
+            computation_result.computed_data['pf2D_TwoStepDecoder'] = None
+            return computation_result
 
         def _subfn_compute_two_step_decoder(active_xbins, active_ybins, prev_one_step_bayesian_decoder, pos_df, computation_config, debug_print=False):
             """ captures debug_print 
@@ -238,8 +460,8 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
             two_step_decoder_result['most_likely_positions'] = two_step_decoder_result['most_likely_positions'].T
             
             ## Once done, compute marginals for the two-step:
-            curr_unit_marginal_x, curr_unit_marginal_y = prev_one_step_bayesian_decoder.perform_build_marginals(two_step_decoder_result['p_x_given_n_and_x_prev'], two_step_decoder_result['most_likely_positions'], debug_print=debug_print)
-            two_step_decoder_result['marginal'] = DynamicContainer(x=curr_unit_marginal_x, y=curr_unit_marginal_y)
+            curr_unit_marginal_x, curr_unit_marginal_y, curr_unit_marginal_z = prev_one_step_bayesian_decoder.perform_build_marginals(two_step_decoder_result['p_x_given_n_and_x_prev'], two_step_decoder_result['most_likely_positions'], debug_print=debug_print)
+            two_step_decoder_result['marginal'] = DynamicContainer(x=curr_unit_marginal_x, y=curr_unit_marginal_y, z=curr_unit_marginal_z)
             
             return two_step_decoder_result
 
@@ -258,21 +480,27 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
 
         # Get the one-step decoder:
         prev_one_step_bayesian_decoder = computation_result.computed_data[one_step_decoder_key]
-        ## New 2022-09-15 direct neuropy.utils.mixins.binning_helpers.build_df_discretized_binned_position_columns version:
-        computation_result.sess.position.df, (xbin, ybin), bin_infos = build_df_discretized_binned_position_columns(computation_result.sess.position.df, 
-            bin_values=(prev_one_step_bayesian_decoder.xbin, prev_one_step_bayesian_decoder.ybin),
-            active_computation_config=computation_result.computation_config.pf_params, force_recompute=False, debug_print=debug_print)
-        active_xbins = xbin
-        active_ybins = ybin
+        if prev_one_step_bayesian_decoder is None:
+            ## no 2D:
+            print(f'ERR: _perform_two_step_position_decoding_computation(..., ndim: {ndim}): ERR: prev_one_step_bayesian_decoder is None with key one_step_decoder_key: "{one_step_decoder_key}" so computation_result.computed_data["{two_step_decoder_key}"] will be None too!')
+            computation_result.computed_data[two_step_decoder_key] = None
 
-        pos_df = deepcopy(computation_result.sess.position.df).position.drop_dimensions_above(desired_ndim=ndim, inplace=False)  ## drops excess dimensions in-place. Might not fix the prev decode results though:
+        else:
+            ## New 2022-09-15 direct neuropy.utils.mixins.binning_helpers.build_df_discretized_binned_position_columns version:
+            computation_result.sess.position.df, (xbin, ybin), bin_infos = build_df_discretized_binned_position_columns(computation_result.sess.position.df, 
+                bin_values=(prev_one_step_bayesian_decoder.xbin, prev_one_step_bayesian_decoder.ybin),
+                active_computation_config=computation_result.computation_config.pf_params, force_recompute=False, debug_print=debug_print)
+            active_xbins = xbin
+            active_ybins = ybin
 
-        computation_result.computed_data[two_step_decoder_key] = _subfn_compute_two_step_decoder(active_xbins, active_ybins, prev_one_step_bayesian_decoder,
-                                                                                                  pos_df=pos_df, # computation_result.sess.position.df,
-                                                                                                  computation_config=computation_result.computation_config, debug_print=debug_print)
-        ## In this new mode we'll add the two-step properties to the original one-step decoder:
-        ## Adds the directly accessible properties to the active_one_step_decoder after they're computed in the active_two_step_decoder so that they can be plotted with the same functions/etc.
-        prev_one_step_bayesian_decoder.add_two_step_decoder_results(computation_result.computed_data[two_step_decoder_key])
+            pos_df = deepcopy(computation_result.sess.position.df).position.drop_dimensions_above(desired_ndim=ndim, inplace=False)  ## drops excess dimensions in-place. Might not fix the prev decode results though:
+
+            computation_result.computed_data[two_step_decoder_key] = _subfn_compute_two_step_decoder(active_xbins, active_ybins, prev_one_step_bayesian_decoder,
+                                                                                                    pos_df=pos_df, # computation_result.sess.position.df,
+                                                                                                    computation_config=computation_result.computation_config, debug_print=debug_print)
+            ## In this new mode we'll add the two-step properties to the original one-step decoder:
+            ## Adds the directly accessible properties to the active_one_step_decoder after they're computed in the active_two_step_decoder so that they can be plotted with the same functions/etc.
+            prev_one_step_bayesian_decoder.add_two_step_decoder_results(computation_result.computed_data[two_step_decoder_key])
 
         return computation_result
 
@@ -395,9 +623,9 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
 
     @function_attributes(short_name='_perform_specific_epochs_decoding', tags=['BasePositionDecoder', 'computation', 'decoder', 'epoch'],
                           input_requires=[ "computation_result.computed_data['pf1D_Decoder']", "computation_result.computed_data['pf2D_Decoder']"], output_provides=["computation_result.computed_data['specific_epochs_decoding']"],
-                          uses=[], used_by=[], creation_date='2023-04-07 02:16',
+                          uses=['_subfn_compute_decoded_epochs'], used_by=[], creation_date='2023-04-07 02:16',
         validate_computation_test=lambda curr_active_pipeline, computation_filter_name='maze': (curr_active_pipeline.computation_results[computation_filter_name].computed_data['specific_epochs_decoding']), is_global=False)
-    def _perform_specific_epochs_decoding(computation_result: ComputationResult, active_config, decoder_ndim:int=2, filter_epochs='ripple', decoding_time_bin_size=0.02, **kwargs):
+    def _perform_specific_epochs_decoding(computation_result: ComputationResult, active_config, decoder_ndim:int=2, filter_epochs='ripple', decoding_time_bin_size=0.02, force_recompute: bool = False, **kwargs):
         """ TODO: meant to be used by `_display_plot_decoded_epoch_slices` but needs a smarter way to cache the computations and etc. 
         Eventually to replace `pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.DecoderPredictionError._compute_specific_decoded_epochs`
 
@@ -417,9 +645,16 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
         curr_result = computation_result.computed_data.get('specific_epochs_decoding', {})
         found_result = curr_result.get(computation_tuple_key, None)
         if found_result is not None:
-            # Unwrap and reuse the result:
-            filter_epochs_decoder_result, active_filter_epochs, default_figure_name = found_result # computation_result.computed_data['specific_epochs_decoding'][('Laps', decoding_time_bin_size)]
-            needs_compute = False # we don't need to recompute
+            if not force_recompute:
+                # Unwrap and reuse the result:
+                filter_epochs_decoder_result, active_filter_epochs, default_figure_name = found_result # computation_result.computed_data['specific_epochs_decoding'][('Laps', decoding_time_bin_size)]
+                needs_compute = False # we don't need to recompute
+            else:
+                ## remove the extant result first
+                print(f'WARN: result found for key {computation_tuple_key} but force_recompute == True so removing the result and recomputing...')
+                found_result = curr_result.pop(computation_tuple_key, None)
+                found_result = None # null out the result
+                needs_compute = True ## force set it just to be safe
 
         if needs_compute:
             ## Do the computation:
@@ -449,7 +684,7 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
 # ==================================================================================================================== #
 #TODO 2025-02-18 09:21: - [ ] Moved {'pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.DefaultComputationFunctions.KnownFilterEpochs': 'pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.EpochComputationFunctions.KnownFilterEpochs'}
 
-@function_attributes(short_name='_subfn_compute_decoded_epochs', tags=['BasePositionDecoder'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2023-04-07 02:15')
+@function_attributes(short_name='_subfn_compute_decoded_epochs', tags=['BasePositionDecoder'], input_requires=[], output_provides=[], uses=['KnownFilterEpochs.process_functionList'], used_by=['_perform_specific_epochs_decoding'], creation_date='2023-04-07 02:15')
 def _subfn_compute_decoded_epochs(computation_result, active_config, filter_epochs='ripple', decoding_time_bin_size=0.02, decoder_ndim:int=2):
     """ compuites a plot with the 1D Marginals either (x and y position axes): the computed posterior for the position from the Bayesian decoder and overlays the animal's actual position over the top. 
     
@@ -482,7 +717,7 @@ def _subfn_compute_decoded_epochs(computation_result, active_config, filter_epoc
         raise NotImplementedError # dimensionality must be 1 or 2
    
     active_decoder = computation_result.computed_data[one_step_decoder_key]
-    filter_epochs_decoder_result = active_decoder.decode_specific_epochs(computation_result.sess.spikes_df, filter_epochs=active_filter_epochs, decoding_time_bin_size=decoding_time_bin_size, debug_print=False)
+    filter_epochs_decoder_result = active_decoder.decode_specific_epochs(deepcopy(computation_result.sess.spikes_df), filter_epochs=active_filter_epochs, decoding_time_bin_size=decoding_time_bin_size, debug_print=False)
     filter_epochs_decoder_result.epoch_description_list = epoch_description_list
     return filter_epochs_decoder_result, active_filter_epochs, default_figure_name
 

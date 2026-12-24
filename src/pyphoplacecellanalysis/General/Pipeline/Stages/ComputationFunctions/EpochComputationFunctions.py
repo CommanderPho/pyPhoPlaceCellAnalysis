@@ -47,10 +47,9 @@ from neuropy.utils.mixins.HDF5_representable import HDF_DeserializationMixin, po
 from neuropy.utils.mixins.indexing_helpers import UnpackableMixin
 from attrs import asdict, astuple, define, field, Factory
 from neuropy.utils.indexing_helpers import PandasHelpers
-from neuropy.core.epoch import EpochsAccessor, Epoch, ensure_dataframe
 from neuropy.core.position import Position
-from neuropy.utils.mixins.AttrsClassHelpers import AttrsBasedClassHelperMixin, SimpleFieldSizesReprMixin
-from neuropy.core.epoch import Epoch, TimeColumnAliasesProtocol, subdivide_epochs, ensure_dataframe, ensure_Epoch
+# from neuropy.utils.mixins.AttrsClassHelpers import AttrsBasedClassHelperMixin, SimpleFieldSizesReprMixin
+from neuropy.core.epoch import EpochsAccessor, Epoch, TimeColumnAliasesProtocol, subdivide_epochs, ensure_dataframe, ensure_Epoch
 
 # import portion as P # Required for interval search: portion~=2.3.0
 from pyphocorehelpers.indexing_helpers import partition_df_dict, partition_df
@@ -350,7 +349,7 @@ class ComputeGlobalEpochBase(ComputedResult):
             # INPUTS: global_frame_divided_epochs_obj, original_pos_dfs_dict
             # global_frame_divided_epochs_obj
             
-            global_frame_divided_epochs_df = global_frame_divided_epochs_obj.epochs.to_dataframe() #.rename(columns={'t_rel_seconds':'t'})
+            global_frame_divided_epochs_df = ensure_dataframe(global_frame_divided_epochs_obj) #.rename(columns={'t_rel_seconds':'t'})
             global_frame_divided_epochs_df['label'] = deepcopy(global_frame_divided_epochs_df.index.to_numpy())
             # global_pos_df: pd.DataFrame = deepcopy(global_session.position.to_dataframe()) #.rename(columns={'t':'t_rel_seconds'})
 
@@ -371,7 +370,7 @@ class ComputeGlobalEpochBase(ComputedResult):
             frame_divided_df: pd.DataFrame = deepcopy(df)
             frame_divided_df['label'] = deepcopy(frame_divided_df.index.to_numpy())
             global_frame_divided_epochs_obj = ensure_Epoch(frame_divided_df)
-            global_frame_divided_epochs_df = global_frame_divided_epochs_obj.epochs.to_dataframe() #.rename(columns={'t_rel_seconds':'t'})
+            global_frame_divided_epochs_df = ensure_dataframe(global_frame_divided_epochs_obj) #.rename(columns={'t_rel_seconds':'t'})
             global_frame_divided_epochs_df['label'] = deepcopy(global_frame_divided_epochs_df.index.to_numpy())
             
         ## END if
@@ -690,7 +689,7 @@ class Compute_NonPBE_Epochs(ComputedResult):
 
     @function_attributes(short_name=None, tags=['epochs', 'non-PBE', 'session', 'metadata', 'hardcoded-LS'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-01-28 04:10', related_items=[]) 
     @classmethod
-    def _adding_global_non_PBE_epochs_to_sess(cls, sess, t_start:Optional[float]=None, t_delta:Optional[float]=None, t_end:Optional[float]=None, active_maze_epochs_df: Optional[pd.DataFrame]=None, training_data_portion: float = 5.0/6.0) -> Tuple[Dict[types.DecoderName, pd.DataFrame], Dict[types.DecoderName, pd.DataFrame]]:
+    def _adding_global_non_PBE_epochs_to_sess(cls, sess, t_start:Optional[float]=None, t_delta:Optional[float]=None, t_end:Optional[float]=None, active_maze_epochs_df: Optional[pd.DataFrame]=None, training_data_portion: float = 9.0/10.0) -> Tuple[Dict[types.DecoderName, pd.DataFrame], Dict[types.DecoderName, pd.DataFrame]]:
         """ Builds a dictionary of train/test-split epochs for ['long', 'short', 'global'] periods
         
         from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import _adding_global_non_PBE_epochs
@@ -799,7 +798,7 @@ class Compute_NonPBE_Epochs(ComputedResult):
 
     @function_attributes(short_name=None, tags=['epochs', 'non-PBE', 'pipeline', 'hardcoded-LS'], input_requires=[], output_provides=[], uses=['cls._adding_global_non_PBE_epochs_to_sess(...)'], used_by=[], creation_date='2025-01-28 04:10', related_items=[]) 
     @classmethod
-    def _adding_global_non_PBE_epochs(cls, curr_active_pipeline, training_data_portion: float = 5.0/6.0) -> Tuple[Dict[types.DecoderName, pd.DataFrame], Dict[types.DecoderName, pd.DataFrame]]:
+    def _adding_global_non_PBE_epochs(cls, curr_active_pipeline, training_data_portion: float = 9.0/10.0) -> Tuple[Dict[types.DecoderName, pd.DataFrame], Dict[types.DecoderName, pd.DataFrame]]:
         """ Builds a dictionary of train/test-split epochs for ['long', 'short', 'global'] periods
         
         from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import _adding_global_non_PBE_epochs
@@ -892,7 +891,7 @@ class Compute_NonPBE_Epochs(ComputedResult):
     
     @function_attributes(short_name=None, tags=['hardcoded-LS'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-09-23 06:06', related_items=[])
     @classmethod
-    def init_from_pipeline(cls, curr_active_pipeline, training_data_portion: float = 5.0/6.0, skip_training_test_split: bool=True):
+    def init_from_pipeline(cls, curr_active_pipeline, training_data_portion: float = 9.0/10.0, skip_training_test_split: bool=True):
         a_new_training_df_dict, a_new_test_df_dict, (global_epoch_only_non_PBE_epoch_df, a_new_global_training_df, a_new_global_test_df) = cls._adding_global_non_PBE_epochs(curr_active_pipeline, training_data_portion=training_data_portion)
 
         # Build an Epoch object containing a single epoch, corresponding to the global epoch for the entire session:
@@ -991,8 +990,8 @@ class Compute_NonPBE_Epochs(ComputedResult):
         sess.non_pbe_endcaps = DataSession.compute_non_PBE_EndcapsOnly_epochs(sess, save_on_compute=save_on_compute)
         
         # Check if main session changed - compare the dataframes directly
-        did_change = did_change or (original_non_pbe is None) or (not original_non_pbe.to_dataframe().equals(sess.non_pbe.to_dataframe()))
-        did_change = did_change or (original_non_pbe_endcaps is None) or (not original_non_pbe_endcaps.to_dataframe().equals(sess.non_pbe_endcaps.to_dataframe()))
+        did_change = did_change or (original_non_pbe is None) or (not ensure_dataframe(original_non_pbe).equals(ensure_dataframe(sess.non_pbe)))
+        did_change = did_change or (original_non_pbe_endcaps is None) or (not ensure_dataframe(original_non_pbe_endcaps).equals(ensure_dataframe(sess.non_pbe_endcaps)))
         
         # Update filtered sessions if provided
         if filtered_sessions is not None:
@@ -1004,9 +1003,9 @@ class Compute_NonPBE_Epochs(ComputedResult):
                 filtered_session.non_pbe_endcaps = sess.non_pbe_endcaps.time_slice(t_start=filtered_session.t_start, t_stop=filtered_session.t_stop)                
 
                 # Check if filtered session changed
-                did_change = did_change or (original_filtered_non_pbe is None) or (not original_filtered_non_pbe.to_dataframe().equals(filtered_session.non_pbe.to_dataframe()))
+                did_change = did_change or (original_filtered_non_pbe is None) or (not ensure_dataframe(original_filtered_non_pbe).equals(ensure_dataframe(filtered_session.non_pbe)))
                 # Check if filtered session changed for non_pbe_endcaps
-                did_change = did_change or (original_filtered_non_pbe_endcaps is None) or (not original_filtered_non_pbe_endcaps.to_dataframe().equals(filtered_session.non_pbe_endcaps.to_dataframe()))
+                did_change = did_change or (original_filtered_non_pbe_endcaps is None) or (not ensure_dataframe(original_filtered_non_pbe_endcaps).equals(ensure_dataframe(filtered_session.non_pbe_endcaps)))
                     
         return did_change, sess, filtered_sessions
 
@@ -1175,7 +1174,7 @@ class GeneralDecoderDictDecodedEpochsDictResult(ComputedResult):
             for epoch_type, epoch_obj in self.filter_epochs_to_decode_dict.items():
                 # Convert Epoch to DataFrame and save it
                 epoch_key = f"{key}/filter_epochs_to_decode_dict/{epoch_type}"
-                epoch_df = epoch_obj.to_dataframe()
+                epoch_df = ensure_dataframe(epoch_obj)
                 epoch_df.to_hdf(file_path, key=epoch_key)
         
         # 2. Handle filter_epochs_pseudo2D_continuous_specific_decoded_result
@@ -1277,7 +1276,7 @@ class EpochComputationsComputationsContainer(ComputedResult):
     """
     _VersionedResultMixin_version: str = "2025.03.09_0" # to be updated in your IMPLEMENTOR to indicate its version
     
-    training_data_portion: float = serialized_attribute_field(default=(5.0/6.0))
+    training_data_portion: float = serialized_attribute_field(default=(9.0/10.0))
     epochs_decoding_time_bin_size: float = serialized_attribute_field(default=0.020) 
     frame_divide_bin_size: float = serialized_attribute_field(default=10.0)
 
@@ -1641,8 +1640,15 @@ class EpochComputationsComputationsContainer(ComputedResult):
             a_filtered_epochs_df = ensure_dataframe(deepcopy(a_filter_epoch_obj)).epochs.filtered_by_duration(min_duration=epochs_decoding_time_bin_size*2)
             # active_filter_epochs = a_filter_epoch_obj
             active_filter_epochs = a_filtered_epochs_df
+            if (active_filter_epochs is None) or (len(active_filter_epochs) == 0):
+                print(f'WARN: no epochs remaining after duration filter for {a_decoded_epoch_context} (min_duration={epochs_decoding_time_bin_size*2}); skipping.')
+                continue
+
             a_pseudo2D_continuous_specific_decoded_result: DecodedFilterEpochsResult = non_PBE_all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=deepcopy(spikes_df), filter_epochs=deepcopy(active_filter_epochs), decoding_time_bin_size=epochs_decoding_time_bin_size, debug_print=False)
-            
+            if (a_pseudo2D_continuous_specific_decoded_result is None) or (getattr(a_pseudo2D_continuous_specific_decoded_result, 'num_filter_epochs', 0) == 0) or (len(getattr(a_pseudo2D_continuous_specific_decoded_result, 'p_x_given_n_list', [])) == 0):
+                print(f'WARN: decode produced empty result for {a_decoded_epoch_context}; skipping.')
+                continue
+
             ## add time bin to the epoch
             a_decoded_epoch_context = a_decoded_epoch_context.overwriting_context(decoding_time_bin_size=epochs_decoding_time_bin_size)
 
@@ -1659,6 +1665,9 @@ class EpochComputationsComputationsContainer(ComputedResult):
                 
 
                 a_masked_decoded_result, _mask_index_tuple = a_pseudo2D_continuous_specific_decoded_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=deepcopy(spikes_df), masked_bin_fill_mode=a_masked_bin_fill_mode) ## Masks the low-firing bins so they don't confound the analysis.
+                if (a_masked_decoded_result is None) or (getattr(a_masked_decoded_result, 'num_filter_epochs', 0) == 0) or (len(getattr(a_masked_decoded_result, 'p_x_given_n_list', [])) == 0):
+                    print(f'WARN: after masking with masked_bin_fill_mode={a_masked_bin_fill_mode!r}, no epochs remain for {a_masked_decoded_epoch_context}; skipping.')
+                    continue
 
                 # _a_masked_unused_marginal, a_masked_posterior_df = DirectionalPseudo2DDecodersResult.build_generalized_non_marginalized_raw_posteriors(a_masked_decoded_result, unique_decoder_names=unique_decoder_names) #[0]['p_x_given_n']
 
@@ -1677,13 +1686,13 @@ class EpochComputationsComputationsContainer(ComputedResult):
                 filter_epochs_pseudo2D_continuous_specific_decoded_result[a_masked_decoded_epoch_context] = a_masked_decoded_result ## add result to outputs dict
                 filter_epochs_decoder_dict[a_masked_decoded_epoch_context] = deepcopy(non_PBE_all_directional_pf1D_Decoder)
                 filter_epochs_decoded_filter_epoch_track_marginal_posterior_df_dict[a_masked_decoded_epoch_context] = a_masked_posterior_df
-            ## END for a_masked_bin_fill_m...
+            ## END for a_masked_bin_fill_mode in masked_bin_fill_modes...
+
             # Assert.same_length(filter_epochs_to_decoded_dict, filter_epochs_pseudo2D_continuous_specific_decoded_result, filter_epochs_decoder_dict, filter_epochs_decoded_filter_epoch_track_marginal_posterior_df_dict)
 
             ## UPDATES: filter_epochs_to_decoded_dict, filter_epochs_pseudo2D_continuous_specific_decoded_result, filter_epochs_decoder_dict, filter_epochs_decoded_filter_epoch_track_marginal_posterior_df_dict
+        ## END for a_decoded_epoch_context, a_filter_epoch_obj in filter_epochs_to_decode_dict.items()...
 
-        # END for a_decoded_epoch_context, a_fi...
-        
         Assert.same_length(filter_epochs_to_decoded_dict, filter_epochs_pseudo2D_continuous_specific_decoded_result, filter_epochs_decoder_dict, filter_epochs_decoded_filter_epoch_track_marginal_posterior_df_dict)
         
         return (filter_epochs_to_decoded_dict, filter_epochs_pseudo2D_continuous_specific_decoded_result, filter_epochs_decoder_dict, filter_epochs_decoded_filter_epoch_track_marginal_posterior_df_dict) ## return a plain tuple of dicts
@@ -1807,7 +1816,7 @@ def validate_has_generalized_specific_epochs_decoding(curr_active_pipeline, comp
     """
     # Unpacking:
     seq_results: EpochComputationsComputationsContainer = curr_active_pipeline.global_computation_results.computed_data['EpochComputations']
-    if seq_results is None:
+    if (seq_results is None):
         return False
     
     a_new_NonPBE_Epochs_obj = seq_results.a_new_NonPBE_Epochs_obj
@@ -1906,7 +1915,7 @@ class EpochComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computati
         input_requires=[], output_provides=[], uses=['EpochComputationsComputationsContainer', 'Compute_NonPBE_Epochs'], used_by=[], creation_date='2025-02-18 09:45', related_items=[],
         requires_global_keys=[], provides_global_keys=['EpochComputations'],
         validate_computation_test=validate_has_non_PBE_epoch_results, is_global=True)
-    def perform_compute_non_PBE_epochs(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, training_data_portion: float=(5.0/6.0), epochs_decoding_time_bin_size: float = 0.050, frame_divide_bin_size:float=10.0,
+    def perform_compute_non_PBE_epochs(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, training_data_portion: float=(9.0/10.0), epochs_decoding_time_bin_size: float = 0.050, frame_divide_bin_size:float=10.0,
                                         compute_1D: bool = True, compute_2D: bool = True, drop_previous_result_and_compute_fresh:bool=False, skip_training_test_split: bool = True, debug_print_memory_breakdown: bool=False,
                                         IGNORE_MEMORY_ERROR_FOR_DEBUGGING: bool=False):
         """ Performs the computation of non-PBE epochs for the session and all filtered epochs. Stacks things up hardcore yeah.
@@ -1936,6 +1945,11 @@ class EpochComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computati
         global_epoch_name = owning_pipeline_reference.find_Global_epoch_name()
         is_kdiba_session: bool = owning_pipeline_reference.is_kdiba_session()
         
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations import _session_skips_1d_placefields
+        if compute_1D and _session_skips_1d_placefields(owning_pipeline_reference.sess):
+            print(f'INFO: this session has no 1D placefields, so computing non-PBE epochs in 2D instead (requested compute_1D: {compute_1D}, compute_2D: {compute_2D}).')
+            compute_1D, compute_2D = False, True
+
         try:
             available_MB: int = MemoryManagement.get_available_system_memory_MB() # Get available memory in MegaBytes
             available_GB: int = available_MB / 1024  # Gigabytes
@@ -2117,7 +2131,9 @@ class EpochComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computati
                           requires_global_keys=['EpochComputations'], provides_global_keys=[], # 'EpochComputations'
                           uses=['GeneralizedDecodedEpochsComputationsContainer', 'GenericDecoderDictDecodedEpochsDictResult', 'GenericDecoderDictDecodedEpochsDictResult.batch_user_compute_fn'], used_by=[], creation_date='2025-04-14 12:40',
         validate_computation_test=validate_has_generalized_specific_epochs_decoding, is_global=True)
-    def perform_generalized_specific_epochs_decoding(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False, epochs_decoding_time_bin_size: float = 0.050, drop_previous_result_and_compute_fresh:bool=False, force_recompute:bool=False):
+    def perform_generalized_specific_epochs_decoding(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, debug_print=False,
+                                                     epochs_decoding_time_bin_size: float = 0.050, drop_previous_result_and_compute_fresh: bool = False, force_recompute: bool = False, compute_2D: bool = False,
+                                                     computation_functions_name_includelist: Optional[List[str]] = None, computation_kwargs_dict: Optional[Dict[str, Dict]] = None):
         """ Computes the most-general epoch decoding imaginable, creating several dictionaries of IdentifyingContext objects that identify the parameters undewr which decoding was performed.
 
 
@@ -2168,8 +2184,11 @@ class EpochComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computati
                 print(f'removed previous "EpochComputations.a_generic_decoder_dict_decoded_epochs_dict_result" result and computing fresh since `drop_previous_result_and_compute_fresh == True`')
 
         if (not hasattr(valid_EpochComputations_result, 'a_generic_decoder_dict_decoded_epochs_dict_result')) or (getattr(valid_EpochComputations_result, 'a_generic_decoder_dict_decoded_epochs_dict_result', None) is None):
-            # initialize
-            a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = GenericDecoderDictDecodedEpochsDictResult.batch_user_compute_fn(curr_active_pipeline=owning_pipeline_reference, force_recompute=force_recompute, time_bin_size=epochs_decoding_time_bin_size, debug_print=debug_print)
+            # initialize — forward compute_2D / includelist / kwargs into batch_user_compute_fn (user dict wins over compute_2D convenience)
+            merged_computation_kwargs_dict: Dict[str, Dict] = dict(computation_kwargs_dict or {})
+            merged_computation_kwargs_dict['non_PBE_epochs_results'] = {'compute_2D': compute_2D, **(merged_computation_kwargs_dict.get('non_PBE_epochs_results') or {})}
+            a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = GenericDecoderDictDecodedEpochsDictResult.batch_user_compute_fn(curr_active_pipeline=owning_pipeline_reference, force_recompute=force_recompute, time_bin_size=epochs_decoding_time_bin_size, debug_print=debug_print,
+                                                                                                                                                    computation_functions_name_includelist=computation_functions_name_includelist, computation_kwargs_dict=merged_computation_kwargs_dict)
             valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result = a_new_fully_generic_result
             global_computation_results.computed_data['EpochComputations'].a_generic_decoder_dict_decoded_epochs_dict_result = a_new_fully_generic_result
 
@@ -2708,7 +2727,7 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
     @function_attributes(short_name='trackID_weighted_position_posterior', tags=['context-decoder-comparison', 'decoded_position', 'directional'], conforms_to=['output_registering', 'figure_saving'], input_requires=[], output_provides=[], requires_global_keys=["global_computation_results.computed_data['EpochComputations']"], uses=['FigureCollector'], used_by=[], creation_date='2025-05-03 00:00', related_items=[], is_global=True)
     def _display_decoded_trackID_weighted_position_posterior_withMultiColorOverlay(owning_pipeline_reference, global_computation_results, computation_results, active_configs, include_includelist=None, save_figure=True, override_fig_man: Optional[FileOutputManager]=None, ax=None,
                                                                                     custom_export_formats: Optional[Dict[str, Any]]=None, parent_output_folder: Optional[Path] = None, time_bin_size: float=0.025, delete_previous_outputs_folder:bool=True, desired_height:int=1200, 
-                                                                                    masked_time_bin_fill_type='ignore', enable_ripple_merged_export: bool = True, enable_laps_merged_export: bool = True, **kwargs):
+                                                                                    masked_time_bin_fill_type='ignore', enable_ripple_merged_export: bool = True, enable_laps_merged_export: bool = True, enable_flat_merged_across_epochs_export: bool = False, force_recompute: bool = True, debug_print: bool = True, **kwargs):
             """ Exports individual posteriors to file in many posterior export formats, not just the MultiColorCoverlay (e.g. 'greyscale', 'greyscale_shared_norm', 'viridis_shared_norm', etc.
             
             NOTE: this does all posterior export formats, not just the MultiColorCoverlay (e.g. 'greyscale', 'greyscale_shared_norm', 'viridis_shared_norm', etc.
@@ -2785,8 +2804,6 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                 flat_merged_images
 
 
-                
-
             """
             from neuropy.utils.result_context import IdentifyingContext
             from pyphoplacecellanalysis.Pho2D.data_exporting import HeatmapExportConfig, PosteriorExporting, HeatmapExportKind
@@ -2802,27 +2819,71 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
             from pyphocorehelpers.plotting.media_output_helpers import ImagePostRenderFunctionSets, ImageOperationsAndEffects
             from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DecodedFilterEpochsResult, DirectionalPseudo2DDecodersResult
 
+            def _trace(msg: str):
+                """Flushed stage checkpoint for OOM diagnosis; optional process RSS when psutil is available."""
+                if not debug_print:
+                    return
+                rss_suffix: str = ''
+                try:
+                    import psutil
+                    rss_gb: float = psutil.Process().memory_info().rss / (1024 ** 3)
+                    rss_suffix = f' | RSS={rss_gb:.2f}GB'
+                except Exception:
+                    pass
+                print(f'\t[MultiColorOverlay] {msg}{rss_suffix}', flush=True)
 
-            # global_dropped_keys, local_dropped_keys = curr_active_pipeline.perform_drop_computed_result(computed_data_keys_to_drop = ['DirectionalDecodersDecoded'], debug_print=True)
 
-            ## Does this not perform the required pre-req computations if they're missing? For example this function requires: `requires_global_keys=['DirectionalLaps', 'DirectionalMergedDecoders']`, so does it do those if they're missing, or not because they aren't in the computations list?
-            # owning_pipeline_reference.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'],
-            #                                       computation_kwargs_list=[{'time_bin_size': time_bin_size, 'should_disable_cache':False}], 
-            #                                       enabled_filter_names=None, fail_on_exception=True, debug_print=False)
-            
+            def _epoch_counts_str(result_dict) -> str:
+                if result_dict is None:
+                    return 'None'
+                return str({k: getattr(v, 'num_filter_epochs', '?') for k, v in result_dict.items()})
 
-            owning_pipeline_reference.resolve_and_execute_full_required_computation_plan(computation_functions_name_includelist=['directional_decoders_decode_continuous'],
-                                                  computation_kwargs_list=[{'time_bin_size': time_bin_size, 'should_disable_cache':False}], 
-                                                  enabled_filter_names=None, fail_on_exception=True, debug_print=False)
 
+            computation_functions_name_includelist = ['directional_decoders_decode_continuous', 'perform_compute_non_PBE_epochs', 'generalized_specific_epochs_decoding'] # 'split_to_directional_laps', 
+            if force_recompute:
+                ## disable cache (which might waste some time):
+                # computation_kwargs_list = [{'time_bin_size': time_bin_size, 'should_disable_cache': True}] ## disable cache (which might waste some time)
+                computation_kwargs_dict = {'directional_decoders_decode_continuous': {'time_bin_size': time_bin_size, 'should_disable_cache': False},
+                                            'perform_compute_non_PBE_epochs': {'epochs_decoding_time_bin_size': time_bin_size, 'compute_2D': False},
+                                            # 'generalized_specific_epochs_decoding': {'epochs_decoding_time_bin_size': time_bin_size, 'drop_previous_result_and_compute_fresh': True, 'force_recompute': True}, # #TODO 2026-09-18 10:18: - [ ] Very slow due to complete drop
+                                            'generalized_specific_epochs_decoding': {'epochs_decoding_time_bin_size': time_bin_size, 'drop_previous_result_and_compute_fresh': False, 'force_recompute': True, 'compute_2D': False},
+                                          }
+            else:
+                ## cache enabled (reusing results):
+                computation_kwargs_dict = {'directional_decoders_decode_continuous': {'time_bin_size': time_bin_size, 'should_disable_cache': False},
+                                            'perform_compute_non_PBE_epochs': {'epochs_decoding_time_bin_size': time_bin_size, 'compute_2D': False},
+                                            'generalized_specific_epochs_decoding': {'epochs_decoding_time_bin_size': time_bin_size, 'drop_previous_result_and_compute_fresh': False, 'force_recompute': False, 'compute_2D': False},
+                                          }
+
+                # global_dropped_keys, local_dropped_keys = curr_active_pipeline.perform_drop_computed_result(computed_data_keys_to_drop = ['DirectionalDecodersDecoded'], debug_print=True)
+
+                ## resolve_and_execute expands prereqs (e.g. DirectionalLaps / DirectionalMergedDecoders) and maps computation_kwargs_list onto matching target names only.
+                # owning_pipeline_reference.perform_specific_computation(computation_functions_name_includelist=['directional_decoders_decode_continuous'],
+                #                                       computation_kwargs_list=[{'time_bin_size': time_bin_size, 'should_disable_cache':False}], 
+                #                                       enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+
+
+
+            print(f'\tcomputing required decoded results at time_bin_size: {time_bin_size} before plotting...', flush=True)
+            _trace(f'01_prereq_compute ENTER force_recompute={force_recompute} time_bin_size={time_bin_size}')
+            owning_pipeline_reference.resolve_and_execute_full_required_computation_plan(computation_functions_name_includelist=computation_functions_name_includelist,
+                                                  computation_kwargs_dict=computation_kwargs_dict,
+                                                  enabled_filter_names=None, fail_on_exception=True, force_recompute=force_recompute, debug_print=debug_print)
+
+
+            # owning_pipeline_reference.perform_specific_computation(computation_functions_name_includelist=computation_functions_name_includelist, computation_kwargs_dict=computation_kwargs_dict,
+            #                                 enabled_filter_names=None, fail_on_exception=True, debug_print=debug_print)
+
+            print(f'\t\tdone computing.', flush=True)
+            _trace(f'01_prereq_compute EXIT force_recompute={force_recompute} time_bin_size={time_bin_size}')
 
             DAY_DATE_STR: str = date.today().strftime("%Y-%m-%d")
             DAY_DATE_TO_USE = f'{DAY_DATE_STR}' # used for filenames throught the notebook
-            print(f'DAY_DATE_STR: {DAY_DATE_STR}, DAY_DATE_TO_USE: {DAY_DATE_TO_USE}')
+            print(f'\tDAY_DATE_STR: {DAY_DATE_STR}, DAY_DATE_TO_USE: {DAY_DATE_TO_USE}', flush=True)
 
             NOW_DATETIME: str = get_now_rounded_time_str()
             NOW_DATETIME_TO_USE = f'{NOW_DATETIME}' # used for filenames throught the notebook
-            print(f'NOW_DATETIME: {NOW_DATETIME}, NOW_DATETIME_TO_USE: {NOW_DATETIME_TO_USE}')
+            print(f'\tNOW_DATETIME: {NOW_DATETIME}, NOW_DATETIME_TO_USE: {NOW_DATETIME_TO_USE}', flush=True)
 
             # export_dpi_multiplier: float = kwargs.pop('export_dpi_multiplier', 2.0)
             # dpi = kwargs.pop('dpi', 100)
@@ -2845,28 +2906,31 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
             valid_EpochComputations_result: EpochComputationsComputationsContainer = owning_pipeline_reference.global_computation_results.computed_data['EpochComputations'] # owning_pipeline_reference.global_computation_results.computed_data['EpochComputations']
             assert valid_EpochComputations_result is not None
             epochs_decoding_time_bin_size: float = valid_EpochComputations_result.epochs_decoding_time_bin_size ## just get the standard size. Currently assuming all things are the same size!
-            print(f'\tepochs_decoding_time_bin_size: {epochs_decoding_time_bin_size}')
+            print(f'\tepochs_decoding_time_bin_size: {epochs_decoding_time_bin_size}', flush=True)
             assert epochs_decoding_time_bin_size == valid_EpochComputations_result.epochs_decoding_time_bin_size, f"\tERROR: nonPBE_results.epochs_decoding_time_bin_size: {valid_EpochComputations_result.epochs_decoding_time_bin_size} != epochs_decoding_time_bin_size: {epochs_decoding_time_bin_size}"
             a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result ## get existing
             
             if a_new_fully_generic_result is None:
                 ## need to recompute 'generalized_specific_epochs_decoding'
                 owning_pipeline_reference.perform_specific_computation(computation_functions_name_includelist=['generalized_specific_epochs_decoding'],
-                                        computation_kwargs_list=[{'epochs_decoding_time_bin_size': time_bin_size, 'drop_previous_result_and_compute_fresh':False, 'force_recompute': False}], 
-                                        enabled_filter_names=None, fail_on_exception=True, debug_print=False)
+                                        computation_kwargs_list=[{'epochs_decoding_time_bin_size': time_bin_size, 'drop_previous_result_and_compute_fresh': False, 'force_recompute': force_recompute, 'compute_2D': False}],
+                                        enabled_filter_names=None, fail_on_exception=True, debug_print=debug_print)
 
                 a_new_fully_generic_result: GenericDecoderDictDecodedEpochsDictResult = valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result ## get existing
 
             
             assert a_new_fully_generic_result is not None, f"Missing valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result (valid_EpochComputations_result.a_generic_decoder_dict_decoded_epochs_dict_result == None)"
+            _trace('02_unpack_generic EXIT')
 
             ## INPUTS: a_new_fully_generic_result
             # a_target_context: IdentifyingContext = IdentifyingContext(trained_compute_epochs='laps', pfND_ndim=1, decoder_identifier='pseudo2D', known_named_decoding_epochs_type='global', masked_time_bin_fill_type='nan_filled', data_grain='per_time_bin')
             a_target_context: IdentifyingContext = IdentifyingContext(trained_compute_epochs='laps', pfND_ndim=1, decoder_identifier='pseudo2D', known_named_decoding_epochs_type='global', masked_time_bin_fill_type='ignore', data_grain='per_time_bin')
-            best_matching_context, a_result, a_decoder, a_decoded_marginal_posterior_df = a_new_fully_generic_result.get_results_best_matching_context(context_query=a_target_context, debug_print=False)
+            best_matching_context, a_result, a_decoder, a_decoded_marginal_posterior_df = a_new_fully_generic_result.get_results_best_matching_context(context_query=a_target_context, debug_print=debug_print)
             epochs_decoding_time_bin_size: float = best_matching_context.get('time_bin_size', None)
             assert epochs_decoding_time_bin_size is not None
-
+            print(f'\tMATCHING epochs_decoding_time_bin_size: {epochs_decoding_time_bin_size}', flush=True)
+            if (epochs_decoding_time_bin_size != time_bin_size):
+                raise ValueError(f'computed result time_bin_size: {epochs_decoding_time_bin_size} != desired_time_bin_size: {time_bin_size}')
             ## OUTPUTS: a_decoded_marginal_posterior_df
 
             complete_session_context, (session_context, additional_session_context) = owning_pipeline_reference.get_complete_session_context()
@@ -2927,7 +2991,7 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
             _specific_session_output_folder = save_path.joinpath(active_context.get_description(subset_excludelist=['format_name', 'display_fn_name', 'time_bin_size'])).resolve()
 
             _specific_session_output_folder.mkdir(parents=True, exist_ok=True)
-            print(f'\tspecific_session_output_folder: "{_specific_session_output_folder}"')
+            print(f'\tspecific_session_output_folder: "{_specific_session_output_folder}"', flush=True)
 
             ## OUTPUTS: _parent_save_context, _specific_session_output_folder
             graphics_output_dict['parent_output_folder'] = parent_output_folder
@@ -2959,6 +3023,7 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                 # decoder_laps_filter_epochs_decoder_result_dict = deepcopy(flat_result_context_dict)
                 decoder_laps_filter_epochs_decoder_result_dict = {f"psuedo2D_{k.get('masked_time_bin_fill_type')}":deepcopy(v) for k, v in flat_result_context_dict.items()}
                 decoder_laps_filter_epochs_decoder_result_dict
+                _trace(f'03_build_laps_dict EXIT n_epochs={_epoch_counts_str(decoder_laps_filter_epochs_decoder_result_dict)}')
                 
             except Exception as e:
                 raise e
@@ -2983,6 +3048,7 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
 
             flat_result_context_dict = {k:v for k, v in flat_result_context_dict.items() if k in active_ctxts}
             decoder_ripple_filter_epochs_decoder_result_dict = {f"psuedo2D_{k.get('masked_time_bin_fill_type')}":deepcopy(v) for k, v in flat_result_context_dict.items()}
+            _trace(f'04_build_pbe_dict EXIT n_epochs={_epoch_counts_str(decoder_ripple_filter_epochs_decoder_result_dict)}')
             
 
             filter_epochs_ripple_df: Optional[pd.DataFrame] = kwargs.pop('filter_epochs_ripple_df', None)
@@ -3001,20 +3067,23 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                     # included_filter_epoch_times = filter_epochs_ripple_df[['start', 'stop']].to_numpy() # Both 'start', 'stop' column matching
                     included_filter_epoch_times = filter_epochs_ripple_df['start'].to_numpy() # Both 'start', 'stop' column matching
                     included_decoder_ripple_filter_epochs_decoder_result_dict[k] = included_filter_epoch_result.filtered_by_epoch_times(included_epoch_start_times=included_filter_epoch_times) ## returns a modified result
+                ## END for k, all_epoch_result in decoder_ripple_filter_epochs_decoder_result_dict.items()...
 
 
                 # decoder_ripple_filter_epochs_decoder_result_dict = {k:v for k, v in decoder_ripple_filter_epochs_decoder_result_dict.items()}
                 
-                print(f'filtering down to {len(included_filter_epoch_times)} filter epochs.')
+                print(f'filtering down to {len(included_filter_epoch_times)} filter epochs.', flush=True)
                 # decoder_ripple_filter_epochs_decoder_result_dict = {k:included_decoder_ripple_filter_epochs_decoder_result_dict[k] for k, v in included_decoder_ripple_filter_epochs_decoder_result_dict.items()} ## replace with the filtered version
                 decoder_ripple_filter_epochs_decoder_result_dict = included_decoder_ripple_filter_epochs_decoder_result_dict
                 
-                print(f'\tdone.')
+                print(f'\tdone.', flush=True)
+                _trace(f'05_filter_pbe EXIT filtered_n={len(included_filter_epoch_times)} n_epochs={_epoch_counts_str(decoder_ripple_filter_epochs_decoder_result_dict)}')
 
                 ## OUTPUTS: all_filter_epochs_df, all_filter_epochs_df
                 ## OUTPUTS: included_filter_epoch_times_to_all_epoch_index_arr
             else:
-                print(f'no filter epochs provided.')
+                print(f'no filter epochs provided.', flush=True)
+                _trace('05_filter_pbe EXIT no filter')
 
 
             ## OUTPUTS: decoder_laps_filter_epochs_decoder_result_dict, decoder_ripple_filter_epochs_decoder_result_dict
@@ -3047,7 +3116,7 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
 
             ## INPUTS: active_epochs_decoder_result_dict
 
-            print(f'\tspecific_session_output_folder: "{_specific_session_output_folder.as_posix()}"')
+            print(f'\tspecific_session_output_folder: "{_specific_session_output_folder.as_posix()}"', flush=True)
 
             if custom_export_formats is None:
 
@@ -3073,32 +3142,36 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                     _an_export_format_output_folder = _specific_session_output_folder.joinpath(a_format_name)                    
                     try:
                         if _an_export_format_output_folder.exists():
-                            print(f'\tdeleting previous outputs folder at "{_an_export_format_output_folder.as_posix()}"...')
+                            print(f'\tdeleting previous outputs folder at "{_an_export_format_output_folder.as_posix()}"...', flush=True)
                             shutil.rmtree(_an_export_format_output_folder)
-                            print(f'\t\tsuccessfully deleted extant folder.')
+                            print(f'\t\tsuccessfully deleted extant folder.', flush=True)
                             _an_export_format_output_folder.mkdir(parents=True, exist_ok=True) # re-make the folder
                             
                     except Exception as e:
-                        print(f'\tError deleting folder "{_an_export_format_output_folder.as_posix()}": {e}')
+                        print(f'\tError deleting folder "{_an_export_format_output_folder.as_posix()}": {e}', flush=True)
                         continue
 
             # Main export function _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
+            _trace(f'06_stage1_raw_rgba_export ENTER formats={list(custom_export_formats.keys())} desired_height={desired_height} laps={_epoch_counts_str(decoder_laps_filter_epochs_decoder_result_dict)} pbe={_epoch_counts_str(decoder_ripple_filter_epochs_decoder_result_dict)}')
             out_paths, out_custom_formats_dict = PosteriorExporting.perform_export_all_decoded_posteriors_as_images(decoder_laps_filter_epochs_decoder_result_dict=decoder_laps_filter_epochs_decoder_result_dict,
                                                                                                                      decoder_ripple_filter_epochs_decoder_result_dict=decoder_ripple_filter_epochs_decoder_result_dict,
                                                                                                                     _save_context=_parent_save_context, parent_output_folder=_specific_session_output_folder,
-                                                                                                                    desired_height=desired_height, custom_export_formats=custom_export_formats, combined_img_padding=6, combined_img_separator_color=(0, 0, 0, 255))
+                                                                                                                    desired_height=desired_height, custom_export_formats=custom_export_formats, combined_img_padding=6, combined_img_separator_color=(0, 0, 0, 255),
+                                                                                                                    progress_print=True)
 
-            graphics_output_dict['out_paths'] = deepcopy(out_paths) # 'out_paths': out_paths
-            graphics_output_dict['out_custom_formats_dict'] = deepcopy(out_custom_formats_dict)
-            print(f'\tout_paths: {out_paths}')
-            print(f'done.')
+            graphics_output_dict['out_paths'] = out_paths
+            graphics_output_dict['out_custom_formats_dict'] = out_custom_formats_dict
+            print(f'\tout_paths: {out_paths}', flush=True)
+            print(f'done.', flush=True)
+            _trace('06_stage1_raw_rgba_export EXIT')
 
 
             # ==================================================================================================================================================================================================================================================================================== #
             # TODO 2025-05-30 17:54: - [ ] Export 1D results in the "competition normalized" way that Kamran likes                                                                                                                                                                                 #
             # ==================================================================================================================================================================================================================================================================================== #
 
-            print(f'beginning export of 1D results in the normalizations style Kamran likes...')
+            print(f'beginning export of 1D results in the normalizations style Kamran likes...', flush=True)
+            _trace(f'07_split_1d ENTER enable_laps={enable_laps_merged_export} enable_ripple={enable_ripple_merged_export}')
 
             _in_pseudo2D_dict = {'laps': None, 'ripple': None}
             ## INPUTS: decoder_laps_filter_epochs_decoder_result_dict, decoder_ripple_filter_epochs_decoder_result_dict
@@ -3115,7 +3188,8 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                     # From `General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions.prepare_and_perform_add_add_pseudo2D_decoder_decoded_epochs`
                     # all_directional_continuously_decoded_dict = most_recent_continuously_decoded_dict or {}
                     # a_pseudo2D_decoder_continuously_decoded_result: DecodedFilterEpochsResult = deepcopy(decoder_ripple_filter_epochs_decoder_result_dict[f'psuedo2D_{masked_time_bin_fill_type}']) ## only the ignore result
-
+                    # epoch_idx: int = 4
+                    # a_pseudo2D_decoder_continuously_decoded_result.p_x_given_n_list[epoch_idx].shape # (59, 4, 9) - (n_x_bins, n_contexts, n_epoch_t_bins[epoch_idx])
 
                     ## INPUTS: laps_pseudo2D_continuous_specific_decoded_result: DecodedFilterEpochsResult
                     # unique_decoder_names = ('long', 'short')
@@ -3126,8 +3200,11 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                     # a_masked_pseudo2D_split_to_1D_continuous_results_dict: Dict[types.DecoderName, DecodedFilterEpochsResult] = a_masked_pseudo2D_decoder_continuously_decoded_result.split_pseudo2D_result_to_1D_result(pseudo2D_decoder_names_list=unique_decoder_names)
                     a_pseudo2D_split_to_1D_continuous_results_dict = {k:DecodedFilterEpochsResult.perform_add_additional_epochs_columns(a_result=a_result, **_common_add_columns_kwargs) for k, a_result in a_pseudo2D_split_to_1D_continuous_results_dict.items()} ## add the extra columns if needed
                     # OUTPUTS: a_pseudo2D_split_to_1D_continuous_results_dict, a_masked_pseudo2D_split_to_1D_continuous_results_dict
-                    _pseudo2D_split_to_1D_continuous_results_dict_dict[a_decoded_epoch_name] = deepcopy(a_pseudo2D_split_to_1D_continuous_results_dict)
+                    _pseudo2D_split_to_1D_continuous_results_dict_dict[a_decoded_epoch_name] = a_pseudo2D_split_to_1D_continuous_results_dict
+                    ## NOTE: the results pulled out are NOT normalized because they're extracted directly
+            ## END for a_decoded_epoch_name, a_pseudo2D_decoder_continuously_decoded_result in _in_pseudo2D_dict.items()...
 
+            _trace(f'07_split_1d EXIT keys={list(_pseudo2D_split_to_1D_continuous_results_dict_dict.keys())}')
 
             # Run an export function again _______________________________________________________________________________________________________________________________________________________________________________________________________________________________________________________ #
         
@@ -3135,14 +3212,16 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
                 'greyscale': HeatmapExportConfig.init_greyscale(desired_height=desired_height, post_render_image_functions_builder_fn=ImagePostRenderFunctionSets._build_no_op_image_export_functions_dict),
                 'greyscale_shared_norm': HeatmapExportConfig.init_greyscale(vmin=0.0, vmax=1.0, desired_height=desired_height, post_render_image_functions_builder_fn=ImagePostRenderFunctionSets._build_no_op_image_export_functions_dict),
                 # 'cleaned_greyscale_shared_norm': HeatmapExportConfig(colormap=FixedCustomColormaps.get_custom_greyscale_with_low_values_dropped_cmap(low_value_cutoff=0.01, full_opacity_threshold=0.4, grey_value=0.1), export_kind=HeatmapExportKind.COLORMAPPED, vmin=0.0, vmax=1.0, desired_height=desired_height, post_render_image_functions_builder_fn=ImagePostRenderFunctionSets._build_no_op_image_export_functions_dict),
-                'viridis_shared_norm': HeatmapExportConfig(colormap='viridis', export_kind=HeatmapExportKind.COLORMAPPED, vmin=0.0, vmax=1.0, desired_height=desired_height, post_render_image_functions_builder_fn=ImagePostRenderFunctionSets._build_no_op_image_export_functions_dict), # 2025-07-24 - The format Kamran likes where they are globally normalized
+                # 'viridis_shared_norm': HeatmapExportConfig(colormap='viridis', export_kind=HeatmapExportKind.COLORMAPPED, vmin=0.0, vmax=1.0, desired_height=desired_height, post_render_image_functions_builder_fn=ImagePostRenderFunctionSets._build_no_op_image_export_functions_dict), # 2025-07-24 - The format Kamran likes where they are globally normalized
             }
+            _trace(f'08_stage2_greyscale_export ENTER formats={list(pseudo2D_split_to_1D_custom_export_formats.keys())}')
             pseudo2D_split_to_1D_out_paths, pseudo2D_split_to_1D_out_custom_formats_dict = PosteriorExporting.perform_export_all_decoded_posteriors_as_images(decoder_laps_filter_epochs_decoder_result_dict=_pseudo2D_split_to_1D_continuous_results_dict_dict.get('laps', None),
                                                                                                                         decoder_ripple_filter_epochs_decoder_result_dict=_pseudo2D_split_to_1D_continuous_results_dict_dict.get('ripple', None), ## just the ripples
                                                                                                                     _save_context=_parent_save_context, parent_output_folder=_specific_session_output_folder,
                                                                                                                     desired_height=desired_height, custom_export_formats=pseudo2D_split_to_1D_custom_export_formats, combined_img_padding=6,
                                                                                                                     #  combined_img_separator_color=(255, 255, 255, 255),
                                                                                                                     combined_img_separator_color=(200, 46, 33, 10),
+                                                                                                                    progress_print=True,
                                                                                                                      )
             if not isinstance(graphics_output_dict['out_paths'], benedict):
                 graphics_output_dict['out_paths'] = benedict(graphics_output_dict['out_paths']) # 'out_paths': out_paths
@@ -3155,7 +3234,8 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
             graphics_output_dict['out_custom_formats_dict'].merge({k:v for k, v in pseudo2D_split_to_1D_out_custom_formats_dict.items() if (v is not None)})
 
             # print(f'\tout_paths: {pseudo2D_split_to_1D_out_paths}')
-            print(f'done.')
+            print(f'done.', flush=True)
+            _trace('08_stage2_greyscale_export EXIT')
 
 
             # ==================================================================================================================================================================================================================================================================================== #
@@ -3174,47 +3254,54 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
             flat_merged_images = {}
             flat_merged_image_paths = {}
 
-            for a_known_epoch_type_name, v_dict in out_custom_formats_dict.items():
-                # a_known_epoch_type_name: ['laps', 'ripple']
-                for a_decoder_name, a_rendered_configs_dict in v_dict.items():
-                    
-                    for a_config_name, a_rendered_config_list in a_rendered_configs_dict.items():
-                        # 'raw_rgba'
-                        # print(a_rendered_config_list)
-                        # len(a_rendered_config_list)
+            if not enable_flat_merged_across_epochs_export:
+                _trace('09_flat_merge_stack SKIPPED enable_flat_merged_across_epochs_export=False')
+            else:
+                _trace('09_flat_merge_stack ENTER')
+                for a_known_epoch_type_name, v_dict in out_custom_formats_dict.items():
+                    # a_known_epoch_type_name: ['laps', 'ripple']
+                    for a_decoder_name, a_rendered_configs_dict in v_dict.items():
                         
-                        a_ctxt = IdentifyingContext(known_epoch_type_name=a_known_epoch_type_name, decoder=a_decoder_name, config=a_config_name)
-                        flat_imgs = []
-                        
-                        parent_save_path = None
-                        for i, a_config in enumerate(a_rendered_config_list):                                  
-                            if parent_save_path is None:
-                                posterior_save_path = a_config.posterior_saved_path
-                                parent_save_path = posterior_save_path.parent.resolve()
-                                graphics_output_dict['flat_parent_save_paths'].append(parent_save_path)
+                        for a_config_name, a_rendered_config_list in a_rendered_configs_dict.items():
+                            # 'raw_rgba'
+                            # print(a_rendered_config_list)
+                            # len(a_rendered_config_list)
+                            
+                            a_ctxt = IdentifyingContext(known_epoch_type_name=a_known_epoch_type_name, decoder=a_decoder_name, config=a_config_name)
+                            flat_imgs = []
+                            
+                            parent_save_path = None
+                            for i, a_config in enumerate(a_rendered_config_list):                                  
+                                if parent_save_path is None:
+                                    posterior_save_path = a_config.posterior_saved_path
+                                    parent_save_path = posterior_save_path.parent.resolve()
+                                    graphics_output_dict['flat_parent_save_paths'].append(parent_save_path)
 
-                            _posterior_image = a_config.posterior_saved_image
-                            flat_imgs.append(_posterior_image)                            
-                            # print(F'a_rendered_config: {type(a_rendered_config)}')
-                        ## END  for i, a_config in enum...
-                        ## OUTPUTS: flat_imgs
-                        # _merged_img = horizontal_image_stack(flat_imgs, padding=10, separator_color='white')
-                        _merged_img = vertical_image_stack(flat_imgs, padding=10, separator_color='white')
-                        flat_merged_images[a_known_epoch_type_name] = _merged_img
-                        flat_imgs_dict[a_ctxt] = flat_imgs
-                        
-                        ## Save the image to disk if we want
-                        # _merged_img.save
-                        if (_merged_img is not None) and (parent_save_path is not None):
-                            ## Save the image:
-                            _img_path = parent_save_path.joinpath(f'merged_{a_known_epoch_type_name}[{i}].png').resolve()
-                            try:
-                                _merged_img.save(_img_path)
-                                flat_merged_image_paths[a_ctxt] = _img_path
-                            except Exception as e:
-                                raise e
-                        
-                        
+                                _posterior_image = a_config.get_posterior_image()
+                                flat_imgs.append(_posterior_image)                            
+                                # print(F'a_rendered_config: {type(a_rendered_config)}')
+                            ## END for i, a_config in enumerate(a_rendered_config_list)...
+                            ## OUTPUTS: flat_imgs
+                            # _merged_img = horizontal_image_stack(flat_imgs, padding=10, separator_color='white')
+                            _merged_img = vertical_image_stack(flat_imgs, padding=10, separator_color='white')
+                            flat_merged_images[a_known_epoch_type_name] = _merged_img
+                            flat_imgs_dict[a_ctxt] = flat_imgs
+                            
+                            ## Save the image to disk if we want
+                            # _merged_img.save
+                            if (_merged_img is not None) and (parent_save_path is not None):
+                                ## Save the image:
+                                _img_path = parent_save_path.joinpath(f'merged_{a_known_epoch_type_name}[{i}].png').resolve()
+                                try:
+                                    _merged_img.save(_img_path)
+                                    flat_merged_image_paths[a_ctxt] = _img_path
+                                except Exception as e:
+                                    raise e
+                        ## END for a_config_name, a_rendered_config_list in a_rendered_configs_dict.items()...
+                    ## END for a_decoder_name, a_rendered_configs_dict in v_dict.items()...
+                ## END for a_known_epoch_type_name, v_dict in out_custom_formats_dict.items()...
+                _trace(f'09_flat_merge_stack EXIT n_merged={len(flat_merged_images)} n_flat_lists={len(flat_imgs_dict)}')
+
 
             # flat_img_out_paths
             # flat_merged_images
@@ -3228,6 +3315,7 @@ class EpochComputationDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Di
             
             
             ImageHelpers.clear_cached_fonts()
+            _trace('10_done')
             
             return graphics_output_dict
 
@@ -3250,6 +3338,7 @@ class KnownFilterEpochs(ExtendedEnum):
     Used by `_subfn_compute_decoded_epochs(...)`
    
     from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.EpochComputationFunctions import KnownFilterEpochs
+
     """
     LAP = "lap"
     PBE = "pbe"
@@ -3298,41 +3387,31 @@ class KnownFilterEpochs(ExtendedEnum):
             if filter_epochs.name == cls.LAP.name:
                 ## Lap-Epochs Decoding:
                 laps_copy = deepcopy(sess.laps)
-                active_filter_epochs = laps_copy.as_epoch_obj() # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(laps_copy.as_epoch_obj()) # epoch object
                 active_filter_epochs = post_process_epochs_fn(active_filter_epochs)
 
             elif filter_epochs.name == cls.PBE.name:
                 ## PBEs-Epochs Decoding:
-                active_filter_epochs = deepcopy(sess.pbe) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.pbe) # epoch object
                 active_filter_epochs = post_process_epochs_fn(active_filter_epochs)
             
             elif filter_epochs.name == cls.RIPPLE.name:
                 ## Ripple-Epochs Decoding:
-                active_filter_epochs = deepcopy(sess.ripple) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.ripple) # epoch object
                 # note we need to make sure we have a valid label to start because `.epochs.get_non_overlapping_df()` requires one.
                 active_filter_epochs['label'] = active_filter_epochs.index.to_numpy() # integer ripple indexing
                 active_filter_epochs = post_process_epochs_fn(active_filter_epochs)
                 active_filter_epochs['label'] = active_filter_epochs.index.to_numpy() # integer ripple indexing
                 
             elif filter_epochs.name == cls.REPLAY.name:
-                active_filter_epochs = deepcopy(sess.replay) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.replay) # epoch object
                 active_filter_epochs = post_process_epochs_fn(active_filter_epochs)
                 if min_epoch_included_duration is not None:
                     active_filter_epochs = active_filter_epochs[active_filter_epochs.duration >= min_epoch_included_duration] # only include those epochs which are greater than or equal to two decoding time bins
                     
             elif filter_epochs.name == cls.NON_PBE.name:
                 ## non-PBEs-Epochs Decoding:
-                active_filter_epochs = deepcopy(sess.non_pbe) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.non_pbe) # epoch object
                 active_filter_epochs = post_process_epochs_fn(active_filter_epochs)
 
             else:
@@ -3384,9 +3463,7 @@ class KnownFilterEpochs(ExtendedEnum):
             if filter_epochs.name == KnownFilterEpochs.LAP.name:
                 ## Lap-Epochs Decoding:
                 laps_copy = deepcopy(sess.laps)
-                active_filter_epochs = laps_copy.as_epoch_obj() # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(laps_copy.as_epoch_obj()) # epoch object
                 # pre_exclude_n_epochs = active_filter_epochs.n_epochs
                 active_filter_epochs = active_filter_epochs.epochs.get_non_overlapping_df()
                 # post_exclude_n_epochs = active_filter_epochs.n_epochs                    
@@ -3398,24 +3475,20 @@ class KnownFilterEpochs(ExtendedEnum):
 
             elif filter_epochs.name == KnownFilterEpochs.PBE.name:
                 ## PBEs-Epochs Decoding:
-                active_filter_epochs = deepcopy(sess.pbe) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.pbe) # epoch object
                 active_filter_epochs = active_filter_epochs.epochs.get_non_overlapping_df()
-            
+                active_filter_epochs['label'] = active_filter_epochs.index.to_numpy() # integer PBE indexing
+                epoch_description_list = [f'pbe[{epoch_tuple.label}]' for epoch_tuple in active_filter_epochs[['label']].itertuples()] # SHORT
+
             elif filter_epochs.name == KnownFilterEpochs.RIPPLE.name:
                 ## Ripple-Epochs Decoding:
-                active_filter_epochs = deepcopy(sess.ripple) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.ripple) # epoch object
                 active_filter_epochs = active_filter_epochs.epochs.get_non_overlapping_df()
                 active_filter_epochs['label'] = active_filter_epochs.index.to_numpy() # integer ripple indexing
                 epoch_description_list = [f'ripple[{epoch_tuple.label}]' for epoch_tuple in active_filter_epochs[['label']].itertuples()] # SHORT
                 
             elif filter_epochs.name == KnownFilterEpochs.REPLAY.name:
-                active_filter_epochs = deepcopy(sess.replay) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.replay) # epoch object
                 active_filter_epochs = active_filter_epochs.epochs.get_non_overlapping_df()
                 if min_epoch_included_duration is not None:
                     active_filter_epochs = active_filter_epochs[active_filter_epochs.duration >= min_epoch_included_duration] # only include those epochs which are greater than or equal to two decoding time bins
@@ -3423,9 +3496,7 @@ class KnownFilterEpochs(ExtendedEnum):
                 
 
             elif filter_epochs.name == KnownFilterEpochs.NON_PBE.name:
-                active_filter_epochs = deepcopy(sess.non_pbe) # epoch object
-                if not isinstance(active_filter_epochs, pd.DataFrame):
-                    active_filter_epochs = active_filter_epochs.to_dataframe()
+                active_filter_epochs = ensure_dataframe(sess.non_pbe) # epoch object
                 active_filter_epochs = active_filter_epochs.epochs.get_non_overlapping_df()
                 if min_epoch_included_duration is not None:
                     active_filter_epochs = active_filter_epochs[active_filter_epochs.duration >= min_epoch_included_duration] # only include those epochs which are greater than or equal to two decoding time bins
@@ -3442,9 +3513,9 @@ class KnownFilterEpochs(ExtendedEnum):
 
         else:
             # Use it raw, hope it's right
-            active_filter_epochs = filter_epochs
+            active_filter_epochs = ensure_dataframe(filter_epochs)
             default_figure_name = f'{default_figure_name}_CUSTOM'
-            epoch_description_list = [f'{default_figure_name} {epoch_tuple.label}' for epoch_tuple in active_filter_epochs.to_dataframe()[['label']].itertuples()]
+            epoch_description_list = [f'{default_figure_name} {epoch_tuple.label}' for epoch_tuple in ensure_dataframe(active_filter_epochs)[['label']].itertuples()]
 
         return active_filter_epochs, default_figure_name, epoch_description_list
 

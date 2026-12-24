@@ -129,8 +129,6 @@ def _setup_spike_raster_window_for_debugging(spike_raster_window, wants_docked_r
     from pyphoplacecellanalysis.Pho2D.PyQtPlots.Extensions.pyqtgraph_helpers import block_until_render_complete
     from PyQt5.QtCore import QTimer
     
-
-
     is_docked_pyqtgraph_plots_mode: bool = spike_raster_window.params.use_docked_pyqtgraph_plots
 
     if additional_post_hoc_fcns is None:
@@ -244,10 +242,12 @@ def _setup_spike_raster_window_for_debugging(spike_raster_window, wants_docked_r
         if debug_print:
             print(f'_subfn_add_additional_plots():')
             
-        _interval_tracks_out_dict = active_2d_plot.prepare_pyqtgraph_intervalPlot_tracks(enable_interval_overview_track=enable_interval_overview_track, should_link_to_main_plot_widget=has_main_raster_plot)
-        _all_outputs_dict['_interval_tracks_out_dict'] = _interval_tracks_out_dict
+        existing_widgets = getattr(active_2d_plot.ui, 'matplotlib_view_widgets', {})
+        if ('intervals' not in existing_widgets) or (enable_interval_overview_track and ('interval_overview' not in existing_widgets)):
+            _interval_tracks_out_dict = active_2d_plot.prepare_pyqtgraph_intervalPlot_tracks(enable_interval_overview_track=enable_interval_overview_track, should_link_to_main_plot_widget=has_main_raster_plot)
+            _all_outputs_dict['_interval_tracks_out_dict'] = _interval_tracks_out_dict
 
-        if wants_docked_raster_window_track:
+        if wants_docked_raster_window_track and ('rasters[raster_window]' not in existing_widgets):
             _raster_tracks_out_dict = active_2d_plot.prepare_pyqtgraph_rasterPlot_track(name_modifier_suffix='raster_window', should_link_to_main_plot_widget=has_main_raster_plot)
             _all_outputs_dict['_raster_tracks_out_dict'] = _raster_tracks_out_dict
 
@@ -265,8 +265,11 @@ def _setup_spike_raster_window_for_debugging(spike_raster_window, wants_docked_r
         menu_commands = ['AddTimeIntervals.Replays', 'AddTimeIntervals.Laps', 'AddTimeIntervals.PBEs'] # , 'AddTimeIntervals.SessionEpochs', 'AddTimeIntervals.PBEs', 'AddTimeIntervals.Ripples',
         for a_command in menu_commands:
             assert a_command in global_flat_action_dict, f"a_command: '{a_command}' is not present in global_flat_action_dict: {list(global_flat_action_dict.keys())}"
-            # add_renderables_menu[a_command].trigger()
-            global_flat_action_dict[a_command].trigger()
+            an_action = global_flat_action_dict[a_command]
+            if an_action.isEnabled():
+                an_action.trigger()
+            elif debug_print:
+                print(f'\t_skipping disabled interval menu command: {a_command}')
 
         # # active_2d_plot.activeMenuReference
         # # active_2d_plot.ui.menus # .global_window_menus.docked_widgets.actions_dict
@@ -409,7 +412,7 @@ def _setup_spike_raster_window_for_debugging(spike_raster_window, wants_docked_r
 
 
     print(f'waiting until complete....')
-    block_until_render_complete()
+    block_until_render_complete(max_wait_time_sec=10)  # or 10 sec max wait time
     print(f'\tblock_until_render_complete is done. Continuing execution.')
 
 

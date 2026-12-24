@@ -1,6 +1,7 @@
 import sys
 import logging
 import pathlib
+import time
 from pathlib import Path
 from typing import List, Dict, Optional, Union, Callable, Tuple
 # import datetime
@@ -33,6 +34,7 @@ from neuropy.utils.mixins.HDF5_representable import HDF_SerializationMixin, HDF_
 from pyphoplacecellanalysis.General.Batch.BatchJobCompletion.BatchCompletionHandler import PipelineCompletionResult, KDibaPipelineCompletionResult, PipelineCompletionResultTable, KDibaPipelineCompletionResultTable, fill_pipeline_completion_result_table_common_row_fields, fill_kdiba_pipeline_completion_result_table_row_from_result, BatchSessionCompletionHandler, SavingOptions, BatchComputationProcessOptions
 
 from pyphoplacecellanalysis.General.Batch.NonInteractiveProcessing import batch_load_session
+from pyphoplacecellanalysis.General.Batch.PipelineFunctionProfiler import PipelineFunctionProfiler
 from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import PipelineSavingScheme
 from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import saveData, loadData
 
@@ -41,6 +43,7 @@ from attrs import Factory
 from neuropy.core.user_annotations import UserAnnotationsManager
 from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionsResults
 from pyphoplacecellanalysis.General.Batch.pythonScriptTemplating import generate_batch_single_session_scripts
+from pyphoplacecellanalysis.General.Batch.concrete_session_folder import ConcreteSessionFolder, BackupMethods
 
 from pyphocorehelpers.Filesystem.path_helpers import copy_movedict
 
@@ -100,241 +103,6 @@ def build_batch_task_logger(session_context: IdentifyingContext, additional_suff
     batch_task_logger.setLevel(logging.DEBUG)
     batch_task_logger.info(f'==========================================================================================\n========== Module Logger INIT "{batch_task_logger.name}" ==============================')
     return batch_task_logger
-
-
-@unique
-class BackupMethods(Enum):
-    CommonTargetDirectory = "COMMON_TARGET_DIR" # copies all files to the same output folder, meaning they need a prefix or suffix to identify their session added to their name
-    RenameInSourceDirectory = "RENAME_IN_SOURCE_DIR" # copies to the same parent directory as the source file, but the copy has a prefix/suffix appended to the name
-
-
-@custom_define(slots=False)
-class ConcreteSessionFolder:
-    """ a concrete representation of a session on disk """
-    context: IdentifyingContext = serialized_attribute_field()
-    path: Path = serialized_attribute_field()
-    
-    @property 
-    def session_pickle(self) -> Path:
-        return self.path.joinpath('loadedSessPickle.pkl').resolve()
-    
-    @property 
-    def output_folder(self) -> Path:
-        return self.path.joinpath('output').resolve()
-    
-    @property 
-    def pipeline_results_h5(self) -> Path:
-        return self.output_folder.joinpath('pipeline_results.h5').resolve()
-    
-    @property 
-    def global_computation_result_pickle(self) -> Path:
-        return self.output_folder.joinpath('global_computation_results.pkl').resolve()
-
-    @classmethod
-    def backup_output_files(cls, good_session_concrete_folders: List["ConcreteSessionFolder"], backup_mode: BackupMethods=BackupMethods.CommonTargetDirectory, target_dir: Optional[Path]=None, rename_backup_suffix: Optional[str]=None, skip_non_extant_src_files:bool=True, only_include_file_types=None, debug_print=False):
-        """ builds the copydict and actually performs the copy
-
-        """
-        copy_dict = cls.backup_output_files(good_session_concrete_folders, backup_mode=backup_mode, target_dir=target_dir, rename_backup_suffix=rename_backup_suffix, skip_non_extant_src_files=skip_non_extant_src_files, only_include_file_types=only_include_file_types, debug_print=debug_print)
-        moved_files_dict_files = copy_movedict(copy_dict)
-        return moved_files_dict_files
-
-    @classmethod
-    def build_backup_copydict(cls, good_session_concrete_folders: List["ConcreteSessionFolder"], backup_mode: BackupMethods=BackupMethods.CommonTargetDirectory, target_dir: Optional[Path]=None, rename_backup_suffix: Optional[str]=None, rename_backup_basename_fn: Optional[Callable]=None, skip_non_extant_src_files:bool=True,
-                               only_include_file_types=['local_pkl', 'global_pkl','h5'], custom_file_types_dict=None, debug_print=False):
-        """ backs up the list of backup files to a specified target_dir. 
-        
-        ## Usage 1:
-            target_dir = Path('/home/halechr/cloud/turbo/Pho/Output/across_session_results/2023-10-03').resolve()
-            copy_dict = ConcreteSessionFolder.build_backup_copydict(good_session_concrete_folders, target_dir=target_dir)
-            copy_dict
-
-        ## Usage 2:
-            copy_dict = ConcreteSessionFolder.build_backup_copydict(good_session_concrete_folders, backup_mode=BackupMethods.RenameInSourceDirectory, rename_backup_suffix='2023-10-05')
-            copy_dict
-
-
-        Parameters:
-            target_dir: only used if (backup_mode.name == BackupMethods.CommonTargetDirectory.name)
-            rename_backup_suffix: Optional[str] only used if (backup_mode.name == BackupMethods.RenameInSourceDirectory.name)
-            only_include_file_types: subet of file types to include: ['local_pkl', 'global_pkl','h5']
-
-
-        """        
-        def _default_rename_basename_fn(session_context: Optional[IdentifyingContext], session_descr: Optional[str], basename: str, *args, separator_char: str = "_"):
-            _filename_list = []
-            if session_context is not None:
-                session_descr = session_context.session_name # '2006-6-07_16-40-19'
-            if session_descr is not None:
-                _filename_list.append(session_descr)
-            _filename_list.append(basename)
-            if len(args) > 0:
-                _filename_list.extend([str(a_part) for a_part in args if a_part is not None])
-            return separator_char.join(_filename_list)
-
-
-        if rename_backup_suffix is not None:
-            assert (backup_mode.name == BackupMethods.RenameInSourceDirectory.name), f"rename_backup_suffix: {rename_backup_suffix} is only used if (backup_mode.name == BackupMethods.RenameInSourceDirectory.name), but backup_mode: {backup_mode} and rename_backup_suffix is not None!"
-        if backup_mode.name == BackupMethods.RenameInSourceDirectory.name:
-            assert rename_backup_suffix is not None, f"rename_backup_suffix is required if backup_mode == BackupMethods.RenameInSourceDirectory"
-
-        if target_dir is not None:
-            assert (backup_mode.name == BackupMethods.CommonTargetDirectory.name)
-        if backup_mode.name == BackupMethods.CommonTargetDirectory.name:
-            assert target_dir is not None
-            target_dir.mkdir(parents=True, exist_ok=True)
-
-        copy_dict = {}
-
-        for a_session_folder in good_session_concrete_folders:
-            session_descr: str = a_session_folder.context.get_description()
-            if debug_print:
-                print(f'a_session_folder: {session_descr}')
-            src_files_dict = {'h5':a_session_folder.pipeline_results_h5, 'local_pkl':a_session_folder.session_pickle, 'global_pkl':a_session_folder.global_computation_result_pickle}
-            if custom_file_types_dict is not None:
-                ## add the custom filetypes if needed
-                if only_include_file_types is None:
-                    only_include_file_types = [] # empty type, we'll add the custom ones
-                    
-                for k, v in custom_file_types_dict.items():
-                    src_files_dict[k] = v(a_session_folder)
-                    only_include_file_types.append(k) ## add the custom filetype to be included
-
-            for src_file_kind, src_file in src_files_dict.items():
-                if src_file_kind in (only_include_file_types or ['local_pkl', 'global_pkl','h5']):
-                    if debug_print:
-                        print(f'a_session_folder.src_file: {src_file}')
-                    if skip_non_extant_src_files and (src_file is None) or (not src_file.exists()):
-                        if debug_print:
-                            print(f'src_file: "{src_file}" does not exist and skip_non_extant_src_files==True, so omitting from output copy_dict')
-                    else:
-                        # src_file: Path = a_session_folder.pipeline_results_h5
-                        basename: str = src_file.stem
-                        if backup_mode.name == BackupMethods.CommonTargetDirectory.name:
-                            if rename_backup_basename_fn is not None:
-                                final_dest_basename:str = rename_backup_basename_fn(a_session_folder.context, session_descr, basename)
-                            else:
-                                final_dest_basename:str = '_'.join([session_descr, basename])
-
-                            final_dest_name:str = f'{final_dest_basename}{src_file.suffix}'
-                            if debug_print:
-                                print(f'\tfinal_dest_name: {final_dest_name}')
-                            dest_path: Path = target_dir.joinpath(final_dest_name).resolve()
-                        elif backup_mode.name == BackupMethods.RenameInSourceDirectory.name:
-                            assert rename_backup_suffix is not None
-                            target_dir = src_file.parent
-                            if rename_backup_basename_fn is not None:
-                                final_dest_basename:str = rename_backup_basename_fn(None, None, basename, rename_backup_suffix)
-                            else:
-                                final_dest_basename:str = '_'.join([basename, rename_backup_suffix])
-                            
-                            final_dest_name:str = f'{final_dest_basename}{src_file.suffix}'
-                            if debug_print:
-                                print(f'\tfinal_dest_name: {final_dest_name}')
-                            dest_path: Path = target_dir.joinpath(final_dest_name).resolve()
-                        else:
-                            raise ValueError
-
-                        copy_dict[src_file] = dest_path
-        return copy_dict
-
-
-    def _get_session_stem_from_xml(self) -> Optional[str]:
-        xml_files = list(self.path.glob('*.xml'))
-        if len(xml_files) == 0:
-            return None
-        return xml_files[0].stem
-
-
-    def discover_syncable_result_files(self, include_preprocessing_npy: bool = True, extra_globs: Optional[List[str]] = None) -> List[Path]:
-        """Return extant paths for core pipeline outputs and optional session-preprocessing .npy files in the session folder.
-
-        Usage:
-            from pyphoplacecellanalysis.General.Batch.runBatch import ConcreteSessionFolder
-            syncable_files = a_session_folder.discover_syncable_result_files()
-        """
-        syncable_files: List[Path] = []
-        core_pipeline_files = [self.session_pickle, self.global_computation_result_pickle, self.pipeline_results_h5]
-        for a_file in core_pipeline_files:
-            if a_file.is_file():
-                syncable_files.append(a_file.resolve())
-        if include_preprocessing_npy:
-            session_stem = self._get_session_stem_from_xml()
-            if session_stem is not None:
-                for a_npy_file in self.path.glob(f'{session_stem}*.npy'):
-                    if a_npy_file.is_file():
-                        syncable_files.append(a_npy_file.resolve())
-        if extra_globs is not None:
-            for a_glob_pattern in extra_globs:
-                for a_matched_file in self.path.glob(a_glob_pattern):
-                    if a_matched_file.is_file():
-                        syncable_files.append(a_matched_file.resolve())
-        return list(dict.fromkeys(syncable_files))
-
-
-    @classmethod
-    def build_cross_root_results_sync_copydict(cls, fast_session_folders: List["ConcreteSessionFolder"], session_fast_roots: Dict[IdentifyingContext, Path], archive_data_root: Path, include_preprocessing_npy: bool = True, extra_globs: Optional[List[str]] = None, skip_if_dest_newer_or_equal: bool = True, debug_print: bool = False) -> Dict[Path, Path]:
-        """Build a fast->archive hierarchical copydict for computed session results, skipping sessions already on archive root or missing archive folders.
-
-        Usage:
-            from pyphoplacecellanalysis.General.Batch.runBatch import ConcreteSessionFolder
-            copy_dict = ConcreteSessionFolder.build_cross_root_results_sync_copydict(good_session_concrete_folders, session_global_data_root_parent_paths, archive_data_root)
-        """
-        archive_data_root = Path(archive_data_root).resolve()
-        sync_copydict: Dict[Path, Path] = {}
-        for a_session_folder in fast_session_folders:
-            fast_data_root = session_fast_roots.get(a_session_folder.context)
-            if fast_data_root is None:
-                if debug_print:
-                    print(f'WARN: skipping {a_session_folder.context}: no fast data root in session_fast_roots')
-                continue
-            fast_data_root = Path(fast_data_root).resolve()
-            if fast_data_root == archive_data_root:
-                if debug_print:
-                    print(f'skipping {a_session_folder.context}: fast root equals archive root ({fast_data_root})')
-                continue
-            archive_session_basedir = convert_filelist_to_new_parent([a_session_folder.path.resolve()], original_parent_path=fast_data_root, dest_parent_path=archive_data_root)[0].resolve()
-            if not archive_session_basedir.is_dir():
-                print(f'WARN: skipping {a_session_folder.context}: archive session folder missing: {archive_session_basedir}')
-                continue
-            source_files = a_session_folder.discover_syncable_result_files(include_preprocessing_npy=include_preprocessing_npy, extra_globs=extra_globs)
-            if len(source_files) == 0:
-                if debug_print:
-                    print(f'skipping {a_session_folder.context}: no syncable source files found under {a_session_folder.path}')
-                continue
-            session_copydict = build_cross_root_copydict(source_files, source_data_root=fast_data_root, dest_data_root=archive_data_root, skip_if_dest_newer_or_equal=skip_if_dest_newer_or_equal)
-            if debug_print:
-                print(f'{a_session_folder.context}: {len(session_copydict)} file(s) to sync from {fast_data_root} -> {archive_data_root}')
-            sync_copydict.update(session_copydict)
-        return sync_copydict
-
-
-    @classmethod
-    def build_concrete_session_folders(cls, global_data_root_parent_path: Path, included_session_contexts: list, debug_print=False) -> List["ConcreteSessionFolder"]:
-        """ 
-
-        good_session_concrete_folders = ConcreteSessionFolder.build_concrete_session_folders(global_data_root_parent_path, included_session_contexts)
-
-        """
-        assert global_data_root_parent_path.exists(), f"global_data_root_parent_path: {global_data_root_parent_path} does not exist! Is the right computer's config commented out above?"
-
-        known_data_session_type_properties_dict = DataSessionFormatRegistryHolder.get_registry_known_data_session_type_dict()
-        active_data_session_types_registered_classes_dict = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict()
-
-        all_data_mode_names = [a_ctxt.format_name for a_ctxt in included_session_contexts] # ['kdiba', ...]
-        active_data_mode_name: str = all_data_mode_names.pop(0) # 'kdiba'
-        assert np.all([(v == active_data_mode_name) for v in all_data_mode_names]), f"all contexts must be from the same data mode (arbitrarily). active_data_mode_name: {active_data_mode_name}, all_data_mode_names: {all_data_mode_names}"
-
-        ## Get known properties for this type:
-        active_data_mode_registered_class = active_data_session_types_registered_classes_dict[active_data_mode_name]
-        active_data_mode_type_properties = known_data_session_type_properties_dict[active_data_mode_name]
-
-        ## get specifics using the known properties:
-        output_session_basedir_dict = active_data_mode_registered_class.build_session_basedirs_dict(global_data_root_parent_path, debug_print=debug_print)
-        included_output_session_basedir_dict = {a_context:a_basedir for a_context, a_basedir in output_session_basedir_dict.items() if a_context in included_session_contexts}
-        
-        good_session_concrete_folders = [ConcreteSessionFolder(a_context, a_basedir) for a_context, a_basedir in included_output_session_basedir_dict.items()]
-        return good_session_concrete_folders
 
 
 def sync_computed_session_results_to_archive_root(fast_session_folders: List[ConcreteSessionFolder], session_fast_roots: Dict[IdentifyingContext, Path], archive_data_root: Path, include_preprocessing_npy: bool = True, extra_globs: Optional[List[str]] = None, skip_if_dest_newer_or_equal: bool = True, dry_run: bool = False, print_progress: bool = True, debug_print: bool = False, save_copydict_path: Optional[Path] = None) -> Tuple[Dict[Path, Path], Optional[Dict[Path, Path]]]:
@@ -1218,9 +986,16 @@ def run_specific_batch(global_data_root_parent_path: Path, curr_session_context:
     #     print = builtins.print ## restore the default print function before continuing
 
     def new_print(*args, **kwargs):
-        # Call both regular print and logger.info
-        print(*args, **kwargs)
-        curr_task_logger.info(*args)
+        # Call both regular print and logger.info; never raise (Slurm-safe)
+        try:
+            kwargs.setdefault('flush', True)
+            print(*args, **kwargs)
+        except Exception:
+            pass
+        try:
+            curr_task_logger.info(' '.join(str(a) for a in args))
+        except Exception:
+            pass
 
     # Replace the print function within this scope
     # _backup_print = print
@@ -1253,6 +1028,7 @@ def run_specific_batch(global_data_root_parent_path: Path, curr_session_context:
     epoch_name_includelist = kwargs.pop('epoch_name_includelist', None)
     active_computation_functions_name_includelist = kwargs.pop('computation_functions_name_includelist', None) or ['_perform_baseline_placefield_computation',
                                             '_perform_position_decoding_computation', 
+                                            # '_perform_clusterless_position_decoding_computation',
                                             '_perform_firing_rate_trends_computation',
                                         ]
     
@@ -1267,58 +1043,115 @@ def run_specific_batch(global_data_root_parent_path: Path, curr_session_context:
     preflight_bapun_batch_helpers_run_all = bool(kwargs.pop('preflight_bapun_batch_helpers_run_all', False))
     _out_error = None
 
+    enable_pipeline_profiling = bool(kwargs.pop('enable_pipeline_profiling', False))
+    _profiling_handler = getattr(post_run_callback_fn, '__self__', None)
+    _profiling_collected_outputs_path = kwargs.pop('profiling_collected_outputs_path', None)
+    _profiling_batch_date_to_use = kwargs.pop('profiling_BATCH_DATE_TO_USE', None)
+    _profiling_job_suffix = kwargs.pop('profiling_job_suffix', None)
+    _profiling_script_type = kwargs.pop('profiling_script_type', None)
+    _profiling_curr_session_complete_identifier = kwargs.pop('profiling_curr_session_complete_identifier', None)
+    _profiling_decoding_time_bin_filename_suffix = kwargs.pop('profiling_decoding_time_bin_filename_suffix', None)
+    _profiling_override_custom_pickle_suffix = kwargs.pop('profiling_override_custom_pickle_suffix', None)
+    if enable_pipeline_profiling:
+        _profiling_collected_outputs_path = _profiling_collected_outputs_path or getattr(_profiling_handler, 'collected_outputs_path', None)
+        _profiling_extra_params = dict(
+            BATCH_DATE_TO_USE=(_profiling_batch_date_to_use or getattr(_profiling_handler, 'BATCH_DATE_TO_USE', None)),
+            job_suffix=_profiling_job_suffix,
+            script_type=_profiling_script_type,
+            curr_session_complete_identifier=_profiling_curr_session_complete_identifier,
+            decoding_time_bin_filename_suffix=_profiling_decoding_time_bin_filename_suffix,
+            override_custom_pickle_suffix=_profiling_override_custom_pickle_suffix,
+            time_bin_size=kwargs.get('time_bin_size', None),
+        )
+        _profiling_extra_params.update(PipelineFunctionProfiler.extract_time_bin_params(override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, extra_dicts=[getattr(_profiling_handler, 'force_recompute_override_computation_kwargs_dict', None), getattr(_profiling_handler, 'override_user_completion_function_kwargs_dict', None)]))
+        PipelineFunctionProfiler.start_for_batch_run(curr_session_context=curr_session_context, curr_session_basedir=curr_session_basedir, active_pickle_filename=active_pickle_filename, override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, existing_task_logger=curr_task_logger, collected_outputs_path=_profiling_collected_outputs_path, extra_params=_profiling_extra_params)
+
     try:
-        curr_active_pipeline = batch_load_session(global_data_root_parent_path, active_data_mode_name, basedir, active_pickle_filename=active_pickle_filename, epoch_name_includelist=epoch_name_includelist,
-                                        computation_functions_name_includelist=active_computation_functions_name_includelist,
-                                        saving_mode=saving_mode, force_reload=force_reload, skip_extended_batch_computations=skip_extended_batch_computations, debug_print=debug_print, fail_on_exception=fail_on_exception,
-                                        override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, **kwargs)
-        
-    except Exception as e:
-        ## can fail here before callback function is even called.
-        exception_info = sys.exc_info()
-        an_error = CapturedException(e, exception_info, None)
-        new_print(f'exception occured: {an_error!r}\n{an_error.get_full_traceback()}')
-        if fail_on_exception:
-            raise # Re-raises the original exception with its traceback
-        new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
-        _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
-        
-        return (SessionBatchProgress.FAILED, _out_error, None) # return the Failed status and the exception that occured.
-    # finally:
-    #     print = _backup_print # restore default print, I think it's okay because it's only used in this context.
-
-    if preflight_bapun_batch_helpers_run_all:
-        from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunBatchHelpers
-        new_print(f'{_line_sweep} runBatch Bapun preflight: BapunBatchHelpers.run_all {_line_sweep}')
-        curr_active_pipeline, _preflight_out_dict = BapunBatchHelpers.run_all(curr_active_pipeline=curr_active_pipeline)
-        new_print(f'Bapun preflight complete;')
-        if _preflight_out_dict is not None:
-            new_print(f'\t_preflight_out_dict keys: {list(_preflight_out_dict.keys()) if isinstance(_preflight_out_dict, dict) else type(_preflight_out_dict)!r}')
-
-    if post_run_callback_fn is not None:
-        if fail_on_exception:
-            # run the callback without exception handling. exception in callback => exception here.
-            post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
-        else:
+        _batch_load_t0 = time.perf_counter()
+        _batch_load_status = 'ok'
+        try:
             try:
-                # handle exceptions in callback:
-                post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
-            except Exception as e:
-                exception_info = sys.exc_info()
-                an_error = CapturedException(e, exception_info, curr_active_pipeline)
-                new_print(f'error occured in post_run_callback_fn: {an_error!r}\n{an_error.get_full_traceback()}. Suppressing.')
-                # if fail_on_exception:
-                    # raise e.exc
-                post_run_callback_fn_output = None
-                if return_post_run_callback_fn_errors:
-                    _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
+                _batch_load_wall = datetime.now().isoformat(timespec='seconds')
+            except Exception:
+                _batch_load_wall = '?'
+            new_print(f'[TIMING START] batch_load_session @ {_batch_load_wall}')
+            with PipelineFunctionProfiler.timed(kind='stage', function_name='batch_load_session'):
+                curr_active_pipeline = batch_load_session(global_data_root_parent_path, active_data_mode_name, basedir, active_pickle_filename=active_pickle_filename, epoch_name_includelist=epoch_name_includelist,
+                                                computation_functions_name_includelist=active_computation_functions_name_includelist,
+                                                saving_mode=saving_mode, force_reload=force_reload, skip_extended_batch_computations=skip_extended_batch_computations, debug_print=debug_print, fail_on_exception=fail_on_exception,
+                                                override_parameters_flat_keypaths_dict=override_parameters_flat_keypaths_dict, **kwargs)
+            
+        except Exception as e:
+            _batch_load_status = 'error'
+            ## can fail here before callback function is even called.
+            exception_info = sys.exc_info()
+            an_error = CapturedException(e, exception_info, None)
+            new_print(f'exception occured: {an_error!r}\n{an_error.get_full_traceback()}')
+            if fail_on_exception:
+                raise # Re-raises the original exception with its traceback
+            new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
+            _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
+            
+            return (SessionBatchProgress.FAILED, _out_error, None) # return the Failed status and the exception that occured.
+        finally:
+            try:
+                _elapsed_s = time.perf_counter() - _batch_load_t0
+                if _elapsed_s >= 60.0:
+                    _elapsed_str = f'{_elapsed_s:.1f}s ({_elapsed_s / 60.0:.1f}m)'
+                else:
+                    _elapsed_str = f'{_elapsed_s:.1f}s'
+                new_print(f'[TIMING END] batch_load_session elapsed={_elapsed_str} status={_batch_load_status}')
+            except Exception:
+                pass
+        # finally:
+        #     print = _backup_print # restore default print, I think it's okay because it's only used in this context.
 
-    #         finally:
-    #             print = _backup_print # restore default print, I think it's okay because it's only used in this context.
+        if preflight_bapun_batch_helpers_run_all:
+            from pyphoplacecellanalysis.SpecificResults.PendingNotebookCode import BapunBatchHelpers
+            new_print(f'{_line_sweep} runBatch Bapun preflight: BapunBatchHelpers.run_all {_line_sweep}')
+            with PipelineFunctionProfiler.timed(kind='stage', function_name='BapunBatchHelpers.run_all'):
+                curr_active_pipeline, _preflight_out_dict = BapunBatchHelpers.run_all(curr_active_pipeline=curr_active_pipeline)
+            new_print(f'Bapun preflight complete;')
+            if _preflight_out_dict is not None:
+                new_print(f'\t_preflight_out_dict keys: {list(_preflight_out_dict.keys()) if isinstance(_preflight_out_dict, dict) else type(_preflight_out_dict)!r}')
 
-    # print = _backup_print # restore default print, I think it's okay because it's only used in this context.
-    new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
-    return (SessionBatchProgress.COMPLETED, _out_error, post_run_callback_fn_output) # return the success status and None to indicate that no error occured.
+        if post_run_callback_fn is not None:
+            if fail_on_exception:
+                # run the callback without exception handling. exception in callback => exception here.
+                with PipelineFunctionProfiler.timed(kind='stage', function_name='on_complete_success_execution_session'):
+                    post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
+            else:
+                try:
+                    # handle exceptions in callback:
+                    with PipelineFunctionProfiler.timed(kind='stage', function_name='on_complete_success_execution_session'):
+                        post_run_callback_fn_output = post_run_callback_fn(global_data_root_parent_path, curr_session_context, curr_session_basedir, curr_active_pipeline)
+                except Exception as e:
+                    exception_info = sys.exc_info()
+                    an_error = CapturedException(e, exception_info, curr_active_pipeline)
+                    new_print(f'error occured in post_run_callback_fn: {an_error!r}\n{an_error.get_full_traceback()}. Suppressing.')
+                    # if fail_on_exception:
+                        # raise e.exc
+                    post_run_callback_fn_output = None
+                    if return_post_run_callback_fn_errors:
+                        _out_error = f"{an_error!r}\n{an_error.get_full_traceback()}"
+
+        #         finally:
+        #             print = _backup_print # restore default print, I think it's okay because it's only used in this context.
+
+        # print = _backup_print # restore default print, I think it's okay because it's only used in this context.
+        if enable_pipeline_profiling:
+            try:
+                PipelineFunctionProfiler.register_written_paths(curr_active_pipeline=curr_active_pipeline, result_handler=_profiling_handler)
+            except Exception:
+                pass
+        new_print(f'"{_line_sweep} END BATCH {_line_sweep}\n\n')
+        return (SessionBatchProgress.COMPLETED, _out_error, post_run_callback_fn_output) # return the success status and None to indicate that no error occured.
+    finally:
+        if enable_pipeline_profiling:
+            try:
+                PipelineFunctionProfiler.stop_active()
+            except Exception:
+                pass
 
 
 
@@ -1391,9 +1224,10 @@ def main(active_result_suffix:str='CHANGEME_TEST', included_session_contexts: Op
 
     ## Execute with the custom arguments.
     active_computation_functions_name_includelist=['_perform_baseline_placefield_computation',
-                                            # '_perform_time_dependent_placefield_computation',
+                                            '_perform_time_dependent_placefield_computation',
                                             '_perform_extended_statistics_computation',
                                             '_perform_position_decoding_computation', 
+                                            # '_perform_clusterless_position_decoding_computation',
                                             '_perform_firing_rate_trends_computation',
                                             '_perform_pf_find_ratemap_peaks_computation',
                                             # '_perform_time_dependent_pf_sequential_surprise_computation'

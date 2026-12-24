@@ -93,6 +93,7 @@ class TrialByTrialActivityWindow:
         
         cls.perform_build_single_cell_formatted_descriptor_string(active_one_step_decoder=override_active_one_step_decoder, aclu=aclu, is_publication_ready_figure=is_publication_ready_figure)
         """
+        aclu = int(aclu)
         # neuron_i: int = list(self.plots_data.active_one_step_decoder.included_neuron_IDs).index(aclu)
         if is_publication_ready_figure:
             # For publication figures: just "Cell ID: {aclu}" with Arial font and 9pt size
@@ -146,6 +147,7 @@ class TrialByTrialActivityWindow:
         # ybin_edges=active_one_step_decoder.ybin
         ybin_edges = np.arange(n_epochs+1) - 0.5 # correct ybin_edges are n_epochs
         root_render_widget, parent_root_widget, app = pyqtplot_common_setup(f'TrialByTrialActivityArray: {np.shape(images)}', app=app, parent_root_widget=parent_root_widget, root_render_widget=root_render_widget) ## 🚧 TODO: BUG: this makes a new QMainWindow to hold this item, which is inappropriate if it's to be rendered as a child of another control
+        root_render_widget.useOpenGL(False) ## Disable OpenGL to prevent line-thickness render errors -- 2026-08-27
 
         pg.setConfigOptions(imageAxisOrder='col-major') # this causes the placefields to be rendered horizontally, like they were in _temp_pyqtplot_plot_image_array
 
@@ -389,7 +391,22 @@ class TrialByTrialActivityWindow:
             
    
         return app, parent_root_widget, root_render_widget, plot_array, img_item_array, other_components_array, plot_data_array, (lblTitle, lblFooter)
-    
+
+
+    @classmethod
+    def _build_hover_preview_y_row_label_items(cls, hover_preview_plot, n_epochs: int, x_range) -> List[pg.TextItem]:
+        """Tiny white row-index labels along the y-axis of the hover-preview plot."""
+        label_items: List[pg.TextItem] = []
+        label_x = x_range[0]
+        for row_idx in range(n_epochs):
+            label_text = pg.TextItem(html=f"<span style='color:white; font-size:6pt;'>{row_idx}</span>", anchor=(0, 0.5))
+            label_text.setPos(label_x, float(row_idx))
+            hover_preview_plot.addItem(label_text)
+            label_items.append(label_text)
+        ## END for row_idx in range(n_epochs)....
+
+        return label_items
+
 
     @function_attributes(short_name=None, tags=['reliability', 'decoders', 'all', 'pyqtgraph', 'display', 'figure', 'main'], input_requires=[], output_provides=[], uses=['plot_trial_to_trial_reliability_image_array', 'create_transparent_colormap'], used_by=[], creation_date='2024-08-29 04:34', related_items=[])
     @classmethod
@@ -506,6 +523,9 @@ class TrialByTrialActivityWindow:
                 plot_array[a_linear_index].addItem(additional_img_item)
                 additional_img_items_dict[decoder_name].append(additional_img_item)
 
+        ## END for i, (decoder_name, heatmap_matrix) in enumerate(addition...
+
+
         ## Add the legend below all the rows:
         root_render_widget.nextRow()
         # Create a layout for the legend at the new row
@@ -529,29 +549,84 @@ class TrialByTrialActivityWindow:
             legend_entries_dict[label] = legend_text
             # legend_layout.addItem(legend_text, row=0, col=i)  # Place all labels in a single row
             legend_layout.addItem(legend_text, row=i, col=0)  # Place all labels in a single columns
-            
+        ## END for i, (label, color) in enumerate(additional_legend_entries)...            
+
         legend_layout.setMaximumWidth(100)
 
-        #TODO 2024-11-12 12:22: - [ ] Add position plot to the right-most column of the figure, spanning all rows after the first.
-        if not is_publication_ready_figure:
-            ## Add position plot
-            root_render_widget.nextRow()
-            # position_plot_layout: pg.GraphicsLayout = root_render_widget.addLayout()  # Automatically places in the next available row
-            position_plot = root_render_widget.addPlot(row=3, col=5, rowspan=4, colspan=1) # start below the legend. Ideally span to rows until the end of the figure.
-            # position_plot.addCurve() # 
-            # active_trial_by_trial_activity_obj # don't have the position, tragic
-            ## Usage:
-            # position_plot = _a_trial_by_trial_window.plots.position_plot # PlotItem
-            # pos_df: pd.DataFrame = deepcopy(active_pf_dt.position.to_dataframe())
-            # position_plot.clearPlots()
-            # position_plot.plot(x=pos_df['x'].to_numpy(), y=pos_df['t'].to_numpy())
-        else:
-            position_plot = None
-            
-        # END if is_overlaid_heatmaps_mode                
-        parent_root_widget.setWindowTitle('TrialByTrialActivity - trial_to_trial_reliability_all_decoders_image_stack')
-
         additional_img_items_dict['long_LR'] = img_item_array # set first decoder to original image items
+
+        ## Large right-side axes: hover-preview of the hovered subplot (non-publication only)
+        plots_start_row_idx: int = 1
+        max_num_columns: int = 5
+        num_plot_rows: int = max(d['curr_page_relative_row'] for d in plot_data_array) + 1
+        n_epochs: int = int(np.shape(active_z_scored_tuning_map_matrix)[0])
+        hover_preview_img_items_dict: Dict[types.DecoderName, pg.ImageItem] = {}
+        hover_preview_y_row_label_items: List[pg.TextItem] = []
+        peak_prominence_table_view = None
+        peak_prominence_table_model = None
+        content_container = None
+        content_hbox = None
+        if not is_publication_ready_figure:
+            from pyphocorehelpers.gui.Qt.pandas_model import SimplePandasModel
+
+            hover_preview_plot = root_render_widget.addPlot(row=plots_start_row_idx, col=max_num_columns, rowspan=num_plot_rows, colspan=1)
+            hover_preview_plot.setDefaultPadding(0.0)
+            hover_preview_plot.setTitle('')
+            hover_preview_plot.hideButtons()
+            hover_preview_plot.setMouseEnabled(x=False, y=False)
+
+            ref_plot_data = plot_data_array[0]
+            x_range = ref_plot_data['x_range']
+            y_range = ref_plot_data['y_range']
+            hover_preview_plot.setRange(xRange=x_range, yRange=y_range, padding=0.0, update=False, disableAutoRange=True)
+            hover_preview_plot.setLimits(xMin=x_range[0], xMax=x_range[-1], yMin=y_range[0], yMax=y_range[-1])
+
+            for decoder_name in directional_active_lap_pf_results_dicts.keys():
+                cmap = additional_cmaps[decoder_name]
+                preview_img_item = pg.ImageItem(levels=(0, 1))
+                if isinstance(cmap, NDArray):
+                    preview_img_item.setLookupTable(cmap, update=False)
+                else:
+                    preview_img_item.setLookupTable(cmap.getLookupTable(nPts=256), update=False)
+                preview_img_item.setOpacity(1.0)
+                hover_preview_plot.addItem(preview_img_item)
+                hover_preview_img_items_dict[decoder_name] = preview_img_item
+            ## END for decoder_name in directional_active_lap_pf_results_dicts.keys()....
+
+            hover_preview_y_row_label_items = cls._build_hover_preview_y_row_label_items(hover_preview_plot=hover_preview_plot, n_epochs=n_epochs, x_range=x_range)
+
+            preview_layout = root_render_widget.ci.layout
+            preview_layout.setColumnStretchFactor(max_num_columns, 1)
+            for col_idx in range(max_num_columns):
+                preview_layout.setColumnStretchFactor(col_idx, 3)
+            ## END for col_idx in range(max_num_columns)....
+
+            position_plot = hover_preview_plot  # notebook-compat alias
+
+            ## Scrollable peak-prominence DataFrame table to the right of the hover preview (full window height)
+            peak_prominence_table_model = SimplePandasModel(pd.DataFrame())
+            peak_prominence_table_view = pg.QtWidgets.QTableView()
+            peak_prominence_table_view.setModel(peak_prominence_table_model)
+            peak_prominence_table_font = pg.QtGui.QFont()
+            peak_prominence_table_font.setPointSize(7)
+            peak_prominence_table_view.setFont(peak_prominence_table_font)
+            peak_prominence_table_view.horizontalHeader().setFont(peak_prominence_table_font)
+            peak_prominence_table_view.setMinimumWidth(200) ## was 360
+            peak_prominence_table_view.setSizePolicy(pg.QtWidgets.QSizePolicy.Policy.Preferred, pg.QtWidgets.QSizePolicy.Policy.Expanding)
+            peak_prominence_table_view.resizeColumnsToContents()
+            peak_prominence_table_view.setVisible(False)
+
+            content_container = pg.QtWidgets.QWidget()
+            content_hbox = pg.QtWidgets.QHBoxLayout(content_container)
+            content_hbox.setContentsMargins(0, 0, 0, 0)
+            content_hbox.addWidget(root_render_widget, stretch=1)
+            content_hbox.addWidget(peak_prominence_table_view, stretch=0)
+            parent_root_widget.setCentralWidget(content_container)
+        else:
+            hover_preview_plot = None
+            position_plot = None
+
+        parent_root_widget.setWindowTitle('TrialByTrialActivity - trial_to_trial_reliability_all_decoders_image_stack')
 
         _obj = cls(is_publication_ready_figure=is_publication_ready_figure)
         ## Build final .plots and .plots_data:
@@ -562,20 +637,27 @@ class TrialByTrialActivityWindow:
                                  legend_entries_dict=legend_entries_dict,
                                  other_components_array=other_components_array,
                                  img_item_array=img_item_array,
-                                 additional_img_items_dict=additional_img_items_dict, 
-                                #  position_plot_layout=position_plot_layout,
-                                 position_plot=position_plot, 
+                                 additional_img_items_dict=additional_img_items_dict,
+                                 position_plot=position_plot,
+                                 hover_preview_plot=hover_preview_plot,
+                                 hover_preview_img_items_dict=hover_preview_img_items_dict,
+                                 hover_preview_y_row_label_items=hover_preview_y_row_label_items,
                                  ) # , ctrl_widgets={'slider': slider} # .plots.additional_img_items_dict
         _obj.plots_data = RenderPlotsData(name=name, 
                                           plot_data_array=plot_data_array,
                                           active_neuron_IDs=deepcopy(active_neuron_IDs),
                                           active_one_step_decoder=deepcopy(active_one_step_decoder),
                                           color_dict=color_dict,
+                                          all_decoders_peak_prominence_df=None,
                                             # **{k:v for k, v in _obj.plots_data.to_dict().items() if k not in ['name']},
                                             )
         _obj.ui = PhoUIContainer(name=name, app=app, root_render_widget=root_render_widget, parent_root_widget=parent_root_widget,
-                                 lblTitle=lblTitle, lblFooter=lblFooter, controlled_references=None) # , **utility_controls_ui_dict, **info_labels_widgets_dict
-        _obj.params = VisualizationParameters(name=name, use_plaintext_title=False, **param_kwargs)
+                                 lblTitle=lblTitle, lblFooter=lblFooter, controlled_references=None,
+                                 peak_prominence_table_view=peak_prominence_table_view,
+                                 peak_prominence_table_model=peak_prominence_table_model,
+                                 content_container=content_container,
+                                 content_hbox=content_hbox) # , **utility_controls_ui_dict, **info_labels_widgets_dict
+        _obj.params = VisualizationParameters(name=name, use_plaintext_title=False, hovered_linear_index=None, **param_kwargs)
         _obj.build_internal_callbacks()
         return _obj
 
@@ -593,13 +675,20 @@ class TrialByTrialActivityWindow:
             override_active_one_step_decoder = self.plots_data.active_one_step_decoder
         return self.perform_build_single_cell_formatted_descriptor_string(active_one_step_decoder=override_active_one_step_decoder, aclu=aclu, is_publication_ready_figure=self.is_publication_ready_figure)
 
+
     def build_internal_callbacks(self):
         ## add selection changed callbacks
         for a_linear_index, a_plot_item in enumerate(self.plot_array):
             a_plot_item.sigSelectedChanged.connect(self.on_change_selection)
+        ## END for a_linear_index, a_plot_item in enumerate(self.plot_array)....
 
         for a_decoder_name, a_label_item in self.plots.legend_entries_dict.items():
             a_label_item.sigSelectedChanged.connect(self.on_change_series_legend_selection)
+        ## END for a_decoder_name, a_label_item in self.plots.legend_entries_dict.items()....
+
+        hover_preview_plot = getattr(self.plots, 'hover_preview_plot', None)
+        if hover_preview_plot is not None:
+            self.ui.root_render_widget.scene().sigMouseHover.connect(self.on_scene_mouse_hover)
 
 
     @function_attributes(short_name=None, tags=['opacity', 'series'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-10-12 00:00', related_items=[])
@@ -609,7 +698,13 @@ class TrialByTrialActivityWindow:
             
         for an_img_item in self.plots.additional_img_items_dict[target_decoder_name]:
             an_img_item.setOpacity(target_opacity)
-            
+        ## END for an_img_item in self.plots.additional_img_items_dict[target_decoder_name]....
+
+        hover_preview_img_items_dict = getattr(self.plots, 'hover_preview_img_items_dict', None) or {}
+        if target_decoder_name in hover_preview_img_items_dict:
+            hover_preview_img_items_dict[target_decoder_name].setOpacity(target_opacity)
+
+
     @function_attributes(short_name=None, tags=['opacity', 'series'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-10-12 00:00', related_items=[])
     def restore_all_series_opacity(self, override_all_opacity: Optional[float] = None):
         if 'long_LR' not in self.plots.additional_img_items_dict:
@@ -621,6 +716,14 @@ class TrialByTrialActivityWindow:
         for a_decoder_name, an_img_item_arr in self.plots.additional_img_items_dict.items():
             for an_img_item in an_img_item_arr:
                 an_img_item.setOpacity(override_all_opacity)
+            ## END for an_img_item in an_img_item_arr....
+        ## END for a_decoder_name, an_img_item_arr in self.plots.additional_img_items_dict.items()....
+
+        hover_preview_img_items_dict = getattr(self.plots, 'hover_preview_img_items_dict', None) or {}
+        for a_decoder_name, preview_img_item in hover_preview_img_items_dict.items():
+            preview_img_item.setOpacity(override_all_opacity)
+        ## END for a_decoder_name, preview_img_item in hover_preview_img_items_dict.items()....
+
 
     def on_change_series_legend_selection(self, a_selectable_label, new_is_selected: bool):
         """ called when one of the aclu subplots selection changes 
@@ -629,7 +732,8 @@ class TrialByTrialActivityWindow:
         self.update_all_series_opacities_from_legend()
         # a_decoder_name: str = str(a_selectable_label.text)
         # self.set_series_opacity(target_decoder_name=a_decoder_name, target_opacity=0.1)
-        
+
+
     def update_all_series_opacities_from_legend(self):
         """ uses the legend label's selected status to determine the opacity for the data series. """
         for a_decoder_name, an_img_item_arr in self.plots.additional_img_items_dict.items():
@@ -640,7 +744,416 @@ class TrialByTrialActivityWindow:
                 curr_desired_opacity: float = 0.1
             for an_img_item in an_img_item_arr:
                 an_img_item.setOpacity(curr_desired_opacity)
-                
+            ## END for an_img_item in an_img_item_arr....
+        ## END for a_decoder_name, an_img_item_arr in self.plots.additional_img_items_dict.items()....
+
+        ## Keep hover-preview layers in sync with legend selection
+        hover_preview_img_items_dict = getattr(self.plots, 'hover_preview_img_items_dict', None) or {}
+        for a_decoder_name, preview_img_item in hover_preview_img_items_dict.items():
+            a_label_item = self.plots.legend_entries_dict[a_decoder_name]
+            preview_desired_opacity: float = 1.0 if a_label_item.is_selected else 0.1
+            preview_img_item.setOpacity(preview_desired_opacity)
+        ## END for a_decoder_name, preview_img_item in hover_preview_img_items_dict.items()....
+
+
+    def on_scene_mouse_hover(self, items):
+        """Resolve which subplot is under the cursor and update the large preview axes."""
+        hover_preview_plot = getattr(self.plots, 'hover_preview_plot', None)
+        if hover_preview_plot is None:
+            return
+
+        hovered_plot = None
+        for item in items:
+            p = item
+            while p is not None:
+                if p is hover_preview_plot:
+                    break
+                if isinstance(p, SelectablePlotItem) and (p in self.plot_array):
+                    hovered_plot = p
+                    break
+                p = p.parentItem()
+            ## END while p is not None....
+
+            if hovered_plot is not None:
+                break
+        ## END for item in items....
+
+        if hovered_plot is not None:
+            a_linear_index: int = self.plot_array.index(hovered_plot)
+            self.update_hover_preview(a_linear_index)
+    ## END def on_scene_mouse_hover(self, items)...
+
+
+    @function_attributes(short_name=None, tags=['hover', 'preview', 'aclu'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-24 14:50', related_items=[])
+    def update_hover_preview(self, a_linear_index: int):
+        """Copy the hovered subplot's multi-decoder heatmaps into the large right-side preview axes."""
+        hover_preview_plot = getattr(self.plots, 'hover_preview_plot', None)
+        hover_preview_img_items_dict = getattr(self.plots, 'hover_preview_img_items_dict', None) or {}
+        if (hover_preview_plot is None) or (len(hover_preview_img_items_dict) == 0):
+            return
+
+        if getattr(self.params, 'hovered_linear_index', None) == a_linear_index:
+            # Same cell: still refresh peak overlays so label/marker style changes take effect without re-hovering.
+            plot_data = self.plots_data.plot_data_array[a_linear_index]
+            neuron_aclu = plot_data.get('neuron_aclu', None)
+            self._update_hover_preview_peak_markers(neuron_aclu)
+            self._update_hover_preview_aclu_field_peak_id_labels(neuron_aclu)
+            self._update_hover_peak_prominence_table(neuron_aclu)
+            return
+
+        self.params.hovered_linear_index = a_linear_index
+        if 'long_LR' not in self.plots.additional_img_items_dict:
+            self.plots.additional_img_items_dict['long_LR'] = self.plots.img_item_array
+
+        plot_data = self.plots_data.plot_data_array[a_linear_index]
+        image_bounds_extent = plot_data['image_bounds_extent']
+        x_range = plot_data['x_range']
+        y_range = plot_data['y_range']
+
+        for decoder_name, preview_img_item in hover_preview_img_items_dict.items():
+            source_img_item = self.plots.additional_img_items_dict[decoder_name][a_linear_index]
+            preview_img_item.setImage(source_img_item.image, rect=image_bounds_extent, autoLevels=False)
+            preview_img_item.setOpacity(source_img_item.opacity())
+        ## END for decoder_name, preview_img_item in hover_preview_img_items_dict.items()....
+
+        hover_preview_plot.setRange(xRange=x_range, yRange=y_range, padding=0.0, update=False, disableAutoRange=True)
+        formatted_title = plot_data.get('formatted_title') or plot_data.get('curr_cell_identifier_string', '')
+        hover_preview_plot.setTitle(formatted_title)
+
+        neuron_aclu = plot_data.get('neuron_aclu', None)
+        if (self.ui.lblFooter is not None) and (neuron_aclu is not None):
+            self.ui.lblFooter.setText(f'Hovered: aclu {neuron_aclu}')
+
+        self._update_hover_preview_peak_markers(neuron_aclu)
+        self._update_hover_preview_aclu_field_peak_id_labels(neuron_aclu)
+        self._update_hover_peak_prominence_table(neuron_aclu)
+    ## END def update_hover_preview(self, a_linear_index: int)...
+
+
+    def _set_peak_prominence_table_visible(self, is_visible: bool):
+        """Show or hide the peak-prominence table column."""
+        table_view = getattr(self.ui, 'peak_prominence_table_view', None)
+        if table_view is None:
+            return
+        if table_view.isVisible() == is_visible:
+            return
+        table_view.setVisible(is_visible)
+
+
+
+    def _update_hover_peak_prominence_table(self, neuron_aclu):
+        """Filter ``all_decoders_peak_prominence_df`` to the hovered aclu and show it in the side table."""
+        from pyphocorehelpers.gui.Qt.pandas_model import SimplePandasModel
+
+        table_view = getattr(self.ui, 'peak_prominence_table_view', None)
+        if table_view is None:
+            return
+
+        included_columns_list = self.params.get('peak_prominence_table_included_columns', None)
+        if included_columns_list is None:
+            included_columns_list = ['trial_idx', 'summit_idx', 'peak_prominence', 'peak_height', 'peak_center_x', 'aclu_field_peak_id']
+
+        peaks_df = self.plots_data.get('all_decoders_peak_prominence_df', None)
+        if (peaks_df is None) or (neuron_aclu is None):
+            filtered_df = pd.DataFrame(columns=included_columns_list)
+        else:
+            filtered_df = peaks_df.loc[peaks_df['aclu'] == neuron_aclu].copy()
+            present_cols = [c for c in included_columns_list if c in filtered_df.columns]
+            filtered_df = filtered_df.loc[:, present_cols]
+
+        peak_prominence_table_model = SimplePandasModel(filtered_df)
+        table_view.setModel(peak_prominence_table_model)
+        table_view.resizeColumnsToContents()
+        self.ui.peak_prominence_table_model = peak_prominence_table_model
+
+
+
+    def _clear_hover_preview_peak_markers(self):
+        """Remove any peak-center vertical markers from the hover-preview axes."""
+        hover_preview_plot = self.plots.get('hover_preview_plot', None)
+        existing = self.plots.get('hover_preview_peak_center_vertical_markers', None)
+        if (hover_preview_plot is not None) and (existing is not None):
+            if isinstance(existing, (list, tuple)):
+                for a_line in existing:
+                    hover_preview_plot.removeItem(a_line)
+                ## END for a_line in existing....
+            else:
+                hover_preview_plot.removeItem(existing)
+
+        self.plots.hover_preview_peak_center_vertical_markers = None
+
+
+
+    def _clear_aclu_field_peak_id_debug_labels(self):
+        """Remove aclu_field_peak_id debug TextItems from the hover-preview axes."""
+        self.plots.aclu_field_peak_id_debug_labels = None
+        self.plots_data.aclu_field_peak_id_color_maps_dict = None
+
+        hover_preview_plot = self.plots.get('hover_preview_plot', None)
+        existing_hover = self.plots.get('hover_preview_aclu_field_peak_id_debug_labels', None)
+        if (hover_preview_plot is not None) and (existing_hover is not None):
+            if isinstance(existing_hover, (list, tuple)):
+                for a_label in existing_hover:
+                    hover_preview_plot.removeItem(a_label)
+                ## END for a_label in existing_hover....
+            else:
+                hover_preview_plot.removeItem(existing_hover)
+
+        self.plots.hover_preview_aclu_field_peak_id_debug_labels = None
+
+
+
+    @classmethod
+    def _build_vertical_tick_symbol(cls, trial_half_height: float = 0.45) -> pg.QtGui.QPainterPath:
+        """Data-coordinate vertical tick symbol for ``ScatterPlotItem`` (``pxMode=False``, ``size=1``)."""
+        path = pg.QtGui.QPainterPath()
+        path.moveTo(0.0, -float(trial_half_height))
+        path.lineTo(0.0, float(trial_half_height))
+        return path
+
+
+
+    @classmethod
+    def _peak_marker_opacity_for_summit_idx(cls, summit_idx_val: int) -> float:
+        """Return marker opacity for a given ``summit_idx`` rank."""
+        summit_idx_val = int(summit_idx_val)
+        if summit_idx_val <= 0:
+            return 1.0
+        if summit_idx_val == 1:
+            return 0.75
+        if summit_idx_val == 2:
+            return 0.65
+        return 0.5
+
+
+
+    @classmethod
+    def _peak_marker_pen_for_summit_idx(cls, summit_idx_val: int, base_pen=None):
+        """Return a pen with width ``base / 2**summit_idx_val`` and summit-rank opacity."""
+        _build_pen_kwargs = dict(cosmetic=True)
+        if base_pen is None:
+            base_pen = pg.mkPen('w', width=2.0, **_build_pen_kwargs)
+        else:
+            base_pen = pg.mkPen(base_pen, **_build_pen_kwargs)
+
+        base_pen_width: float = float(base_pen.widthF()) if (base_pen.widthF() > 0.0) else 2.0
+        # pen_width: float = float(base_pen_width) / float(2 ** int(summit_idx_val))
+        pen_width: float = float(base_pen_width) / float(2 * int(summit_idx_val)) if (summit_idx_val > 0) else base_pen_width
+
+        pen_opacity: float = cls._peak_marker_opacity_for_summit_idx(summit_idx_val=int(summit_idx_val))
+        pen_color = pg.mkColor(base_pen.color())
+        pen_color.setAlphaF(float(pen_opacity))
+        a_pen = pg.QtGui.QPen(base_pen)
+        a_pen.setWidthF(pen_width)
+        a_pen.setColor(pen_color)
+        a_pen.setCosmetic(True)  # stable stroke width under ViewBox rescale / OpenGL
+        return a_pen
+
+
+
+    @classmethod
+    def _build_peak_marker_scatter(cls, peak_center_x: NDArray, trial_row_idx: NDArray, pen=None, trial_half_height: float = 0.45) -> Optional[pg.ScatterPlotItem]:
+        """One batched scatter of vertical ticks (avoids PlotCurveItem OpenGL LINE_STRIP ignoring connect='pairs')."""
+        peak_center_x = np.asarray(peak_center_x, dtype=float).ravel()
+        trial_row_idx = np.asarray(trial_row_idx, dtype=float).ravel()
+        valid_mask = np.isfinite(peak_center_x) & np.isfinite(trial_row_idx)
+        peak_center_x = peak_center_x[valid_mask]
+        trial_row_idx = trial_row_idx[valid_mask]
+        if peak_center_x.size == 0:
+            return None
+
+        _build_pen_kwargs = dict(cosmetic=True)
+
+        if pen is None:
+            pen = pg.mkPen('w', width=2.0, **_build_pen_kwargs)
+        else:
+            pen = pg.mkPen(pen, **_build_pen_kwargs)
+
+        pen.setCosmetic(True)  # stable stroke width under ViewBox rescale / OpenGL
+
+        a_scatter = pg.ScatterPlotItem(
+            x=peak_center_x,
+            y=trial_row_idx,
+            symbol=cls._build_vertical_tick_symbol(trial_half_height=trial_half_height),
+            size=1.0,
+            pxMode=False,
+            pen=pen,
+            brush=pg.mkBrush(None),
+            hoverable=False,
+        )
+        a_scatter.setZValue(100)
+        return a_scatter
+
+
+
+    @classmethod
+    def _build_peak_marker_scatter_items(cls, peak_center_x: NDArray, trial_row_idx: NDArray, pen=None, trial_half_height: float = 0.45, summit_idx: Optional[NDArray] = None) -> List[pg.ScatterPlotItem]:
+        """Build one or more batched scatters; groups by ``summit_idx`` when present (one pen per group)."""
+        peak_center_x = np.asarray(peak_center_x, dtype=float).ravel()
+        trial_row_idx = np.asarray(trial_row_idx, dtype=float).ravel()
+        summit_idx_arr = None if (summit_idx is None) else np.asarray(summit_idx, dtype=int).ravel()
+        valid_mask = np.isfinite(peak_center_x) & np.isfinite(trial_row_idx)
+        peak_center_x = peak_center_x[valid_mask]
+        trial_row_idx = trial_row_idx[valid_mask]
+        if summit_idx_arr is not None:
+            summit_idx_arr = summit_idx_arr[valid_mask]
+        if peak_center_x.size == 0:
+            return []
+
+        if summit_idx_arr is None:
+            a_scatter = cls._build_peak_marker_scatter(peak_center_x=peak_center_x, trial_row_idx=trial_row_idx, pen=pen, trial_half_height=trial_half_height)
+            return [] if (a_scatter is None) else [a_scatter]
+        else:
+            scatter_items: List[pg.ScatterPlotItem] = []
+            for a_summit_idx_val in np.unique(summit_idx_arr):
+                summit_mask = (summit_idx_arr == a_summit_idx_val)
+                group_pen = cls._peak_marker_pen_for_summit_idx(summit_idx_val=int(a_summit_idx_val), base_pen=pen)
+                a_scatter = cls._build_peak_marker_scatter(peak_center_x=peak_center_x[summit_mask], trial_row_idx=trial_row_idx[summit_mask], pen=group_pen, trial_half_height=trial_half_height)
+                if a_scatter is not None:
+                    scatter_items.append(a_scatter)
+            ## END for a_summit_idx_val in np.unique(summit_idx_arr)...
+
+        return scatter_items
+
+
+
+    @classmethod
+    def _build_aclu_field_peak_id_color_map(cls, aclu_field_peak_ids: NDArray) -> Dict[int, str]:
+        """Map each unique ``aclu_field_peak_id`` to a distinct hex color (stable sort by id)."""
+        unique_aclu_field_peak_ids = sorted({int(v) for v in np.asarray(aclu_field_peak_ids, dtype=float).ravel() if np.isfinite(v)})
+        if len(unique_aclu_field_peak_ids) == 0:
+            return {}
+
+        n_colors: int = len(unique_aclu_field_peak_ids)
+        color_map: Dict[int, str] = {}
+        for color_idx, a_aclu_field_peak_id in enumerate(unique_aclu_field_peak_ids):
+            color_map[a_aclu_field_peak_id] = pg.intColor(color_idx, hues=n_colors).name()
+        ## END for color_idx, a_aclu_field_peak_id in enumerate(unique_aclu_field_peak_ids)...
+
+        return color_map
+
+
+
+    @classmethod
+    def _build_aclu_field_peak_id_label_items(cls, peak_center_x: NDArray, trial_row_idx: NDArray, aclu_field_peak_id: NDArray, trial_half_height: float = 0.45, label_alpha: float = 0.9, font_size_pt: int = 8, aclu_field_peak_id_color_map: Optional[Dict[int, str]] = None, label_y_offset: float = 0.75) -> List[pg.TextItem]:
+        """Build tiny semi-transparent ``aclu_field_peak_id`` labels just below each peak vertical tick.
+
+        TextItem glyphs are screen-pixel sized (not data-scaled), so ``label_y_offset`` must be large
+        enough in data units to clear the tick visually on tall hover axes (many trial rows).
+        """
+        peak_center_x = np.asarray(peak_center_x, dtype=float).ravel()
+        trial_row_idx = np.asarray(trial_row_idx, dtype=float).ravel()
+        aclu_field_peak_id = np.asarray(aclu_field_peak_id, dtype=float).ravel()
+        valid_mask = np.isfinite(peak_center_x) & np.isfinite(trial_row_idx) & np.isfinite(aclu_field_peak_id)
+        peak_center_x = peak_center_x[valid_mask]
+        trial_row_idx = trial_row_idx[valid_mask]
+        aclu_field_peak_id = aclu_field_peak_id[valid_mask]
+        if peak_center_x.size == 0:
+            return []
+
+        if aclu_field_peak_id_color_map is None:
+            aclu_field_peak_id_color_map = cls._build_aclu_field_peak_id_color_map(aclu_field_peak_ids=aclu_field_peak_id)
+
+        # y increases upward: pin top of text just under the tick so the glyph hangs toward smaller y (screen-below).
+        # Plain text (not HTML) keeps bounding-box / anchor behavior reliable.
+        label_font = pg.QtGui.QFont()
+        label_font.setPointSize(int(font_size_pt))
+        label_y: float = -float(trial_half_height) - float(label_y_offset)
+
+        label_items: List[pg.TextItem] = []
+        for a_x, a_trial_row_idx, a_aclu_field_peak_id in zip(peak_center_x, trial_row_idx, aclu_field_peak_id):
+            track_color: str = aclu_field_peak_id_color_map.get(int(a_aclu_field_peak_id), '#ffffff')
+            label_text = pg.TextItem(text=str(int(a_aclu_field_peak_id)), color=track_color, anchor=(0.5, 0.5))
+            # label_text = pg.TextItem(html=f"<span style='color:{track_color}; font-size:{int(font_size_pt)}pt;'>{int(a_aclu_field_peak_id)}</span>", anchor=(0.5, 0.0))
+            label_text.setFont(label_font)
+            label_text.setOpacity(float(label_alpha))
+            label_text.setPos(float(a_x), float(a_trial_row_idx) + label_y)
+            label_text.setZValue(101)
+            label_items.append(label_text)
+        ## END for a_x, a_trial_row_idx, a_aclu_field_peak_id in zip(peak_center_x, trial_row_idx, aclu_field_peak_id)...
+
+        return label_items
+
+
+
+    def _update_hover_preview_peak_markers(self, neuron_aclu):
+        """Draw the hovered aclu's peak-center white vertical markers on the hover-preview axes (one batched scatter)."""
+        hover_preview_plot = self.plots.get('hover_preview_plot', None)
+        if hover_preview_plot is None:
+            return
+
+        self._clear_hover_preview_peak_markers()
+
+        peaks_df = self.plots_data.get('peak_center_markers_df', None)
+        if (peaks_df is None) or (neuron_aclu is None) or (len(peaks_df) == 0):
+            return
+
+        pen = self.params.get('peak_center_marker_pen', None)
+        if pen is None:
+            pen = pg.mkPen('w', width=2.0)
+        trial_half_height: float = float(self.params.get('peak_center_marker_trial_half_height', 0.45))
+
+        aclu_peaks_df = peaks_df.loc[peaks_df['aclu'].astype(int) == int(neuron_aclu)]
+        if len(aclu_peaks_df) == 0:
+            return
+
+        summit_idx = aclu_peaks_df['summit_idx'].to_numpy() if ('summit_idx' in aclu_peaks_df.columns) else None
+        scatter_items = self._build_peak_marker_scatter_items(peak_center_x=aclu_peaks_df['peak_center_x'].to_numpy(), trial_row_idx=aclu_peaks_df['trial_row_idx'].to_numpy(), pen=pen, trial_half_height=trial_half_height, summit_idx=summit_idx)
+        if len(scatter_items) == 0:
+            return
+
+        for a_scatter in scatter_items:
+            hover_preview_plot.addItem(a_scatter)
+        ## END for a_scatter in scatter_items....
+
+        self.plots.hover_preview_peak_center_vertical_markers = scatter_items if (len(scatter_items) > 1) else scatter_items[0]
+
+
+
+    def _update_hover_preview_aclu_field_peak_id_labels(self, neuron_aclu):
+        """Draw the hovered aclu's aclu_field_peak_id debug labels on the hover-preview axes."""
+        hover_preview_plot = self.plots.get('hover_preview_plot', None)
+        if hover_preview_plot is None:
+            return
+
+        existing_hover = self.plots.get('hover_preview_aclu_field_peak_id_debug_labels', None)
+        if existing_hover is not None:
+            if isinstance(existing_hover, (list, tuple)):
+                for a_label in existing_hover:
+                    hover_preview_plot.removeItem(a_label)
+                ## END for a_label in existing_hover....
+            else:
+                hover_preview_plot.removeItem(existing_hover)
+
+        self.plots.hover_preview_aclu_field_peak_id_debug_labels = None
+
+        peaks_df = self.plots_data.get('aclu_field_peak_id_labels_df', None)
+        if (peaks_df is None) or (neuron_aclu is None) or (len(peaks_df) == 0):
+            return
+
+        trial_half_height: float = float(self.params.get('aclu_field_peak_id_label_trial_half_height', self.params.get('peak_center_marker_trial_half_height', 0.45)))
+        label_alpha: float = float(self.params.get('aclu_field_peak_id_label_alpha', 0.5))
+        font_size_pt: int = int(self.params.get('aclu_field_peak_id_label_font_size_pt', 6))
+        label_y_offset: float = float(self.params.get('aclu_field_peak_id_label_y_offset', 0.75))
+
+        aclu_peaks_df = peaks_df.loc[peaks_df['aclu'].astype(int) == int(neuron_aclu)]
+        if len(aclu_peaks_df) == 0:
+            return
+
+        aclu_field_peak_id_color_maps_dict = self.plots_data.get('aclu_field_peak_id_color_maps_dict', None)
+        aclu_field_peak_id_color_map = None if (aclu_field_peak_id_color_maps_dict is None) else aclu_field_peak_id_color_maps_dict.get(int(neuron_aclu), None)
+
+        label_items = self._build_aclu_field_peak_id_label_items(peak_center_x=aclu_peaks_df['peak_center_x'].to_numpy(), trial_row_idx=aclu_peaks_df['trial_row_idx'].to_numpy(), aclu_field_peak_id=aclu_peaks_df['aclu_field_peak_id'].to_numpy(), trial_half_height=trial_half_height, label_alpha=label_alpha, font_size_pt=font_size_pt, aclu_field_peak_id_color_map=aclu_field_peak_id_color_map, label_y_offset=label_y_offset)
+        if len(label_items) == 0:
+            return
+
+        for a_label in label_items:
+            hover_preview_plot.addItem(a_label)
+        ## END for a_label in label_items....
+
+        self.plots.hover_preview_aclu_field_peak_id_debug_labels = label_items if (len(label_items) > 1) else label_items[0]
+
+
 
     @function_attributes(short_name=None, tags=['selection', 'aclu'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-10-22 01:11', related_items=[])
     def on_change_selection(self, a_plot_item, new_is_selected: bool):
@@ -676,6 +1189,259 @@ class TrialByTrialActivityWindow:
             ## return map from aclu to is_selected
             return is_aclu_selected_dict
         
+
+
+    @function_attributes(short_name=None, tags=['plot', 'pyqtgraph', 'peak', 'marker', 'vertical_line'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-25 11:50', related_items=[])
+    def add_peak_center_vertical_markers(self, peaks_df: pd.DataFrame, pen=None, trial_half_height: float = 0.45, clear_existing: bool = True):
+        """Add short vertical line markers at each peak center on the matching aclu subplot.
+
+        Efficient: one ``ScatterPlotItem`` per aclu (all ticks batched). Avoids ``PlotCurveItem(connect='pairs')``,
+        which becomes a continuous zigzag under OpenGL ``paintGL`` (``GL_LINE_STRIP`` ignores ``connect``).
+
+        Each row of ``peaks_df`` contributes one vertical tick spanning
+        ``[trial_row_idx - trial_half_height, trial_row_idx + trial_half_height]`` at ``x = peak_center_x``.
+
+        Parameters
+        ----------
+        peaks_df : pd.DataFrame
+            Required columns: ``['aclu', 'trial_idx', 'peak_center_x']``.
+            Optional column: ``'summit_idx'`` — when present, marker pen width is scaled as
+            ``base_width / 2**summit_idx`` (0 = full thickness, 1 = half, 2 = quarter, …) and opacity is
+            reduced for higher ranks (0→1.0, 1→0.75, 2→0.65, 3+→0.5).
+            A derived ``trial_row_idx`` column is created for plot y-coords (``(trial_idx - 1) * 2``)
+            so original ``trial_idx`` is preserved.
+        pen : optional
+            pyqtgraph pen for the markers. Defaults to a thin white pen.
+        trial_half_height : float
+            Half-height of each vertical tick in trial/y units (default 0.45 ≈ one trial row).
+        clear_existing : bool
+            If True, remove any previously added peak-center markers first.
+
+        Returns
+        -------
+        Dict[int, pg.ScatterPlotItem]
+            Mapping ``aclu → batched scatter item`` added for that cell.
+
+        Usage
+        -----
+            peaks_df = pd.DataFrame({'aclu': [...], 'trial_idx': [...], 'peak_center_x': [...]})
+            a_TbyT_activity_win.add_peak_center_vertical_markers(peaks_df)
+
+        """
+        required_cols = {'aclu', 'trial_idx', 'peak_center_x'}
+        missing_cols = required_cols - set(peaks_df.columns)
+        assert len(missing_cols) == 0, f"peaks_df missing required columns: {missing_cols}"
+
+        peaks_df = deepcopy(peaks_df) ## deepcopy the peaks_df to avoid accidentally mutating it
+
+        ## Transform to correct indexing:
+        if 'trial_row_idx' not in peaks_df:
+            ## create a 'trial_row_idx' col to actually use in this class for visualization derived from 'trial_idx' so that 'trial_idx' isn't repeatedly overwritten
+            peaks_df['trial_row_idx'] = deepcopy(peaks_df['trial_idx']) - 1 # convert from 1-based to 0-based indexing
+            peaks_df['trial_row_idx'] = peaks_df['trial_row_idx'] * 2 ## handle the double-spacing of results
+
+        if pen is None:
+            _build_pen_kwargs = dict(cosmetic=True)
+            pen = pg.mkPen('w', width=2.0, **_build_pen_kwargs)
+
+        ## Build aclu → plot index map from plot_data_array
+        aclu_to_plot_idx: Dict[int, int] = {}
+        for a_plot_data_dict in self.plots_data.plot_data_array:
+            neuron_aclu = a_plot_data_dict.get('neuron_aclu', None)
+            if neuron_aclu is not None:
+                aclu_to_plot_idx[int(neuron_aclu)] = int(a_plot_data_dict['a_linear_index'])
+        ## END for a_plot_data_dict in self.plots_data.plot_data_array....
+
+        ## Optionally clear prior markers (supports old List-per-aclu or new single-item-per-aclu)
+        existing_markers = self.plots.get('peak_center_vertical_markers', None)
+        if clear_existing and (existing_markers is not None):
+            for aclu, line_items in existing_markers.items():
+                plot_idx = aclu_to_plot_idx.get(int(aclu), None)
+                if plot_idx is None:
+                    continue
+                curr_plot = self.plots.plot_array[plot_idx]
+                if isinstance(line_items, (list, tuple)):
+                    for a_line in line_items:
+                        curr_plot.removeItem(a_line)
+                    ## END for a_line in line_items....
+                else:
+                    curr_plot.removeItem(line_items)
+            ## END for aclu, line_items in existing_markers.items()....
+
+        self._clear_hover_preview_peak_markers()
+
+        new_markers: Dict[int, Union[pg.ScatterPlotItem, List[pg.ScatterPlotItem]]] = {}
+        marker_cols = ['aclu', 'trial_idx', 'trial_row_idx', 'peak_center_x']
+        if 'summit_idx' in peaks_df.columns:
+            marker_cols.append('summit_idx')
+        active_peaks_df = peaks_df.loc[peaks_df['aclu'].isin(list(aclu_to_plot_idx.keys())), marker_cols].copy()
+        active_peaks_df['aclu'] = active_peaks_df['aclu'].astype(int)
+
+        for aclu, aclu_peaks_df in active_peaks_df.groupby('aclu', sort=False):
+            summit_idx = aclu_peaks_df['summit_idx'].to_numpy() if ('summit_idx' in aclu_peaks_df.columns) else None
+            scatter_items = self._build_peak_marker_scatter_items(peak_center_x=aclu_peaks_df['peak_center_x'].to_numpy(), trial_row_idx=aclu_peaks_df['trial_row_idx'].to_numpy(), pen=pen, trial_half_height=trial_half_height, summit_idx=summit_idx)
+            if len(scatter_items) == 0:
+                continue
+            plot_idx = aclu_to_plot_idx[int(aclu)]
+            curr_plot = self.plots.plot_array[plot_idx]
+            for a_scatter in scatter_items:
+                curr_plot.addItem(a_scatter)
+            ## END for a_scatter in scatter_items....
+            new_markers[int(aclu)] = scatter_items if (len(scatter_items) > 1) else scatter_items[0]
+        ## END for aclu, aclu_peaks_df in active_peaks_df.groupby('aclu', sort=False)....
+
+        self.plots.peak_center_vertical_markers = new_markers
+        self.plots_data.peak_center_markers_df = deepcopy(active_peaks_df)
+        self.params.peak_center_marker_pen = pen
+        self.params.peak_center_marker_trial_half_height = float(trial_half_height)
+
+        ## Refresh hover-preview markers for the currently hovered cell (if any)
+        hovered_idx = self.params.get('hovered_linear_index', None)
+        if hovered_idx is not None:
+            hovered_plot_data = self.plots_data.plot_data_array[int(hovered_idx)]
+            self._update_hover_preview_peak_markers(hovered_plot_data.get('neuron_aclu', None))
+
+        return new_markers
+
+
+    @function_attributes(short_name=None, tags=['plot', 'pyqtgraph', 'peak', 'marker', 'debug', 'aclu_field_peak_id'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-08-25 15:30', related_items=['add_peak_center_vertical_markers'])
+    def add_aclu_field_peak_id_debug_labels(self, peaks_df: Optional[pd.DataFrame] = None, label_alpha: float = 0.9, font_size_pt: int = 7, trial_half_height: Optional[float] = None, label_y_offset: float = 0.75, clear_existing: bool = True, include_hover_preview: bool = True) -> Dict[int, List[pg.TextItem]]:
+        """Store ``aclu_field_peak_id`` debug label data for the hover-preview axes (labels are not drawn on main subplots).
+
+        Each unique ``aclu_field_peak_id`` within an aclu is assigned a distinct color so tracks
+        are visually identifiable across trials when hovering that cell.
+
+        Parameters
+        ----------
+        peaks_df : pd.DataFrame, optional
+            Required columns: ``['aclu', 'trial_idx', 'peak_center_x', 'aclu_field_peak_id']``.
+            If None, uses ``self.plots_data.peak_center_markers_df`` (must include ``aclu_field_peak_id``).
+        label_alpha : float
+            Text opacity (default 0.5).
+        font_size_pt : int
+            Label font size in points (default 6).
+        trial_half_height : float, optional
+            Half-height of peak ticks in trial/y units; defaults to peak marker param or 0.45.
+        label_y_offset : float
+            Extra data-unit gap below the tick bottom before the top of the label (default 0.75).
+            Must be fairly large because TextItem size is in screen pixels, not data units.
+        clear_existing : bool
+            If True, remove any previously added aclu_field_peak_id debug labels first.
+        include_hover_preview : bool
+            If True, refresh hover-preview labels for the currently hovered cell.
+
+        Returns
+        -------
+        Dict[int, List[pg.TextItem]]
+            Empty dict (labels are drawn only on the hover-preview axes, not on main subplots).
+
+        Usage
+        -----
+            a_TbyT_activity_win.add_peak_center_vertical_markers(tracked_df[['aclu', 'trial_idx', 'peak_center_x', 'summit_idx']])
+            a_TbyT_activity_win.add_aclu_field_peak_id_debug_labels(tracked_df)
+
+        """
+        if peaks_df is None:
+            peaks_df = self.plots_data.get('peak_center_markers_df', None)
+        else:
+            peaks_df = deepcopy(peaks_df) ## deepcopy to avoid mutation
+
+        assert peaks_df is not None, "peaks_df is None and no peak_center_markers_df stored on plots_data"
+
+        required_cols = {'aclu', 'trial_idx', 'peak_center_x', 'aclu_field_peak_id'}
+        missing_cols = required_cols - set(peaks_df.columns)
+        assert len(missing_cols) == 0, f"peaks_df missing required columns: {missing_cols}"
+
+        # peaks_df = deepcopy(peaks_df)
+
+        if 'trial_row_idx' not in peaks_df:
+            ## create a 'trial_row_idx' col to actually use in this class for visualization derived from 'trial_idx' so that 'trial_idx' isn't repeatedly overwritten
+            peaks_df['trial_row_idx'] = (deepcopy(peaks_df['trial_idx']) - 1) # convert from 1-based to 0-based indexing
+            peaks_df['trial_row_idx'] = (peaks_df['trial_row_idx'] * 2) ## handle the double-spacing of results
+
+        if trial_half_height is None:
+            trial_half_height = float(self.params.get('peak_center_marker_trial_half_height', 0.45))
+
+        aclu_to_plot_idx: Dict[int, int] = {}
+        for a_plot_data_dict in self.plots_data.plot_data_array:
+            neuron_aclu = a_plot_data_dict.get('neuron_aclu', None)
+            if neuron_aclu is not None:
+                aclu_to_plot_idx[int(neuron_aclu)] = int(a_plot_data_dict['a_linear_index'])
+        ## END for a_plot_data_dict in self.plots_data.plot_data_array....
+
+        if clear_existing:
+            self._clear_aclu_field_peak_id_debug_labels()
+
+        label_cols = ['aclu', 'trial_idx', 'trial_row_idx', 'peak_center_x', 'aclu_field_peak_id']
+        active_peaks_df = peaks_df.loc[peaks_df['aclu'].isin(list(aclu_to_plot_idx.keys())), label_cols].copy()
+        active_peaks_df['aclu'] = active_peaks_df['aclu'].astype(int)
+
+        aclu_field_peak_id_color_maps_dict: Dict[int, Dict[int, str]] = {}
+        for aclu, aclu_peaks_df in active_peaks_df.groupby('aclu', sort=False):
+            aclu_field_peak_id_color_map = self._build_aclu_field_peak_id_color_map(aclu_field_peak_ids=aclu_peaks_df['aclu_field_peak_id'].to_numpy())
+            aclu_field_peak_id_color_maps_dict[int(aclu)] = aclu_field_peak_id_color_map
+        ## END for aclu, aclu_peaks_df in active_peaks_df.groupby('aclu', sort=False)....
+
+        self.plots.aclu_field_peak_id_debug_labels = None
+        self.plots_data.aclu_field_peak_id_labels_df = deepcopy(active_peaks_df)
+        self.plots_data.aclu_field_peak_id_color_maps_dict = aclu_field_peak_id_color_maps_dict
+        self.params.aclu_field_peak_id_label_alpha = float(label_alpha)
+        self.params.aclu_field_peak_id_label_font_size_pt = int(font_size_pt)
+        self.params.aclu_field_peak_id_label_trial_half_height = float(trial_half_height)
+        self.params.aclu_field_peak_id_label_y_offset = float(label_y_offset)
+
+        if include_hover_preview:
+            hovered_idx = self.params.get('hovered_linear_index', None)
+            if hovered_idx is not None:
+                hovered_plot_data = self.plots_data.plot_data_array[int(hovered_idx)]
+                self._update_hover_preview_aclu_field_peak_id_labels(hovered_plot_data.get('neuron_aclu', None))
+
+        return {}
+
+
+    @function_attributes(short_name=None, tags=['table', 'dataframe', 'peak', 'prominence', 'hover'], input_requires=[], output_provides=[], uses=['_update_hover_peak_prominence_table'], used_by=[], creation_date='2026-08-25 18:00', related_items=['add_peak_center_vertical_markers', 'add_aclu_field_peak_id_debug_labels'])
+    def set_all_decoders_peak_prominence_df(self, all_decoders_peak_prominence_df: pd.DataFrame, included_columns_list: Optional[List[str]] = None):
+        """Store the untransformed peak-prominence DataFrame for the hover-side scrollable table.
+
+        On hover, the table shows rows filtered to the hovered ``aclu`` only.
+        Do not apply the marker ``trial_idx`` plot transforms here — display original values.
+
+        Parameters
+        ----------
+        all_decoders_peak_prominence_df : pd.DataFrame
+            Full peak-prominence results (all aclus/decoders).
+        included_columns_list : list of str, optional
+            Columns shown in the table. Defaults to
+            ``['trial_idx', 'summit_idx', 'peak_prominence', 'peak_height', 'peak_center_x', 'aclu_field_peak_id']``.
+
+        Usage
+        -----
+            all_decoders_peak_prominence_df, _, _ = a_trial_by_trial_result.computing_trial_peak_promenences(max_peak_idx=2)
+            a_TbyT_activity_win.set_all_decoders_peak_prominence_df(all_decoders_peak_prominence_df)
+
+        """
+        if included_columns_list is None:
+            included_columns_list = ['trial_idx', 'trial_row_idx', 'summit_idx', 'peak_prominence', 'peak_height', 'peak_center_x', 'aclu_field_peak_id']
+        self.params.peak_prominence_table_included_columns = list(included_columns_list)
+        self.plots_data.all_decoders_peak_prominence_df = deepcopy(all_decoders_peak_prominence_df)
+        if 'trial_row_idx' not in self.plots_data.all_decoders_peak_prominence_df:
+            ## create a 'trial_row_idx' col to actually use in this class for visualization derived from 'trial_idx' so that 'trial_idx' isn't repeatedly overwritten
+            self.plots_data.all_decoders_peak_prominence_df['trial_row_idx'] = deepcopy(self.plots_data.all_decoders_peak_prominence_df['trial_idx']) - 1 # convert from 1-based to 0-based indexing
+            self.plots_data.all_decoders_peak_prominence_df['trial_row_idx'] = self.plots_data.all_decoders_peak_prominence_df['trial_row_idx'] * 2 ## handle the double-spacing of results
+
+
+        has_peak_table_data = (all_decoders_peak_prominence_df is not None) and (len(all_decoders_peak_prominence_df) > 0)
+        self._set_peak_prominence_table_visible(has_peak_table_data)
+
+        hovered_idx = self.params.get('hovered_linear_index', None)
+        if hovered_idx is not None:
+            hovered_plot_data = self.plots_data.plot_data_array[int(hovered_idx)]
+            self._update_hover_peak_prominence_table(hovered_plot_data.get('neuron_aclu', None))
+        elif has_peak_table_data:
+            table_view = getattr(self.ui, 'peak_prominence_table_view', None)
+            if table_view is not None:
+                table_view.resizeColumnsToContents()
+
 
 
     @function_attributes(short_name=None, tags=['plot', 'pyqtgraph', 'pf_stable_formation_time', 'AcluFirstPlacefieldStabilityThresholdFigure'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-08-20 10:19', related_items=['AcluFirstPlacefieldStabilityThresholdFigure', 'AcluFirstPlacefieldStabilityThresholdFigure.plot_aclus_first_significance_figure'])

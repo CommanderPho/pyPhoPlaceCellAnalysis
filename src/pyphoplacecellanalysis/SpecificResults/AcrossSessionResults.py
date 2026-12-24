@@ -25,7 +25,7 @@ import re
 from copy import deepcopy
 
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple
+from typing import List, Dict, Optional, Tuple, Any, Sequence
 import nptyping as ND
 from nptyping import NDArray
 import numpy as np
@@ -38,6 +38,7 @@ from tables import (
     Group,    StringCol,  EnumCol
 )
 import seaborn as sns
+import matplotlib as mpl
 # from pyphocorehelpers.indexing_helpers import partition, safe_pandas_get_group
 from datetime import datetime
 
@@ -46,6 +47,7 @@ from pyphocorehelpers.Filesystem.path_helpers import  convert_filelist_to_new_pa
 from pyphocorehelpers.programming_helpers import metadata_attributes
 from pyphocorehelpers.function_helpers import function_attributes
 from pyphocorehelpers.assertion_helpers import Assert
+from pyphocorehelpers.print_helpers import print_loud_warning
 
 # NeuroPy (Diba Lab Python Repo) Loading
 ## For computation parameters:
@@ -61,16 +63,16 @@ from pyphocorehelpers.assertion_helpers import Assert
 
 from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import saveData, loadData
 
-# from pyphoplacecellanalysis.General.Batch.NeptuneAiHelpers import set_environment_variables, neptune_output_figures
+# from pyphoplacecellanalysis.General.Batch.WandbHelpers import set_wandb_environment_variables, wandb_output_figures
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.LongShortTrackComputations import SingleBarResult, InstantaneousSpikeRateGroupsComputation # for `BatchSessionCompletionHandler`, `AcrossSessionsAggregator`
-from pyphoplacecellanalysis.General.Mixins.ExportHelpers import  build_and_write_to_file
+from pyphoplacecellanalysis.General.Mixins.ExportHelpers import build_and_write_to_file
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.DirectionalPlacefieldGlobalComputationFunctions import DecoderDecodedEpochsResult
 
 from pyphocorehelpers.DataStructure.RenderPlots.MatplotLibRenderPlots import MatplotlibRenderPlots
 
 from neuropy.core.user_annotations import UserAnnotationsManager, SessionCellExclusivityRecord
 from neuropy.utils.result_context import IdentifyingContext
-from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import pho_stats_perform_diagonal_line_binomial_test, pho_stats_bar_graph_t_tests
+from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import pho_stats_perform_diagonal_line_binomial_test, pho_stats_bar_graph_t_tests, PhoPublicationFigureHelper
 
 from pyphoplacecellanalysis.General.Mixins.ExportHelpers import FigureOutputLocation, ContextToPathMode, FileOutputManager # used in post_compute_all_sessions_processing
 from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PaperFigureTwo # used in post_compute_all_sessions_processing
@@ -277,13 +279,17 @@ class InstantaneousFiringRatesDataframeAccessor():
 
 
     @classmethod
-    def build_shell_object_for_plot(cls, loaded_result_df: pd.DataFrame, column_name_to_colorize:str = 'session_name', active_set_cell_groups_column_name: str = 'active_set_membership', PBE_col_variable_names: Optional[List[str]] = None) -> Tuple[InstantaneousSpikeRateGroupsComputation, pd.DataFrame]:
+    def build_shell_object_for_plot(cls, loaded_result_df: pd.DataFrame, column_name_to_colorize:str = 'session_name', active_set_cell_groups_column_name: str = 'active_set_membership', Laps_col_variable_names: Optional[List[str]] = None, PBE_col_variable_names: Optional[List[str]] = None, include_non_XdC_cells_as_inset: bool = False) -> Tuple[InstantaneousSpikeRateGroupsComputation, pd.DataFrame]:
         """ loads the previously saved out inst_fr_scatter_plot_results_table and prepares it for plotting.
 
         The values come from the `data_columns = ['lap_delta_minus', 'lap_delta_plus', 'replay_delta_minus', 'replay_delta_plus']` of the `loaded_result_df`
+        (or alternate column pairs via `Laps_col_variable_names` / `PBE_col_variable_names`).
         returns a `InstantaneousSpikeRateGroupsComputation` _shell_obj which can be plotted
 
         Creates a modified 'visualization_df' from 'loaded_result_df' by adding columns: ['color', 'marker', 'scatter_props']
+
+        When `include_non_XdC_cells_as_inset=True`, also attaches AnyC (non-XdC) fields:
+            `_shell_obj.AnyC_aclus`, `_shell_obj.Fig2_Laps_AnyC_FR`, `_shell_obj.Fig2_Replay_AnyC_FR`
 
         Usage:
             ## Read the previously saved-out result:
@@ -303,8 +309,15 @@ class InstantaneousFiringRatesDataframeAccessor():
             # active_set_cell_groups_column_name: str = 'active_set_membership_from_all' # 2025-08-06
 
 
-            # PBE_col_variable_names: List[str] = ['replay_delta_minus', 'replay_delta_plus'] 
+            # Laps_col_variable_names: List[str] = ['lap_delta_minus', 'lap_delta_plus']
+            # laps_y_axis_label = 'Lap-averaged Firing Rates (Hz)'
+            Laps_col_variable_names: List[str] = ['ThetaDeltaMinus_ratio_participating_epochs', 'ThetaDeltaPlus_ratio_participating_epochs']
+            laps_y_axis_label = 'Fraction of Participating Lap Epochs'
+
+            # PBE_col_variable_names: List[str] = ['replay_delta_minus', 'replay_delta_plus']
+            # pbe_y_axis_label = 'PBE-averaged Firing Rates (Hz)'
             PBE_col_variable_names: List[str] = ['ReplayDeltaMinus_ratio_participating_epochs', 'ReplayDeltaPlus_ratio_participating_epochs']
+            pbe_y_axis_label = 'Fraction of Participating PBE Epochs'
 
 
             # fig2_export_folder = Path(r"E:/Dropbox (Personal)/Active/Kamran Diba Lab/Pho-Kamran-Meetings/2025-06-06 - EXPORTS FOR PUBLICATION/Figure 2 - XxC Bar").resolve()
@@ -315,14 +328,18 @@ class InstantaneousFiringRatesDataframeAccessor():
             assert active_set_cell_groups_column_name in across_session_inst_fr_computation_df
 
             ## Publication
-            fig2_kwargs = dict(save_figure=True, enable_tiny_point_labels=False, enable_hover_labels=False, write_vector_format=True, prepare_for_publication=True) ## Publication
+            fig2_kwargs = dict(save_figure=True, enable_tiny_point_labels=False, enable_hover_labels=False, write_vector_format=True, prepare_for_publication=True, include_non_XdC_cells_as_inset=True,
+                               laps_y_axis_label=laps_y_axis_label, pbe_y_axis_label=pbe_y_axis_label) ## Publication
 
             ## Debugging
-            # fig2_kwargs = dict(save_figure=False, enable_tiny_point_labels=False, enable_hover_labels=True, write_vector_format=False, prepare_for_publication=False) ## Debugging
+            # fig2_kwargs = dict(save_figure=False, enable_tiny_point_labels=False, enable_hover_labels=True, write_vector_format=False, prepare_for_publication=False, include_non_XdC_cells_as_inset=True,
+            #                    laps_y_axis_label=laps_y_axis_label, pbe_y_axis_label=pbe_y_axis_label) ## Debugging
 
             num_sessions: int = active_across_session_inst_fr_computation_df['session_uid'].nunique(dropna=True)
             across_session_inst_fr_computation_shell_obj, visualization_df = InstantaneousFiringRatesDataframeAccessor.build_shell_object_for_plot(loaded_result_df=active_across_session_inst_fr_computation_df,
-                                                                                                                                                    active_set_cell_groups_column_name=active_set_cell_groups_column_name, PBE_col_variable_names=PBE_col_variable_names)
+                                                                                                                                                    active_set_cell_groups_column_name=active_set_cell_groups_column_name,
+                                                                                                                                                    Laps_col_variable_names=Laps_col_variable_names, PBE_col_variable_names=PBE_col_variable_names,
+                                                                                                                                                    include_non_XdC_cells_as_inset=fig2_kwargs.get('include_non_XdC_cells_as_inset', False))
             # Perform the actual plotting:
             fig2_ctxt, fig2, _fig_2_output_dict = AcrossSessionsVisualizations.across_sessions_bar_graphs(across_session_inst_fr_computation_shell_obj, num_sessions=num_sessions, **fig2_kwargs) # fig2_export_folder
             fig2
@@ -405,15 +422,22 @@ class InstantaneousFiringRatesDataframeAccessor():
         # SxC_scatter_props = [{} for a_color, a_marker in zip(SxC_df['color'], SxC_df['marker'])]
 
         ## Convert back to `InstantaneousSpikeRateGroupsComputation`'s language:
-        Fig2_Laps_FR: list[SingleBarResult] = [SingleBarResult(v.mean(), v.std(), v, LxC_aclus, SxC_aclus, LxC_scatter_props, SxC_scatter_props) for v in (LxC_df['lap_delta_minus'].values, LxC_df['lap_delta_plus'].values, SxC_df['lap_delta_minus'].values, SxC_df['lap_delta_plus'].values)]
-        
+        if Laps_col_variable_names is None:
+            Laps_col_variable_names = ['lap_delta_minus', 'lap_delta_plus']
+
+        assert len(Laps_col_variable_names) == 2, f'len(Laps_col_variable_names) must be 2, but is {len(Laps_col_variable_names)}'
+        Laps_delta_minus_col_name: str = Laps_col_variable_names[0]
+        Laps_delta_plus_col_name: str = Laps_col_variable_names[1]
+
+        Fig2_Laps_FR: list[SingleBarResult] = [SingleBarResult(v.mean(), v.std(), v, LxC_aclus, SxC_aclus, LxC_scatter_props, SxC_scatter_props) for v in (LxC_df[Laps_delta_minus_col_name].values, LxC_df[Laps_delta_plus_col_name].values, SxC_df[Laps_delta_minus_col_name].values, SxC_df[Laps_delta_plus_col_name].values)]
+
         if PBE_col_variable_names is None:
-            PBE_col_variable_names = ['replay_delta_minus', 'replay_delta_plus'] 
-            
+            PBE_col_variable_names = ['replay_delta_minus', 'replay_delta_plus']
+
         assert len(PBE_col_variable_names) == 2, f'len(PBE_col_variable_names) must be 2, but is {len(PBE_col_variable_names)}'
         PBE_delta_minus_col_name: str = PBE_col_variable_names[0]
         PBE_delta_plus_col_name: str = PBE_col_variable_names[1]
-        
+
         Fig2_Replay_FR: list[SingleBarResult] = [SingleBarResult(v.mean(), v.std(), v, LxC_aclus, SxC_aclus, LxC_scatter_props, SxC_scatter_props) for v in (LxC_df[PBE_delta_minus_col_name].values, LxC_df[PBE_delta_plus_col_name].values, SxC_df[PBE_delta_minus_col_name].values, SxC_df[PBE_delta_plus_col_name].values)]
 
         # Fig2_Replay_FR: list[SingleBarResult] = [SingleBarResult(v.mean(), v.std(), v, LxC_aclus, SxC_aclus, LxC_scatter_props, SxC_scatter_props) for v in (LxC_df['replay_delta_minus'].values, LxC_df['replay_delta_plus'].values, SxC_df['replay_delta_minus'].values, SxC_df['replay_delta_plus'].values)]
@@ -425,6 +449,28 @@ class InstantaneousFiringRatesDataframeAccessor():
         _shell_obj.SxC_aclus = SxC_aclus
         # _shell_obj.LxC_scatter_props = LxC_scatter_props
         # _shell_obj.SxC_scatter_props = SxC_scatter_props
+
+        if include_non_XdC_cells_as_inset:
+            ## Attach AnyC (non-XdC) 2-bar results for the faint background scatter when membership column has 'AnyC'
+            try:
+                AnyC_df = grouped_df.get_group('AnyC')
+            except KeyError:
+                AnyC_df = visualization_df.iloc[0:0].copy() # empty frame with same columns
+
+            AnyC_aclus = AnyC_df.neuron_uid.values if (len(AnyC_df) > 0 and 'neuron_uid' in AnyC_df.columns) else np.array([], dtype=object)
+            AnyC_scatter_props = [{'alpha': 0.35, 'edgecolors': 'gray', 'linewidths': 0.5, 'marker': a_marker} for a_color, a_marker in zip(AnyC_df['color'], AnyC_df['marker'])] if len(AnyC_df) > 0 else []
+
+            if len(AnyC_df) > 0:
+                Fig2_Laps_AnyC_FR: list[SingleBarResult] = [SingleBarResult(v.mean(), v.std(), v, AnyC_aclus, AnyC_aclus, AnyC_scatter_props, AnyC_scatter_props) for v in (AnyC_df[Laps_delta_minus_col_name].values, AnyC_df[Laps_delta_plus_col_name].values)]
+                Fig2_Replay_AnyC_FR: list[SingleBarResult] = [SingleBarResult(v.mean(), v.std(), v, AnyC_aclus, AnyC_aclus, AnyC_scatter_props, AnyC_scatter_props) for v in (AnyC_df[PBE_delta_minus_col_name].values, AnyC_df[PBE_delta_plus_col_name].values)]
+            else:
+                empty_vals = np.array([], dtype=float)
+                Fig2_Laps_AnyC_FR = [SingleBarResult(None, None, empty_vals, AnyC_aclus, AnyC_aclus, None, None) for _ in range(2)]
+                Fig2_Replay_AnyC_FR = [SingleBarResult(None, None, empty_vals, AnyC_aclus, AnyC_aclus, None, None) for _ in range(2)]
+
+            _shell_obj.AnyC_aclus = AnyC_aclus
+            _shell_obj.Fig2_Laps_AnyC_FR = Fig2_Laps_AnyC_FR
+            _shell_obj.Fig2_Replay_AnyC_FR = Fig2_Replay_AnyC_FR
 
         return _shell_obj, visualization_df
 
@@ -949,7 +995,7 @@ class AcrossSessionsResults:
             raise
 
 
-        _neuron_replay_stats_df = deepcopy(jonathan_firing_rate_analysis_result.neuron_replay_stats_df)
+        _neuron_replay_stats_df = deepcopy(jonathan_firing_rate_analysis_result.neuron_replay_stats_df) ## this is okay because both of the above modify the `jonathan_firing_rate_analysis_result.neuron_replay_stats_df`
         _neuron_replay_stats_df = HDF_Converter.prepare_neuron_indexed_dataframe_for_hdf(_neuron_replay_stats_df, active_context=deepcopy(session_context), aclu_column_name=None)        
         
         # jonathan_firing_rate_analysis_result.to_hdf(file_path=file_path, key=f'{a_global_computations_group_key}/jonathan_fr_analysis', active_context=session_context)
@@ -1070,12 +1116,12 @@ class AcrossSessionsResults:
         
 
         ## Combine all unique columns from the three loaded dataframes: [neuron_identities_table, long_short_fr_indicies_analysis_table, neuron_replay_stats_table], into a merged df `all_neuron_stats_table`
-        _neuron_replay_stats_df: pd.DataFrame = deepcopy(unique_neuron_identities_df)
+        all_neuron_stats_table: pd.DataFrame = deepcopy(unique_neuron_identities_df)
         ## All dataframes have the same number of rows and are uniquely indexed by their 'neuron_uid' column. Add the additional columns from `long_short_fr_indicies_analysis_table` to `all_neuron_stats_table`
 
         ## OUTPUTS: _neuron_replay_stats_df
         ## merge in `_neuron_replay_stats_df`'s columns
-        _neuron_replay_stats_df = pd.merge(_neuron_replay_stats_df, _neuron_replay_stats_df[['neuron_uid'] + [col for col in _neuron_replay_stats_df.columns if col not in _neuron_replay_stats_df.columns and col != 'neuron_uid']], on='neuron_uid')
+        _neuron_replay_stats_df = pd.merge(all_neuron_stats_table, _neuron_replay_stats_df[['neuron_uid'] + [col for col in _neuron_replay_stats_df.columns if col not in all_neuron_stats_table.columns and col != 'neuron_uid']], on='neuron_uid')
         ## merge in `long_short_fr_indicies_analysis_results_h5_df`'s columns
         _neuron_replay_stats_df = pd.merge(_neuron_replay_stats_df, long_short_fr_indicies_analysis_results_h5_df[['neuron_uid'] + [col for col in long_short_fr_indicies_analysis_results_h5_df.columns if col not in _neuron_replay_stats_df.columns and col != 'neuron_uid']], on='neuron_uid')
         ## merge in `rate_remapping_df`'s columns
@@ -1464,12 +1510,12 @@ def save_filelist_to_text_file(output_paths, filelist_path: Path):
     return _out_string, filelist_path
 
 
-def build_output_filelists(filelist_save_parent_path: Path, included_session_basedirs: List[Path], BATCH_DATE_TO_USE:str, source_computer_name:str='GreatLakes', dest_computer_name:str='LabWorkstation'):
+def build_output_filelists(filelist_save_parent_path: Path, included_session_basedirs: List[Path], BATCH_DATE_TO_USE:str, source_computer_name:str='GreatLakes', dest_computer_name:str='LabWorkstation', custom_suffix: str=''):
     """
     Usage:
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import build_output_filelists
 
-        output_filelist_transfer_dict = build_output_filelists(filelist_save_parent_path=global_data_root_parent_path, included_session_basedirs=included_session_basedirs, BATCH_DATE_TO_USE=BATCH_DATE_TO_USE, dest_computer_name='LabWorkstation')
+        output_filelist_transfer_dict = build_output_filelists(filelist_save_parent_path=global_data_root_parent_path, included_session_basedirs=included_session_basedirs, BATCH_DATE_TO_USE=BATCH_DATE_TO_USE, dest_computer_name='LabWorkstation', custom_suffix='_withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0')
 
     """
     _dest_computers_dict = {'Apogee':Path(r'/~/W/Data/'), 'LabWorkstation':Path(r'/media/MAX/cloud/turbo/Data'), 'GreatLakes':Path(r'/nfs/turbo/umms-kdiba/Data')}
@@ -1477,7 +1523,7 @@ def build_output_filelists(filelist_save_parent_path: Path, included_session_bas
     output_filelist_transfer_dict = {}
 
     included_h5_paths = [a_dir.joinpath('output','pipeline_results.h5').resolve() for a_dir in included_session_basedirs]
-    included_pkl_output_paths = [a_dir.joinpath('loadedSessPickle.pkl').resolve() for a_dir in included_session_basedirs]
+    included_pkl_output_paths = [a_dir.joinpath(f'loadedSessPickle{custom_suffix}.pkl').resolve() for a_dir in included_session_basedirs]
     included_global_computation_pkl_paths = [a_dir.joinpath('output','global_computation_results.pkl').resolve() for a_dir in included_session_basedirs]
     # included_global_computation_h5_paths = [a_dir.joinpath('output','global_computations.h5').resolve() for a_dir in included_session_basedirs]
 
@@ -1552,7 +1598,7 @@ def copy_session_folder_files_to_target_dir(good_session_concrete_folders, targe
         from pyphoplacecellanalysis.General.Batch.runBatch import get_file_path_if_file_exists
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import copy_session_folder_files_to_target_dir
 
-        custom_file_types_dict = {'recomputed_inst_fr_comps': (lambda a_session_folder: get_file_path_if_file_exists(a_session_folder.output_folder.joinpath(f'{RESULT_DATE_TO_USE}_recomputed_inst_fr_comps_0.0005.h5').resolve())),
+        custom_file_types_dict = {'recomputed_inst_fr_comps': (lambda a_session_folder: get_file_path_if_file_exists(a_session_folder.output_folder.joinpath(f'{RESULT_DATE_TO_USE}_withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0-tbin_25ms_recomputed_inst_fr_comps_0.0005.h5').resolve())),
                                 #   'PHONEW.evt': (lambda a_session_folder: get_file_path_if_file_exists(a_session_folder.output_folder.joinpath(f'{a_session_folder.context.session_name}.PHONEW.evt').resolve())),
                                 }
 
@@ -1756,23 +1802,46 @@ def copy_batch_output_figures_to_common_figures_dir(generate_figures_script_path
 
 
 @function_attributes(short_name=None, tags=['inst_fr', 'across_session'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-09-12 09:48', related_items=[])
-def copy_session_inst_fr_data_to_across_session_pkl(RESULT_DATE_TO_USE, collected_outputs_path, instantaneous_time_bin_size_seconds_list:List[float], debug_print = False):
+def copy_session_inst_fr_data_to_across_session_pkl(RESULT_DATE_TO_USE, collected_outputs_path, instantaneous_time_bin_size_seconds_list: List[float], global_data_root_parent_path: Optional[Path] = None, debug_print=False, dry_run: bool = False, full_custom_suffix: Optional[str] = None, nested_result_date_staging: bool = True):
     """ Called on the batch processing computer (GreatLakes for example) in `ProcessBatchOutputs_*.ipynb` to collect batch-processing results from individual session folders and save `/collected_outputs/across_session_result_long_short_recomputed_inst_firing_rate_{BATCH_DATE_TO_USE}.pkl`
     
     File Outputs: `/collected_outputs/across_session_result_long_short_recomputed_inst_firing_rate_{BATCH_DATE_TO_USE}.pkl`
+
+    Prefers suffixed session files when `full_custom_suffix` is provided:
+        `{RESULT_DATE_TO_USE}{full_custom_suffix}_recomputed_inst_fr_comps_{time_bin_size}.pkl`
+    Falls back to legacy unsuffixed names when the suffixed path is missing.
+
+    nested_result_date_staging (bool): controls per-session copy staging under ``collected_outputs_path``.
+        True (default / legacy notebook): ``{collected_outputs_path}/{RESULT_DATE_TO_USE}/recomputed_inst_fr_comps/``
+            — use when ``collected_outputs_path`` is the collected_outputs root.
+        False: ``{collected_outputs_path}/recomputed_inst_fr_comps/``
+            — use when ``collected_outputs_path`` is already a batch-dated folder (e.g. ``.../2026-11-02_GL``).
+    Merged across-session pickles are always written directly under ``collected_outputs_path``.
     
     """
     from pyphoplacecellanalysis.General.Batch.runBatch import get_file_path_if_file_exists
     from neuropy.core.user_annotations import UserAnnotationsManager
     from pyphoplacecellanalysis.General.Batch.runBatch import ConcreteSessionFolder
     from pyphoplacecellanalysis.General.Pipeline.Stages.Loading import loadData
+    from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.LongShortTrackComputations import InstantaneousSpikeRateGroupsComputation
 
-    def _subfn_combine_across_session_inst_firing_rate_pkl(good_session_concrete_folders, collected_outputs_path, BATCH_DATE_TO_USE, custom_file_types_dict=None):
+    def _resolve_recomputed_inst_fr_comps_pkl(a_session_folder, date_str: str, time_bin_size: float, custom_suffix: Optional[str] = None):
+        """ Try suffixed filename first (when provided), then legacy unsuffixed name. """
+        output_folder = a_session_folder.output_folder
+        if custom_suffix is not None and len(str(custom_suffix).strip()) > 0:
+            suffixed_name: str = InstantaneousSpikeRateGroupsComputation.build_recomputed_inst_fr_comps_filename(full_custom_suffix=custom_suffix, instantaneous_time_bin_size_seconds=time_bin_size, extension='.pkl', date_str=date_str)
+            found = get_file_path_if_file_exists(output_folder.joinpath(suffixed_name).resolve())
+            if found is not None:
+                return found
+        legacy_name: str = f'{date_str}_recomputed_inst_fr_comps_{time_bin_size}.pkl'
+        return get_file_path_if_file_exists(output_folder.joinpath(legacy_name).resolve())
+
+    def _subfn_combine_across_session_inst_firing_rate_pkl(good_session_concrete_folders, collected_outputs_path, BATCH_DATE_TO_USE, custom_file_types_dict=None, dry_run: bool = False):
         """ 
         Creates `across_session_result_long_short_recomputed_inst_firing_rate_{BATCH_DATE_TO_USE}_{time_bin_size_str}.pkl`
         """
         if custom_file_types_dict is None:
-            custom_file_types_dict = {'recomputed_inst_fr_comps': (lambda a_session_folder: get_file_path_if_file_exists(a_session_folder.output_folder.joinpath(f'{BATCH_DATE_TO_USE}_recomputed_inst_fr_comps_{time_bin_size}.pkl').resolve()))}
+            custom_file_types_dict = {f'recomputed_inst_fr_comps_{time_bin_size}': (lambda a_session_folder, _tbin=time_bin_size: _resolve_recomputed_inst_fr_comps_pkl(a_session_folder, BATCH_DATE_TO_USE, _tbin, full_custom_suffix)) for time_bin_size in instantaneous_time_bin_size_seconds_list}
             
         ## build the `across_sessions_recomputed_instantaneous_fr_dict` by loading the individual results from the session folders
         across_sessions_recomputed_instantaneous_fr_dict_dict = {}
@@ -1790,11 +1859,14 @@ def copy_session_inst_fr_data_to_across_session_pkl(RESULT_DATE_TO_USE, collecte
                     assert curr_pkl.exists()
                     print(a_session_folder)
                     print(curr_pkl)
+                    if dry_run:
+                        across_sessions_recomputed_instantaneous_fr_dict[a_session_folder.context] = None
+                        continue
                     try:
                         across_sessions_recomputed_instantaneous_fr_dict[a_session_folder.context] = loadData(curr_pkl) # InstantaneousSpikeRateGroupsComputation
                     except BaseException as err:
                         print(f'encountered err: {err} when trying to unpickle. Skipping.')
-            # end for a_session_folder
+            ## END for a_session_folder in good_session_concrete_folders...
             # OUTPUT:  across_sessions_recomputed_instantaneous_fr_dict
             num_sessions = len(across_sessions_recomputed_instantaneous_fr_dict)
             print(f'num_sessions: {num_sessions}')
@@ -1803,8 +1875,11 @@ def copy_session_inst_fr_data_to_across_session_pkl(RESULT_DATE_TO_USE, collecte
 
             ## Save the instantaneous firing rate results dict: (# Dict[IdentifyingContext] = InstantaneousSpikeRateGroupsComputation)
             across_session_result_long_short_recomputed_inst_firing_rate_filename: str = f'across_session_result_long_short_recomputed_inst_firing_rate_{BATCH_DATE_TO_USE}_{time_bin_size_str}.pkl'
-            AcrossSessionsResults.save_across_sessions_data(across_sessions_instantaneous_fr_dict=across_sessions_recomputed_instantaneous_fr_dict, global_data_root_parent_path=collected_outputs_path.resolve(),
-                                                            inst_fr_output_filename=across_session_result_long_short_recomputed_inst_firing_rate_filename)
+            if dry_run:
+                print(f'DRY-RUN: would save across_sessions inst-FR pickle to {collected_outputs_path.resolve().joinpath(across_session_result_long_short_recomputed_inst_firing_rate_filename)} ({num_sessions} session(s))')
+            else:
+                AcrossSessionsResults.save_across_sessions_data(across_sessions_instantaneous_fr_dict=across_sessions_recomputed_instantaneous_fr_dict, global_data_root_parent_path=collected_outputs_path.resolve(),
+                                                                inst_fr_output_filename=across_session_result_long_short_recomputed_inst_firing_rate_filename)
 
             ## Add to the dict dict
             across_sessions_recomputed_instantaneous_fr_dict_dict[time_bin_size] = across_sessions_recomputed_instantaneous_fr_dict
@@ -1815,12 +1890,17 @@ def copy_session_inst_fr_data_to_across_session_pkl(RESULT_DATE_TO_USE, collecte
     # BEGIN FUNCTION BODY ________________________________________________________________________________________________ #
     ## INPUTS: RESULT_DATE_TO_USE, collected_outputs_path
     # instantaneous_time_bin_size_seconds_list:List[float]=[0.0005, 0.0009, 0.0015, 0.0025, 0.025]
-    custom_file_types_dict = {f'recomputed_inst_fr_comps_{time_bin_size}': (lambda a_session_folder: get_file_path_if_file_exists(a_session_folder.output_folder.joinpath(f'{RESULT_DATE_TO_USE}_recomputed_inst_fr_comps_{time_bin_size}.pkl').resolve())) for time_bin_size in instantaneous_time_bin_size_seconds_list}
+    custom_file_types_dict = {f'recomputed_inst_fr_comps_{time_bin_size}': (lambda a_session_folder, _tbin=time_bin_size: _resolve_recomputed_inst_fr_comps_pkl(a_session_folder, RESULT_DATE_TO_USE, _tbin, full_custom_suffix)) for time_bin_size in instantaneous_time_bin_size_seconds_list}
     print(f'custom_file_types_dict: {custom_file_types_dict}')
     
-    known_global_data_root_parent_paths = [Path(r'/nfs/turbo/umms-kdiba/Data'), Path(r'W:\Data'), Path(r'/home/halechr/cloud/turbo/Data'), Path(r'/media/halechr/MAX/Data'), Path(r'/Volumes/MoverNew/data')] # , Path(r'/home/halechr/FastData'), Path(r'/home/halechr/turbo/Data'), Path(r'W:\Data'), Path(r'/home/halechr/cloud/turbo/Data')
-    global_data_root_parent_path = find_first_extant_path(known_global_data_root_parent_paths)
-    assert global_data_root_parent_path.exists(), f"global_data_root_parent_path: {global_data_root_parent_path} does not exist! Is the right computer's config commented out above?"
+    if global_data_root_parent_path is not None:
+        global_data_root_parent_path = Path(global_data_root_parent_path) # .resolve()
+        if not global_data_root_parent_path.exists():
+            raise FileNotFoundError(f'user-provided `global_data_root_parent_path` does not exist: {global_data_root_parent_path}')
+    else:
+        known_global_data_root_parent_paths = [Path(r'/nfs/turbo/umms-kdiba/Data'), Path(r'W:\Data'), Path(r'/home/halechr/cloud/turbo/Data'), Path(r'/media/halechr/MAX/Data'), Path(r'/Volumes/MoverNew/data')] # , Path(r'/home/halechr/FastData'), Path(r'/home/halechr/turbo/Data'), Path(r'W:\Data'), Path(r'/home/halechr/cloud/turbo/Data')
+        global_data_root_parent_path = find_first_extant_path(known_global_data_root_parent_paths)
+        assert global_data_root_parent_path.exists(), f"auto-discovered global_data_root_parent_path: {global_data_root_parent_path} does not exist! Is the right computer's config commented out above?"
     # Hardcoded included_session_contexts:
     included_session_contexts = UserAnnotationsManager.get_hardcoded_good_sessions()
     good_session_concrete_folders = ConcreteSessionFolder.build_concrete_session_folders(global_data_root_parent_path, included_session_contexts)
@@ -1828,11 +1908,19 @@ def copy_session_inst_fr_data_to_across_session_pkl(RESULT_DATE_TO_USE, collecte
     # Output Paths:
     target_dir: Path = collected_outputs_path
     custom_file_type_name: str = 'recomputed_inst_fr_comps'
-    out_parent_path = AcrossSessionTables.make_all_combined_output_directory(override_output_parent_path=target_dir, output_path_suffix=f'{RESULT_DATE_TO_USE}/{custom_file_type_name}')
+    if nested_result_date_staging:
+        staging_output_path_suffix: str = f'{RESULT_DATE_TO_USE}/{custom_file_type_name}'
+    else:
+        staging_output_path_suffix = custom_file_type_name
+    if dry_run:
+        out_parent_path = target_dir.joinpath(staging_output_path_suffix).resolve()
+        print(f'DRY-RUN: out_parent_path (not created): {out_parent_path}')
+    else:
+        out_parent_path = AcrossSessionTables.make_all_combined_output_directory(override_output_parent_path=target_dir, output_path_suffix=staging_output_path_suffix)
 
-    moved_files_dict_files, (filelist_path, filedict_out_path) = copy_session_folder_files_to_target_dir(good_session_concrete_folders, target_dir=out_parent_path, RESULT_DATE_TO_USE=RESULT_DATE_TO_USE, custom_file_types_dict=custom_file_types_dict, dry_run=False)
+    moved_files_dict_files, (filelist_path, filedict_out_path) = copy_session_folder_files_to_target_dir(good_session_concrete_folders, target_dir=out_parent_path, RESULT_DATE_TO_USE=RESULT_DATE_TO_USE, custom_file_types_dict=custom_file_types_dict, dry_run=dry_run, debug_print=debug_print)
 
-    across_sessions_recomputed_instantaneous_fr_dict = _subfn_combine_across_session_inst_firing_rate_pkl(good_session_concrete_folders=good_session_concrete_folders, collected_outputs_path=collected_outputs_path, BATCH_DATE_TO_USE=RESULT_DATE_TO_USE, custom_file_types_dict=custom_file_types_dict)
+    across_sessions_recomputed_instantaneous_fr_dict = _subfn_combine_across_session_inst_firing_rate_pkl(good_session_concrete_folders=good_session_concrete_folders, collected_outputs_path=collected_outputs_path, BATCH_DATE_TO_USE=RESULT_DATE_TO_USE, custom_file_types_dict=custom_file_types_dict, dry_run=dry_run)
 
     return across_sessions_recomputed_instantaneous_fr_dict, moved_files_dict_files, (filelist_path, filedict_out_path)
 
@@ -2283,6 +2371,11 @@ def parse_filename(path: Union[Path, str], should_print_unparsable_filenames: bo
         date_day_time_missing_custom_replay_name = "2024-11-27_1220PM-kdiba_gor01_one_2006-6-12_15-55-31-(laps_simple_pf_pearson_merged_df)_tbin-0.25",
         date_day_time_variant_suffix_name = "2024-11-27_1220PM_GL-kdiba_gor01_one_2006-6-12_15-55-31__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0-(ripple_all_scores_merged_df)_tbin-0.025",
         date_day_time_variant_suffix_missing_tbin_name = "2024-11-27_1220PM_GL-kdiba_gor01_one_2006-6-12_15-55-31__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0-(ripple_all_scores_merged_df)",
+        track_body_variant_name = "2026-08-27_0500PM-kdiba_gor01_one_2006-6-12_15-55-31__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-variant_trackBodyPeakOnly-(ripple_all_scores_merged_df)_tbin-0.075",
+        track_body_variant_perfmnc_session_name = "2026-08-28_0830PM-kdiba_gor01_one_2006-6-08_14-26-15__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-variant_trackBodyPeakOnly-(perfmnc_session)_tbin-0.075",
+        tbin_ms_csv_name = "2026-10-21_1200PM-kdiba_gor01_one_2006-6-12_15-55-31__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-(ripple_all_scores_merged_df)_tbin_25ms",
+        tbin_ms_dash_csv_name = "2026-10-21_1200PM-kdiba_gor01_one_2006-6-12_15-55-31__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-(ripple_all_scores_merged_df)-tbin_25ms",
+        tbin_ms_global_pkl_style_name = "2026-10-21_1200PM-kdiba_gor01_one_2006-6-12_15-55-31__withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-(global_computation_results)-tbin_25ms",
         )
 
         expected_parse_results_dict = dict(
@@ -2290,7 +2383,12 @@ def parse_filename(path: Union[Path, str], should_print_unparsable_filenames: bo
             date_day_only_with_suffix_name = (datetime(2024, 11, 27, 0, 0), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0', 'ripple_all_scores_merged_df', '0.025'),
             date_day_time_missing_custom_replay_name = (datetime(2024, 11, 27, 12, 20), 'kdiba_gor01_one_2006-6-12_15-55-31', None, 'laps_simple_pf_pearson_merged_df', '0.25'),
             date_day_time_variant_suffix_name = (datetime(2024, 11, 27, 12, 20), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0', 'ripple_all_scores_merged_df', '0.025'),
-            date_day_time_variant_suffix_missing_tbin_name = (datetime(2024, 11, 27, 12, 20), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0', 'ripple_all_scores_merged_df', None)
+            date_day_time_variant_suffix_missing_tbin_name = (datetime(2024, 11, 27, 12, 20), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 9]-frateThresh_5.0', 'ripple_all_scores_merged_df', None),
+            track_body_variant_name = (datetime(2026, 8, 27, 17, 0), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-variant_trackBodyPeakOnly', 'ripple_all_scores_merged_df', '0.075'),
+            track_body_variant_perfmnc_session_name = (datetime(2026, 8, 28, 20, 30), 'kdiba_gor01_one_2006-6-08_14-26-15', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-variant_trackBodyPeakOnly', 'perfmnc_session', '0.075'),
+            tbin_ms_csv_name = (datetime(2026, 10, 21, 12, 0), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0', 'ripple_all_scores_merged_df', '25ms'),
+            tbin_ms_dash_csv_name = (datetime(2026, 10, 21, 12, 0), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0', 'ripple_all_scores_merged_df', '25ms'),
+            tbin_ms_global_pkl_style_name = (datetime(2026, 10, 21, 12, 0), 'kdiba_gor01_one_2006-6-12_15-55-31', 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0', 'global_computation_results', '25ms')
         )
 
         ## perform the actual parsing:
@@ -2338,6 +2436,228 @@ def parse_filename(path: Union[Path, str], should_print_unparsable_filenames: bo
             export_file_type = export_file_type[1:-1]
 
     return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+
+## Bapun collected_outputs underscore naming (do NOT force through KDIBA `-(file_type)` parse_filename):
+## `{BATCH_DATE_TO_USE}-{session_stem}_bapun_train_test_decoder_error.csv` etc.
+BAPUN_COLLECTED_OUTPUT_FILE_TYPES: Tuple[str, ...] = (
+    'bapun_train_test_decoder_error_agg',
+    'bapun_train_test_decoder_error',
+    'bapun_context_decoder_summary_agg',
+    'bapun_context_decoder_laps',
+)
+
+
+@function_attributes(short_name=None, tags=['bapun', 'parse', 'collected_outputs'], input_requires=[], output_provides=[], uses=[], used_by=['find_bapun_collected_output_csv_files', 'load_bapun_across_sessions_exported_files'], creation_date='2026-11-27 17:00', related_items=['parse_filename'])
+def parse_bapun_collected_output_filename(path: Union[Path, str], should_print_unparsable_filenames: bool = False) -> Tuple[Optional[datetime], Optional[str], Optional[str]]:
+    """Parse Bapun underscore CSV exports that KDIBA ``parse_filename`` rejects.
+
+    Expected stem: ``{BATCH_DATE_TO_USE}-{session_stem}_{file_type}`` where ``file_type`` is one of
+    ``BAPUN_COLLECTED_OUTPUT_FILE_TYPES`` (e.g. ``2026-11-27_Bapun_GL-RatNDay4OpenField_bapun_train_test_decoder_error``).
+
+    Returns:
+        (export_datetime, session_stem, file_type) or (None, None, None) if unparsable.
+    """
+    if isinstance(path, str):
+        filename_stem: str = Path(path).stem
+    else:
+        filename_stem = Path(path).stem
+
+    matched_file_type: Optional[str] = None
+    remainder: Optional[str] = None
+    for file_type in sorted(BAPUN_COLLECTED_OUTPUT_FILE_TYPES, key=len, reverse=True):
+        suffix: str = f'_{file_type}'
+        if filename_stem.endswith(suffix):
+            matched_file_type = file_type
+            remainder = filename_stem[:-len(suffix)]
+            break
+    ## END for file_type in sorted(BAPUN_COLLECTED_OUTPUT_FILE_TYPES, key=len, reverse=True)...
+
+    if (matched_file_type is None) or (remainder is None) or (len(remainder) == 0):
+        if should_print_unparsable_filenames:
+            print(f'ERR: parse_bapun_collected_output_filename could not match file_type for "{filename_stem}"')
+        return None, None, None
+
+    # `{YYYY-MM-DD[_tag...]}-{session_stem}` — batch tag may include `_Bapun_GL`
+    date_session_match = re.match(r'^(?P<date_tag>\d{4}-\d{2}-\d{2}(?:_[A-Za-z0-9]+)*)-(?P<session_stem>.+)$', remainder)
+    if date_session_match is None:
+        if should_print_unparsable_filenames:
+            print(f'ERR: parse_bapun_collected_output_filename could not split date/session for "{remainder}"')
+        return None, None, None
+
+    date_tag: str = date_session_match.group('date_tag')
+    session_stem: str = date_session_match.group('session_stem')
+    export_datetime: Optional[datetime] = None
+    # Prefer datetime with optional AM/PM time token: YYYY-MM-DD_0420PM[_Bapun_GL]
+    time_match = re.match(r'^(\d{4}-\d{2}-\d{2}_\d{3,4}(?:AM|PM))', date_tag)
+    if time_match is not None:
+        try:
+            export_datetime = datetime.strptime(time_match.group(1), '%Y-%m-%d_%I%M%p')
+        except ValueError:
+            export_datetime = None
+    if export_datetime is None:
+        try:
+            export_datetime = datetime.strptime(date_tag[:10], '%Y-%m-%d')
+        except ValueError:
+            if should_print_unparsable_filenames:
+                print(f'ERR: parse_bapun_collected_output_filename could not parse datetime from "{date_tag}"')
+            return None, None, None
+
+    return export_datetime, session_stem, matched_file_type
+
+
+def _infer_bapun_experiment_type_from_session_stem(session_stem: str) -> str:
+    stem_lower: str = str(session_stem).lower()
+    if 'twonovel' in stem_lower:
+        return 'TwoNovel'
+    if 'openfield' in stem_lower:
+        return 'OpenField'
+    return 'Unknown'
+
+
+def _infer_bapun_animal_and_session_name(session_stem: str) -> Tuple[Optional[str], Optional[str]]:
+    """Best-effort split of XML/pipeline session stem into (animal, session_name)."""
+    animal_match = re.match(r'^(Rat[A-Za-z0-9]+)[-_]?(.*)$', str(session_stem))
+    if animal_match is None:
+        return None, str(session_stem)
+    animal: str = animal_match.group(1)
+    rest: str = animal_match.group(2).strip('-_')
+    if len(rest) == 0:
+        return animal, None
+    return animal, rest
+
+
+@function_attributes(short_name=None, tags=['bapun', 'collected_outputs', 'csv'], input_requires=[], output_provides=[], uses=['parse_bapun_collected_output_filename'], used_by=['load_bapun_across_sessions_exported_files'], creation_date='2026-11-27 17:00', related_items=[])
+def find_bapun_collected_output_csv_files(collected_outputs_directory: Path, cuttoff_date: Optional[datetime] = None, debug_print: bool = False) -> pd.DataFrame:
+    """Glob Bapun underscore CSVs under ``collected_outputs_directory`` and keep most-recent per ``(session_stem, file_type)``.
+
+    Returns a DataFrame with columns:
+    ``export_datetime, session_stem, file_type, path, animal, session_name, experiment_type``.
+    """
+    collected_outputs_directory = Path(collected_outputs_directory).resolve()
+    assert collected_outputs_directory.exists(), f"collected_outputs_directory: {collected_outputs_directory} does not exist!"
+
+    glob_patterns: List[str] = [
+        '*_bapun_train_test_decoder_error*.csv',
+        '*_bapun_context_decoder_*.csv',
+    ]
+    candidate_paths: List[Path] = []
+    for pattern in glob_patterns:
+        candidate_paths.extend(list(collected_outputs_directory.glob(pattern)))
+    ## END for pattern in glob_patterns...
+    # de-dupe while preserving order
+    seen_paths = set()
+    unique_paths: List[Path] = []
+    for a_path in candidate_paths:
+        resolved = a_path.resolve()
+        if resolved not in seen_paths:
+            seen_paths.add(resolved)
+            unique_paths.append(resolved)
+    ## END for a_path in candidate_paths...
+
+    rows: List[Dict[str, Any]] = []
+    for a_path in unique_paths:
+        export_datetime, session_stem, file_type = parse_bapun_collected_output_filename(a_path, should_print_unparsable_filenames=debug_print)
+        if (export_datetime is None) or (session_stem is None) or (file_type is None):
+            continue
+        if (cuttoff_date is not None) and (export_datetime < cuttoff_date):
+            continue
+        animal, session_name = _infer_bapun_animal_and_session_name(session_stem)
+        rows.append(dict(
+            export_datetime=export_datetime,
+            session_stem=session_stem,
+            file_type=file_type,
+            path=a_path,
+            animal=animal,
+            session_name=session_name,
+            experiment_type=_infer_bapun_experiment_type_from_session_stem(session_stem if session_name is None else session_name),
+        ))
+    ## END for a_path in unique_paths...
+
+    parsed_df: pd.DataFrame = pd.DataFrame(rows)
+    if len(parsed_df) == 0:
+        return pd.DataFrame(columns=['export_datetime', 'session_stem', 'file_type', 'path', 'animal', 'session_name', 'experiment_type'])
+
+    parsed_df = parsed_df.sort_values(['export_datetime', 'session_stem', 'file_type'], ascending=[False, True, True]).reset_index(drop=True)
+    most_recent_df: pd.DataFrame = parsed_df.drop_duplicates(subset=['session_stem', 'file_type'], keep='first').reset_index(drop=True)
+    if debug_print:
+        print(f'find_bapun_collected_output_csv_files: {len(unique_paths)} candidates -> {len(parsed_df)} parsed -> {len(most_recent_df)} most-recent')
+    return most_recent_df
+
+
+@function_attributes(short_name=None, tags=['MAIN', 'bapun', 'across_sessions', 'collected_outputs'], input_requires=[], output_provides=[], uses=['find_bapun_collected_output_csv_files'], used_by=[], creation_date='2026-11-27 17:00', related_items=['load_across_sessions_exported_files'])
+def load_bapun_across_sessions_exported_files(collected_outputs_directory: Optional[Path] = None, cuttoff_date: Optional[datetime] = None, debug_print: bool = False) -> Tuple[Dict[str, pd.DataFrame], pd.DataFrame]:
+    """Load Bapun batch CSVs from ``collected_outputs`` using underscore filename conventions (no KDIBA rename).
+
+    Returns:
+        (dfs_dict, most_recent_parsed_files_df) where ``dfs_dict`` keys are:
+        ``bapun_train_test_decoder_error_df``, ``bapun_train_test_decoder_error_agg_df``,
+        ``bapun_context_decoder_laps_df``, ``bapun_context_decoder_summary_agg_df``.
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import load_bapun_across_sessions_exported_files
+        dfs_dict, most_recent_parsed_files_df = load_bapun_across_sessions_exported_files(collected_outputs_directory=collected_outputs_directory, cuttoff_date=cuttoff_date, debug_print=True)
+    """
+    from pyphocorehelpers.Filesystem.path_helpers import find_first_extant_path
+
+    if collected_outputs_directory is None:
+        known_collected_outputs_paths = [Path(v).resolve() for v in [
+            '/Users/pho/data/collected_outputs',
+            '/Volumes/SwapSSD/Data/collected_outputs',
+            r"K:/scratch/collected_outputs",
+            '/Users/pho/Dropbox (University of Michigan)/MED-DibaLabDropbox/Data/Pho/Outputs/output/collected_outputs',
+            r'C:/Users/pho/repos/Spike3DWorkEnv/Spike3D/output/collected_outputs',
+            '/home/halechr/cloud/turbo/Data/Output/collected_outputs',
+            '/home/halechr/cloud/turbo/Pho/Output/collected_outputs',
+            '/home/halechr/FastData/collected_outputs/',
+        ]]
+        collected_outputs_directory = find_first_extant_path(known_collected_outputs_paths)
+
+    collected_outputs_directory = Path(collected_outputs_directory).resolve()
+    assert collected_outputs_directory.exists(), f"collected_outputs_directory: {collected_outputs_directory} does not exist!"
+    if debug_print:
+        print(f'load_bapun_across_sessions_exported_files: collected_outputs_directory={collected_outputs_directory}')
+
+    most_recent_parsed_files_df: pd.DataFrame = find_bapun_collected_output_csv_files(collected_outputs_directory=collected_outputs_directory, cuttoff_date=cuttoff_date, debug_print=debug_print)
+
+    file_type_to_df_key: Dict[str, str] = {
+        'bapun_train_test_decoder_error': 'bapun_train_test_decoder_error_df',
+        'bapun_train_test_decoder_error_agg': 'bapun_train_test_decoder_error_agg_df',
+        'bapun_context_decoder_laps': 'bapun_context_decoder_laps_df',
+        'bapun_context_decoder_summary_agg': 'bapun_context_decoder_summary_agg_df',
+    }
+    loaded_parts: Dict[str, List[pd.DataFrame]] = {v: [] for v in file_type_to_df_key.values()}
+
+    annotation_cols: List[str] = ['session_stem', 'animal', 'session_name', 'experiment_type', 'export_datetime', 'file_type', 'path']
+    for _, row in most_recent_parsed_files_df.iterrows():
+        file_type: str = row['file_type']
+        df_key: str = file_type_to_df_key[file_type]
+        csv_path: Path = Path(row['path'])
+        try:
+            a_df: pd.DataFrame = pd.read_csv(csv_path)
+        except Exception as e:
+            print(f'WARN: failed to read Bapun CSV "{csv_path}": {e}')
+            continue
+        for col_name in annotation_cols:
+            a_df[col_name] = row[col_name]
+        ## END for col_name in annotation_cols...
+        loaded_parts[df_key].append(a_df)
+    ## END for _, row in most_recent_parsed_files_df.iterrows()...
+
+    dfs_dict: Dict[str, pd.DataFrame] = {}
+    for df_key, parts in loaded_parts.items():
+        if len(parts) == 0:
+            dfs_dict[df_key] = pd.DataFrame()
+        else:
+            dfs_dict[df_key] = pd.concat(parts, ignore_index=True)
+    ## END for df_key, parts in loaded_parts.items()...
+
+    if debug_print:
+        for df_key, a_df in dfs_dict.items():
+            print(f'  {df_key}: {len(a_df)} rows')
+        ## END for df_key, a_df in dfs_dict.items()...
+
+    return dfs_dict, most_recent_parsed_files_df
 
 
 top_level_parts_separators = ['-', '__']
@@ -2437,7 +2757,11 @@ def find_most_recent_files(found_session_export_paths: List[Path], cuttoff_date:
 
     # Original behavior: filter out files where parse_filename returns None for the first element
     if not should_fallback_to_filesystem_modification_datetime:
-        parsed_paths = [(*parse_filename(p, **parse_filename_kwargs), p) for p in found_session_export_paths if (parse_filename(p, should_print_unparsable_filenames=False, debug_print=False)[0] is not None)]
+        for p in found_session_export_paths:
+            parsed_info = parse_filename(p, **parse_filename_kwargs)
+            if parsed_info[0] is not None:
+                parsed_paths.append((*parsed_info, p))
+        ## END for p in found_session_export_paths...
     else:
         # Extended behavior with fallback to file modification time
         for p in found_session_export_paths:
@@ -2462,6 +2786,7 @@ def find_most_recent_files(found_session_export_paths: List[Path], cuttoff_date:
                     if debug_print:
                         print(f"WARN (SKIP): Skipping file {p.name} due to error: {e}")
                     continue
+        ## END for p in found_session_export_paths...
 
     # Function that helps sort tuples by handling None values.
     def sort_key(tup):
@@ -2493,32 +2818,26 @@ def find_most_recent_files(found_session_export_paths: List[Path], cuttoff_date:
     # Sort by columns: 'session' (ascending), 'custom_replay_name' (ascending) and 3 other columns
     all_parsed_paths_df = all_parsed_paths_df.sort_values(['session', 'file_type', compare_custom_replay_name_col_name, 'decoding_time_bin_size_str', 'export_datetime']).reset_index(drop=True)
 
-    # get_only_most_recent_session_files _________________________________________________________________________________ #
-    ## This is where we drop all but the most recent:
-    filtered_parsed_paths_df = get_only_most_recent_session_files(parsed_paths_df=deepcopy(all_parsed_paths_df), group_column_names=['session', compare_custom_replay_name_col_name, 'file_type', 'decoding_time_bin_size_str']) ## `filtered_parsed_paths_df` still has it
-
-    # Drop rows with export_datetime less than or equal to cutoff_date
+    # Cutoff first, then most-recent among remaining (so pre-cutoff files never win or compete)
+    cutoff_eligible_parsed_paths_df = all_parsed_paths_df
     if cuttoff_date is not None:
-        filtered_parsed_paths_df = filtered_parsed_paths_df[filtered_parsed_paths_df['export_datetime'] >= cuttoff_date]
+        cutoff_eligible_parsed_paths_df = all_parsed_paths_df[all_parsed_paths_df['export_datetime'] >= cuttoff_date]
 
-    ## filtered_parsed_paths_df is new 2024-07-11 output, NOTE we don't use `filtered_parsed_paths_df` below, instead `parsed_paths`.
+    # get_only_most_recent_session_files _________________________________________________________________________________ #
+    ## This is where we drop all but the most recent among cutoff-eligible rows:
+    filtered_parsed_paths_df = get_only_most_recent_session_files(parsed_paths_df=deepcopy(cutoff_eligible_parsed_paths_df), group_column_names=['session', compare_custom_replay_name_col_name, 'file_type', 'decoding_time_bin_size_str']) ## `filtered_parsed_paths_df` still has it
 
+    ## Build sessions dict from the same cutoff + most-recent set used for loading
     sessions = {}
-    for export_datetime, session_str, custom_replay_name, file_type, decoding_time_bin_size_str, path in parsed_paths:
+    for row in filtered_parsed_paths_df.itertuples(index=False):
+        session_str = row.session
+        file_type = row.file_type
+        export_datetime = row.export_datetime
         if session_str not in sessions:
             sessions[session_str] = {}
-
-        should_add: bool = False
         if (file_type not in sessions[session_str]) or (sessions[session_str][file_type][-1] < export_datetime):
-            if cuttoff_date is not None:
-                if (cuttoff_date <= export_datetime):
-                    should_add = True
-            else:
-                # if there is no cutoff date, add
-                should_add = True
-
-            if should_add:
-                sessions[session_str][file_type] = (path, decoding_time_bin_size_str, export_datetime)
+            sessions[session_str][file_type] = (row.path, row.decoding_time_bin_size_str, export_datetime)
+    ## END for row in filtered_parsed_paths_df.itertuples(index=False)...
 
     return sessions, filtered_parsed_paths_df, all_parsed_paths_df
 
@@ -2957,13 +3276,62 @@ def load_across_sessions_exported_h5_files(cuttoff_date: Optional[datetime] = No
     ## OUTPUTS: (csv_files, csv_sessions), (h5_files, h5_sessions)
 
 
+@function_attributes(short_name=None, tags=['file', 'most-recent', 'non-most-recent', 'cleanup', 'old-files'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-11-10 11:29', related_items=['OldFileArchiver'])
+def is_file_most_recent(all_parsed_df: pd.DataFrame, most_recent_parsed_df: pd.DataFrame, debug_print: bool = False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """ given the all_df list and the most_recent_df list, returns the non-most-recent df 
+
+    Usage:
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import is_file_most_recent
+
+        all_parsed_h5_files_df, non_most_recent_h5_files_df = is_file_most_recent(all_parsed_h5_files_df, most_recent_parsed_df=most_recent_parsed_h5_files_df)
+        all_parsed_csv_files_df, non_most_recent_csv_files_df = is_file_most_recent(all_parsed_csv_files_df, most_recent_parsed_df=most_recent_parsed_csv_files_df)
+
+        ## OUTPUTS: non_most_recent_h5_files_df, non_most_recent_csv_files_df
+        excluded_or_outdated_files_df: pd.DataFrame = pd.concat([non_most_recent_csv_files_df, non_most_recent_h5_files_df])
+        excluded_or_outdated_files_list.extend(non_most_recent_h5_files_df['path'].tolist())
+        excluded_or_outdated_files_list.extend(non_most_recent_csv_files_df['path'].tolist())
+        excluded_or_outdated_files_list
+
+        # all_parsed_h5_files_df, most_recent_parsed_h5_files_df
+        # non_most_recent_h5_files_df
+        # 
+        len(excluded_or_outdated_files_list)
+
+        ## OUTPUTS: excluded_or_outdated_files_df, excluded_or_outdated_files_list
+        excluded_or_outdated_files_df
+
+
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import OldFileArchiver
+
+        # Preview (no moves)
+        archive_folder = OldFileArchiver.archive_old_files(
+            collected_outputs_directory=collected_outputs_directory,
+            excluded_or_outdated_files_list=excluded_or_outdated_files_list,
+            is_dry_run=True,
+            # is_dry_run=False,
+            # archive_start=datetime(2025, 1, 1),
+            archive_end=datetime(2026, 11, 1),
+        )
+
+
+    """
+    # most_recent_df['path'].tolist()
+    is_most_recent_file = all_parsed_df['path'].isin(most_recent_parsed_df['path'])
+    all_parsed_df['is_most_recent'] = is_most_recent_file
+    if debug_print:
+        print(f'len(all_parsed_df): {len(all_parsed_df)}, len(most_recent_parsed_df): {len(most_recent_parsed_df)}, np.sum(~is_most_recent_file): {np.sum(~is_most_recent_file)}')
+    return all_parsed_df, all_parsed_df[~is_most_recent_file]
+
 
 
 @function_attributes(short_name=None, tags=['MAIN', 'across_sessions'], input_requires=[], output_provides=[], uses=['find_csv_files', 'find_HDF5_files', 'find_most_recent_files', '_new_process_csv_files', '_common_cleanup_operations'], used_by=[], creation_date='2024-04-15 08:47', related_items=[])
-def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None, collected_outputs_directory: Optional[Path]=None, debug_print: bool = False):
+def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None, collected_outputs_directory: Optional[Path]=None, debug_print: bool = False, include_h5: bool = False, enabled_fat_time_bin_sizes: Optional[Sequence[float]] = None):
     """ Discovers all exported CSV files in collected_outputs, parses their filenames to determine the most recent one for each session, and builds joined dataframes from these values.
     
     #TODO 2024-10-23 05:12: - [ ] updated to use the modern `_new_process_csv_files`-based approach
+
+    include_h5 (bool): If True, also discover/parse H5 export metadata (contents are still not loaded here). Default False to avoid scanning large H5 directories when only CSVs are needed.
+    enabled_fat_time_bin_sizes (Optional[Sequence[float]]): If set, only FAT CSVs whose filename tbin matches one of these sizes are read/concatenated. None loads every cutoff-eligible FAT tbin. Non-FAT exports are not filtered.
     
     from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import load_across_sessions_exported_files
     final_sessions, sessions_t_delta_tuple, df_results, (most_recent_parsed_csv_files_df, all_parsed_csv_files_df, csv_files, csv_sessions), (most_recent_parsed_h5_files_df, all_parsed_h5_files_df, h5_files, h5_sessions), excluded_or_outdated_files_list = load_across_sessions_exported_files(collected_outputs_directory=collected_outputs_directory, cuttoff_date=cuttoff_date, debug_print=True)
@@ -3014,10 +3382,18 @@ def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None,
 
     ## Find the files:
     csv_files = find_csv_files(collected_outputs_directory)
-    h5_files = find_HDF5_files(collected_outputs_directory)
-
     csv_sessions, most_recent_parsed_csv_files_df, all_parsed_csv_files_df  = find_most_recent_files(found_session_export_paths=csv_files, cuttoff_date=cuttoff_date) # #TODO 2024-09-27 02:01: - [ ] Note `csv_sessions` is unused, replaced by `parsed_csv_files_df`
-    h5_sessions, most_recent_parsed_h5_files_df, all_parsed_h5_files_df = find_most_recent_files(found_session_export_paths=h5_files, cuttoff_date=cuttoff_date)
+
+    if include_h5:
+        h5_files = find_HDF5_files(collected_outputs_directory)
+        h5_sessions, most_recent_parsed_h5_files_df, all_parsed_h5_files_df = find_most_recent_files(found_session_export_paths=h5_files, cuttoff_date=cuttoff_date)
+    else:
+        ## Keep return-tuple shape stable without scanning/parsing H5 paths
+        h5_files = []
+        h5_sessions = {}
+        _empty_parsed_h5_cols = ['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path', '_comparable_custom_replay_name']
+        most_recent_parsed_h5_files_df = pd.DataFrame(columns=_empty_parsed_h5_cols)
+        all_parsed_h5_files_df = pd.DataFrame(columns=_empty_parsed_h5_cols)
 
     ## OUTPUTS: (csv_files, csv_sessions), (h5_files, h5_sessions)
 
@@ -3047,15 +3423,16 @@ def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None,
     # 2024-10-23 - modern `_new_process_csv_files` method ________________________________________________________________ #
     all_session_experiment_experience_csv_path = find_first_extant_path(path_list=[Path("./EXTERNAL/sessions_experiment_datetime_df.csv").resolve(),
                                         Path("../sessions_experiment_datetime_df.csv").resolve(),
-                                        # Path('EXTERNAL/PhoDibaPaper2024Book/data/neptune').resolve(),
+                                        # Path('EXTERNAL/PhoDibaPaper2024Book/data/wandb').resolve(),
                                         # Path('/Users/pho/repo/Pho Secondary Workspace/Spike3DEnv/Spike3DWorkEnv/Spike3D/EXTERNAL/PhoDibaPaper2024Book/data').resolve(),
         ])
         
     Assert.path_exists(all_session_experiment_experience_csv_path)
     ## NEW `parsed_csv_files_df1-based approach 2024-07-11 - 
     ## INPUTS: parsed_csv_files_df
-    dict_results, df_results, excluded_or_outdated_files_list = _new_process_csv_files(parsed_csv_files_df=most_recent_parsed_csv_files_df, t_delta_dict=t_delta_dict, cuttoff_date=cuttoff_date, known_bad_session_strs=known_bad_session_strs, all_session_experiment_experience_csv_path=all_session_experiment_experience_csv_path, debug_print=False) # , known_bad_session_strs=known_bad_session_strs
-    (final_sessions_loaded_laps_dict, final_sessions_loaded_ripple_dict, final_sessions_loaded_laps_time_bin_dict, final_sessions_loaded_ripple_time_bin_dict, final_sessions_loaded_simple_pearson_laps_dict, final_sessions_loaded_simple_pearson_ripple_dict, final_sessions_loaded_laps_wcorr_dict, final_sessions_loaded_ripple_wcorr_dict, final_sessions_loaded_laps_all_scores_dict, final_sessions_loaded_ripple_all_scores_dict, final_sessions_loaded_merged_complete_epoch_stats_df_dict, *final_sessions_loaded_extra_df_dicts_list) = dict_results
+    dict_results, df_results, excluded_or_outdated_files_list = _new_process_csv_files(parsed_csv_files_df=most_recent_parsed_csv_files_df, t_delta_dict=t_delta_dict, cuttoff_date=cuttoff_date, known_bad_session_strs=known_bad_session_strs, all_session_experiment_experience_csv_path=all_session_experiment_experience_csv_path, debug_print=False, enabled_fat_time_bin_sizes=enabled_fat_time_bin_sizes) # , known_bad_session_strs=known_bad_session_strs
+    ## Drop per-session dict copies immediately — only concatenated dfs are needed here
+    del dict_results
     (all_sessions_laps_df, all_sessions_ripple_df, all_sessions_laps_time_bin_df, all_sessions_ripple_time_bin_df, all_sessions_simple_pearson_laps_df, all_sessions_simple_pearson_ripple_df, all_sessions_wcorr_laps_df, all_sessions_wcorr_ripple_df, all_sessions_all_scores_ripple_df, all_sessions_merged_complete_epoch_stats_df, *final_sessions_loaded_extra_dfs_list) = df_results
 
     # Old (pre 2024-10-22) method ________________________________________________________________________________________ #
@@ -3103,11 +3480,21 @@ def load_across_sessions_exported_files(cuttoff_date: Optional[datetime] = None,
 
 def try_convert_to_float(a_str: str, default_val: float = np.nan) -> float:
     """ allows trying to parse to a float, and fallsback to a default value if it fails.
+
+    Accepts both seconds (`'0.025'`) and millisecond tokens (`'25ms'`, `'tbin_25ms'`).
     """
     try:
         return float(a_str)
-    except:
-        return default_val
+    except Exception:
+        pass
+    try:
+        from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import parse_decoding_time_bin_size_str
+        parsed = parse_decoding_time_bin_size_str(a_str)
+        if parsed is not None:
+            return parsed
+    except Exception:
+        pass
+    return default_val
     
 ## INPUTS: an_active_df, all_sessions_all_scores_df, a_time_column_names = 'ripple_start_t'
 @function_attributes(short_name=None, tags=['IMPORTANT', 'missing-columns'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-05-23 18:10', related_items=[])
@@ -3287,12 +3674,12 @@ def _concat_custom_dict_to_df(final_sessions_loaded_df_dict):
     )
 
 
-def _subfn_new_df_process_and_load_exported_file(file_path, loaded_dict: Dict, session_name: str, curr_session_t_delta: float, time_key: str, debug_print:bool=False, allow_CONCAT_to_existing: bool=False, **additional_columns) -> bool:
+def _subfn_new_df_process_and_load_exported_file(file_path, loaded_dict: Dict, session_name: str, curr_session_t_delta: float, time_key: Optional[str] = None, debug_print:bool=False, allow_CONCAT_to_existing: bool=False, **additional_columns) -> bool:
     try:
         # loaded_dict[session_name] = read_and_process_csv_file(file_path, session_name, curr_session_t_delta, time_key)
         df = pd.read_csv(file_path, na_values=['', 'nan', 'np.nan', '<NA>'], low_memory=False) # `low_memory=False` tells pandas to use more memory to correctly infer data types.
         df['session_name'] = session_name
-        if curr_session_t_delta is not None:
+        if (curr_session_t_delta is not None) and (time_key is not None) and (time_key in df.columns):
             df['delta_aligned_start_t'] = df[time_key] - curr_session_t_delta
 
         # loaded_dict_key = session_name # old way, session only
@@ -3313,6 +3700,19 @@ def _subfn_new_df_process_and_load_exported_file(file_path, loaded_dict: Dict, s
             else:
                 ## get the extant one:
                 exant_df = loaded_dict[loaded_dict_key]
+                ## FAT concat is across time bins only: keep one already-loaded run per time_bin_size
+                if ('time_bin_size' in df.columns) and ('time_bin_size' in exant_df.columns):
+                    incoming_tbin_vals = pd.to_numeric(df['time_bin_size'], errors='coerce')
+                    extant_tbin_vals = pd.to_numeric(exant_df['time_bin_size'], errors='coerce').to_numpy(dtype=float)
+                    is_new_tbin_row = np.ones((len(df),), dtype=bool)
+                    for incoming_tbin in incoming_tbin_vals.dropna().unique():
+                        if np.any(np.isclose(extant_tbin_vals, float(incoming_tbin), rtol=0.0, atol=1e-9, equal_nan=False)):
+                            is_new_tbin_row = np.logical_and(is_new_tbin_row, ~np.isclose(incoming_tbin_vals.to_numpy(dtype=float), float(incoming_tbin), rtol=0.0, atol=1e-9, equal_nan=False))
+                    ## END for incoming_tbin in incoming_tbin_vals.dropna().unique()...
+
+                    df = df.loc[is_new_tbin_row].copy()
+                    if len(df) < 1:
+                        return True
                 loaded_dict[loaded_dict_key] = pd.concat((exant_df, df), axis='index', ignore_index=True)
 
         return True
@@ -3325,7 +3725,7 @@ def _subfn_new_df_process_and_load_exported_file(file_path, loaded_dict: Dict, s
 
 
 @function_attributes(short_name=None, tags=['csv'], input_requires=[], output_provides=[], uses=['_new_df_process_and_load_exported_file', 'recover_user_annotation_and_is_valid_columns', '_concat_all_dicts_to_dfs', 'load_and_apply_session_experience_rank_csv'], used_by=[], creation_date='2024-07-11 17:11', related_items=[])
-def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict, cuttoff_date=None, known_bad_session_strs=[], all_session_experiment_experience_csv_path:Path=None, debug_print=False):
+def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict, cuttoff_date=None, known_bad_session_strs=[], all_session_experiment_experience_csv_path:Path=None, debug_print=False, enabled_fat_time_bin_sizes: Optional[Sequence[float]] = None):
     """  NEW `parsed_csv_files_df1-based approach 2024-07-11 
     # We now have the correct and parsed filepaths for each of the exported .csvs, now we need to actually load them and concatenate them toggether across sessions.
     # Extract each of the separate files from the sessions:
@@ -3367,20 +3767,41 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
     final_sessions_loaded_merged_complete_epoch_stats_df_dict = {}
     
 
-    final_sessions_loaded_extra_df_dict: Dict[str, Dict] = {'ripple_WCorrShuffle_df': {},
+    final_sessions_loaded_extra_df_dict: Dict[str, Dict] = {'ripple_EpochScoreShuffle_df': {},
+                                                            'ripple_WCorrShuffle_df': {},
+                                                            'perfmnc_session': {},
+                                                            'fig5_occupancy': {},
+                                                            'fig5_time_bin_occupancy_contrib': {},
+                                                            'train_test_pos_err': {},
+                                                            'train_test_pos_err_agg': {},
+                                                            'pbe_flickering_df': {},
+                                                            'pbe_flickering_bouts_df': {},
                                            }
-    final_sessions_loaded_extra_dfs: Dict[str, pd.DataFrame] = {'ripple_WCorrShuffle_df': None,
+    final_sessions_loaded_extra_dfs: Dict[str, pd.DataFrame] = {'ripple_EpochScoreShuffle_df': None,
+                                                                'ripple_WCorrShuffle_df': None,
+                                                                'perfmnc_session': None,
+                                                                'fig5_occupancy': None,
+                                                                'fig5_time_bin_occupancy_contrib': None,
+                                                                'train_test_pos_err': None,
+                                                                'train_test_pos_err_agg': None,
+                                                                'pbe_flickering_df': None,
+                                                                'pbe_flickering_bouts_df': None,
                                       }
     
     basic_marginals_file_types = ['laps_marginals_df', 'ripple_marginals_df', 'laps_time_bin_marginals_df', 'ripple_time_bin_marginals_df',]
     extended_file_types_list = ['laps_simple_pf_pearson_merged_df', 'ripple_simple_pf_pearson_merged_df', 'laps_weighted_corr_merged_df', 'ripple_weighted_corr_merged_df', 'laps_all_scores_merged_df', 'ripple_all_scores_merged_df', 'merged_complete_epoch_stats_df']
 
-    sessions_df, (experience_rank_map_dict, experience_orientation_rank_map_dict), _callback_add_df_columns = load_and_apply_session_experience_rank_csv("./data/sessions_experiment_datetime_df.csv")
+    #TODO 2026-08-28 15:00: - [ ] Commented out because the file was missing, not sure what it does but `_callback_add_df_columns` seems to be used at least.
+    # sessions_df, (experience_rank_map_dict, experience_orientation_rank_map_dict), _callback_add_df_columns = load_and_apply_session_experience_rank_csv("./data/sessions_experiment_datetime_df.csv")
     
     # Sort by columns: 'session' (ascending), 'custom_replay_name' (ascending) and 3 other columns
     parsed_csv_files_df = parsed_csv_files_df.sort_values(['session', 'file_type', 'custom_replay_name', 'decoding_time_bin_size_str', 'export_datetime'], ascending=[True, True, True, True, False]).reset_index(drop=True) # ensures all are sorted ascending except for export_datetime, which are sorted decending so the first value is the most recent.
 
+    ## Prefer FAT over classic laps_time_bin_marginals_df for the same (session, custom_replay_name) key
+    fat_session_replay_keys = set((str(a_row.session), a_row.custom_replay_name) for a_row in parsed_csv_files_df.itertuples(index=False) if a_row.file_type == 'FAT')
+
     excluded_or_outdated_files_list = []
+    _enabled_fat_tbins = None if (enabled_fat_time_bin_sizes is None) else np.asarray(list(enabled_fat_time_bin_sizes), dtype=float)
     for index, row in parsed_csv_files_df.iterrows():
         session_str = str(row['session'])
         if session_str in known_bad_session_strs:
@@ -3403,6 +3824,16 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
             if export_datetime < cuttoff_date:
                 if debug_print:
                     print(f'Skipping "{session_str}" because export_datetime = "{export_datetime}" is less than cuttoff_date = "{cuttoff_date}".')
+                excluded_or_outdated_files_list.append(row['path']) ## mark file for exclusion/removal
+                continue
+
+        if (file_type == 'FAT') and (_enabled_fat_tbins is not None):
+            ## Skip unread FAT CSVs whose filename tbin is not in enabled_fat_time_bin_sizes (compare as float so '0.025' matches 0.025)
+            _fat_tbin = try_convert_to_float(decoding_time_bin_size_str, default_val=np.nan)
+            _is_enabled_fat_tbin = (not np.isnan(_fat_tbin)) and bool(np.any(np.isclose(_enabled_fat_tbins, float(_fat_tbin), rtol=0.0, atol=1e-9, equal_nan=False)))
+            if not _is_enabled_fat_tbin:
+                if debug_print:
+                    print(f"Skipping FAT '{row['path']}' because decoding_time_bin_size_str='{decoding_time_bin_size_str}' is not in enabled_fat_time_bin_sizes={list(enabled_fat_time_bin_sizes)}.")
                 excluded_or_outdated_files_list.append(row['path']) ## mark file for exclusion/removal
                 continue
             
@@ -3446,6 +3877,11 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
             elif file_type == 'ripple_marginals_df':
                 _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_ripple_dict, session_name, curr_session_t_delta, time_key='ripple_start_t', **common_additional_columns_dict)
             elif file_type == 'laps_time_bin_marginals_df':
+                if (session_name, custom_replay_name) in fat_session_replay_keys:
+                    ## FAT covers this sink for the same key — skip classic time-bin marginals to avoid double-loading
+                    if debug_print:
+                        print(f'Skipping classic laps_time_bin_marginals_df for "{session_name}" / "{custom_replay_name}" because FAT is present.')
+                    continue
                 _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_laps_time_bin_dict, session_name, curr_session_t_delta, time_key='t_bin_center', **common_additional_columns_dict)
             elif file_type == 'ripple_time_bin_marginals_df':
                 _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_ripple_time_bin_dict, session_name, curr_session_t_delta, time_key='t_bin_center', **common_additional_columns_dict)
@@ -3469,20 +3905,44 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
                 _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key='start', **additional_columns_dict)
                 ## update when done:
                 final_sessions_loaded_extra_df_dict[file_type] = _curr_dict      
-            elif file_type == 'ripple_WCorrShuffle_df':
+            elif file_type in ('ripple_EpochScoreShuffle_df', 'ripple_WCorrShuffle_df'):
                 _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
                 _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key='start', **additional_columns_dict)
                 ## update when done:
                 final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
+            elif file_type == 'ripple_EpochScoreShuffle_ByShuffle_df':
+                pass ## per-shuffle nulls are not loaded in the paper pipeline
+            elif file_type == 'perfmnc_session':
+                _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key=None, **additional_columns_dict)
+                ## update when done:
+                final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
+            elif file_type in ('train_test_pos_err', 'train_test_pos_err_agg'):
+                ## held-out TrainTestSplit lap position error (KDIBA); detailed DF has epoch-center `t`, agg has no time column
+                _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
+                _tt_time_key = 't' if (file_type == 'train_test_pos_err') else None
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key=_tt_time_key, **additional_columns_dict)
+                final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
+            elif file_type in ('pbe_flickering_df', 'pbe_flickering_bouts_df'):
+                ## within-PBE context flickering epoch/bout metrics; time_key='start' for delta_aligned_start_t / pre_post_delta_category
+                _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key='start', **additional_columns_dict)
+                final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
             elif file_type == 'FAT':
                 # 2025-03-01 - a bulk export .CSV format where all results are stacked vertically and fields duplicated as needed (no attentioned paid to disk
-                # #TODO 2025-04-04 10:11: - [ ] FAT is a legit exception and shouldn't belong in `extended_file_types_list`, as it has both time bin and epoch centered items
-                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_laps_time_bin_dict, session_name, curr_session_t_delta, time_key='t_bin_center', allow_CONCAT_to_existing=True, **common_additional_columns_dict) ## adds to the time bins 
-                #TODO 2025-04-04 10:12: - [ ] Why does it add to `final_sessions_loaded_laps_time_bin_dict`? this seems wrong
-                
-
-
-
+                # Prefer FAT alone for this sink (classic laps_time_bin_marginals_df skipped above when FAT exists for the key)
+                # Concat cutoff-eligible FAT files across decoding time bins; pre-cutoff rows are already skipped above
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, final_sessions_loaded_laps_time_bin_dict, session_name, curr_session_t_delta, time_key='t_bin_center', allow_CONCAT_to_existing=True, **common_additional_columns_dict)
+            elif file_type == 'fig5_occupancy':
+                ## long-form measured/decoded occupancy vectors (no epoch time column); concat across sessions into final_sessions_loaded_extra_dfs['fig5_occupancy']
+                _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key=None, **additional_columns_dict)
+                final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
+            elif file_type == 'fig5_time_bin_occupancy_contrib':
+                ## per-time-bin occupancy contributions (filterable; rebuilds fig5_occupancy via Figure5.time_bin_contrib_df_to_occupancy_long_df)
+                _curr_dict = final_sessions_loaded_extra_df_dict[file_type]
+                _is_file_valid = _subfn_new_df_process_and_load_exported_file(path, _curr_dict, session_name, curr_session_t_delta, time_key='t_bin_center', **additional_columns_dict)
+                final_sessions_loaded_extra_df_dict[file_type] = _curr_dict
             else:
                 print(f'WARN: File type "{file_type}" for filename "{path.name}" not implemented.')
                 # _is_file_valid = False # shouldn't mark unknown files as invalid
@@ -3499,9 +3959,18 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
                     print(f'file_type: {file_type} -- "{path.name}" is valid and has been loaded.')
             # np.any([v[0] for k, v in final_sessions_loaded_laps_dict.items()])
             
-        ## END FOR    
+    ## END for index, row in parsed_csv_files_df.iterrows()...
     if debug_print:
         print(f'done with main processing loop')
+    ## Prefer ripple_EpochScoreShuffle_df; fill missing session keys from legacy ripple_WCorrShuffle_df
+    epoch_score_shuffle_dict = final_sessions_loaded_extra_df_dict.get('ripple_EpochScoreShuffle_df', {})
+    legacy_wcorr_shuffle_dict = final_sessions_loaded_extra_df_dict.get('ripple_WCorrShuffle_df', {})
+    for a_loaded_dict_key, a_df in legacy_wcorr_shuffle_dict.items():
+        if a_loaded_dict_key not in epoch_score_shuffle_dict:
+            epoch_score_shuffle_dict[a_loaded_dict_key] = a_df
+    ## END for a_loaded_dict_key, a_df in legacy_wcorr_shuffle_dict.items()....
+
+    final_sessions_loaded_extra_df_dict['ripple_EpochScoreShuffle_df'] = epoch_score_shuffle_dict
     ## OUTPUTS: final_sessions_loaded_laps_dict, final_sessions_loaded_ripple_dict, final_sessions_loaded_laps_time_bin_dict, final_sessions_loaded_ripple_time_bin_dict, final_sessions_loaded_simple_pearson_laps_dict, final_sessions_loaded_simple_pearson_ripple_dict, final_sessions_loaded_laps_wcorr_dict, final_sessions_loaded_ripple_wcorr_dict, final_sessions_loaded_laps_all_scores_dict, final_sessions_loaded_ripple_all_scores_dict,
     # #TODO 2024-09-27 09:48: - [ ] ERROR: the basic dataframes are now missing their 'time_bin_size' columns somehow!!
     ## Build across_sessions join dataframes:
@@ -3540,8 +4009,25 @@ def _new_process_csv_files(parsed_csv_files_df: pd.DataFrame, t_delta_dict: Dict
         # final_sessions_loaded_extra_dfs[file_type].metadata.update(**{'file_type': file_type, })
         
 
-    final_sessions_loaded_extra_df_dicts_list = list(final_sessions_loaded_extra_df_dict.values())        
     final_sessions_loaded_extra_dfs_list = list(final_sessions_loaded_extra_dfs.values())
+
+    ## Drop per-session dict copies after concat so peak RAM falls sooner (return empty shells to keep tuple shape)
+    final_sessions_loaded_laps_dict.clear()
+    final_sessions_loaded_ripple_dict.clear()
+    final_sessions_loaded_laps_time_bin_dict.clear()
+    final_sessions_loaded_ripple_time_bin_dict.clear()
+    final_sessions_loaded_simple_pearson_laps_dict.clear()
+    final_sessions_loaded_simple_pearson_ripple_dict.clear()
+    final_sessions_loaded_laps_wcorr_dict.clear()
+    final_sessions_loaded_ripple_wcorr_dict.clear()
+    final_sessions_loaded_laps_all_scores_dict.clear()
+    final_sessions_loaded_ripple_all_scores_dict.clear()
+    final_sessions_loaded_merged_complete_epoch_stats_df_dict.clear()
+    for _extra_dict in final_sessions_loaded_extra_df_dict.values():
+        if isinstance(_extra_dict, dict):
+            _extra_dict.clear()
+    ## END for _extra_dict in final_sessions_loaded_extra_df_dict.values()...
+    final_sessions_loaded_extra_df_dicts_list = list(final_sessions_loaded_extra_df_dict.values())
     
         
     ## #TODO 2024-09-25 09:42: - [X] FIXED: Unfortunately both `all_sessions_laps_*df` dataframes have all missing values for their ['time_bin_size'] column.
@@ -3575,19 +4061,25 @@ class OldFileArchiver:
     """ Cleans up and deletes old files and temporary pickles to recover disk space.
     
     """
-    @function_attributes(short_name=None, tags=['archive', 'cleanup', 'filesystem'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-09-02 11:30', related_items=[])
+    @function_attributes(short_name=None, tags=['archive', 'cleanup', 'filesystem'], input_requires=[], output_provides=[], uses=['parse_filename'], used_by=[], creation_date='2024-09-02 11:30', related_items=[])
     @classmethod
-    def archive_old_files(cls, collected_outputs_directory: Path, excluded_or_outdated_files_list: List[Path], is_dry_run: bool=False):
+    def archive_old_files(cls, collected_outputs_directory: Path, excluded_or_outdated_files_list: List[Path], is_dry_run: bool=False, archive_start: Optional[datetime]=None, archive_end: Optional[datetime]=None):
         """ moves old files that didn't meet the inclusion criteria into an archive directory.
-        
+
+        Optional ``archive_start`` / ``archive_end`` filter by filename ``export_datetime`` (inclusive start, exclusive end).
+        When either bound is set, unparsable filenames are skipped.
+
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import OldFileArchiver
-        archive_folder = OldFileArchiver.archive_old_files(collected_outputs_directory=collected_outputs_directory, excluded_or_outdated_files_list=excluded_or_outdated_files_list, is_dry_run=True)
+        archive_folder = OldFileArchiver.archive_old_files(collected_outputs_directory=collected_outputs_directory, excluded_or_outdated_files_list=excluded_or_outdated_files_list, is_dry_run=True, archive_start=datetime(2025, 1, 1), archive_end=datetime(2026, 6, 1))
         """
         ## INPUTS: collected_outputs_directory, excluded_or_outdated_files_list
-        
+
         assert collected_outputs_directory.exists(), f"collected_outputs_directory: {collected_outputs_directory} does not exist! Is the right computer's config commented out above?"
+        if (archive_start is not None) and (archive_end is not None):
+            assert archive_start < archive_end, f"archive_start ({archive_start}) must be < archive_end ({archive_end})"
         # fullwidth_path_widget(scripts_output_path, file_name_label='Scripts Output Path:')
         print(f'collected_outputs_directory: "{collected_outputs_directory}"')
+        print(f'\tarchive_start: {archive_start}  archive_end: {archive_end}')
 
         # Create a 'figures' subfolder if it doesn't exist
         archive_folder: Path = collected_outputs_directory.joinpath('OLD').resolve()
@@ -3595,24 +4087,119 @@ class OldFileArchiver:
         assert archive_folder.exists()
         print(f'\tarchive_folder: "{archive_folder}"')
 
-        for a_file_path in excluded_or_outdated_files_list:
+
+        def _subfn_export_datetime_in_range(a_path: Path) -> bool:
+            """True if path should be archived under the optional start/end bounds."""
+            if (archive_start is None) and (archive_end is None):
+                return True
+            export_datetime, *_ = parse_filename(a_path, should_print_unparsable_filenames=False, debug_print=False)
+            if export_datetime is None:
+                print(f'\tskipping unparsable path (date filter active): "{a_path}"')
+                return False
+            if (archive_start is not None) and (export_datetime < archive_start):
+                return False
+            if (archive_end is not None) and (export_datetime >= archive_end):
+                return False
+            return True
+
+
+        n_input: int = len(excluded_or_outdated_files_list)
+        filtered_files_list: List[Path] = [Path(p) for p in excluded_or_outdated_files_list if _subfn_export_datetime_in_range(Path(p))]
+        n_skipped: int = n_input - len(filtered_files_list)
+        print(f'\tarchive filter: keeping {len(filtered_files_list)} / {n_input} path(s) (skipped {n_skipped})')
+
+        for a_file_path in filtered_files_list:
             ## move the file to the archive folder
             # a_file_path.stem
-            print(f'copying "{a_file_path}" to "{archive_folder}"...')
+            print(f'moving "{a_file_path}" to "{archive_folder}"...')
             if (not is_dry_run):
-                shutil.move(a_file_path, archive_folder)
+                if not a_file_path.exists():
+                    print(f'\tskipping missing file: "{a_file_path}"')
+                    continue
+                try:
+                    shutil.move(a_file_path, archive_folder)
+                except (FileNotFoundError, OSError) as e:
+                    print(f'\tfailed to move "{a_file_path}" -> "{archive_folder}": {e}')
+                    continue
+        ## END for a_file_path in filtered_files_list...
 
         return archive_folder
+
+
+    @function_attributes(short_name=None, tags=['archive', 'cleanup', 'collected_outputs', 'filesystem'], input_requires=[], output_provides=[], uses=['find_csv_files', 'find_HDF5_files', 'find_pkl_files', 'find_most_recent_files', 'archive_old_files'], used_by=[], creation_date='2026-11-10 00:00', related_items=[])
+    @classmethod
+    def cleanup_outdated_collected_outputs(cls, collected_outputs_directory: Path, *, include_csv: bool = True, include_h5: bool = True, include_pkl: bool = True, keep_n_most_recent: int = 1, is_dry_run: bool = True, debug_print: bool = False) -> Tuple[List[Path], Path]:
+        """Keep the newest export(s) per logical group under ``collected_outputs``; archive older duplicates into ``OLD/``.
+
+        Groups by ``(session, custom_replay_name, file_type, decoding_time_bin_size_str)`` via ``find_most_recent_files``.
+        Unparsable filenames (copydict CSVs, filelists, etc.) are left alone. Scans the directory root only (non-recursive).
+
+        Usage:
+            outdated_paths, archive_folder = OldFileArchiver.cleanup_outdated_collected_outputs(collected_outputs_directory=collected_outputs_path, is_dry_run=True)
+        """
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        assert collected_outputs_directory.exists(), f"collected_outputs_directory: {collected_outputs_directory} does not exist!"
+        assert keep_n_most_recent >= 1, f"keep_n_most_recent must be >= 1, got {keep_n_most_recent}"
+        archive_folder_name: str = 'OLD'
+
+
+        def _subfn_collect_export_paths(directory: Path) -> List[Path]:
+            found_paths: List[Path] = []
+            if include_csv:
+                found_paths.extend(find_csv_files(directory, recurrsive=False))
+            if include_h5:
+                found_paths.extend(find_HDF5_files(directory, recurrsive=False))
+            if include_pkl:
+                found_paths.extend(find_pkl_files(directory, recurrsive=False))
+            ## END if include_*...
+            found_paths = [p.resolve() for p in found_paths if (archive_folder_name not in p.parts) and p.is_file()]
+            return list(dict.fromkeys(found_paths))
+
+
+        found_paths: List[Path] = _subfn_collect_export_paths(collected_outputs_directory)
+        print(f'cleanup_outdated_collected_outputs: scanning {len(found_paths)} file(s) under {collected_outputs_directory}')
+
+        if len(found_paths) == 0:
+            archive_folder = collected_outputs_directory.joinpath(archive_folder_name)
+            print('No export files found; nothing to clean.')
+            return [], archive_folder
+
+        _, _most_recent_df, all_parsed_df = find_most_recent_files(found_session_export_paths=found_paths, cuttoff_date=None, debug_print=debug_print, should_print_unparsable_filenames=False, should_fallback_to_filesystem_modification_datetime=False)
+
+        if (all_parsed_df is None) or (len(all_parsed_df) == 0):
+            archive_folder = collected_outputs_directory.joinpath(archive_folder_name)
+            print('No parsable collected_outputs export files found; nothing to clean.')
+            return [], archive_folder
+
+        group_cols = ['session', '_comparable_custom_replay_name', 'file_type', 'decoding_time_bin_size_str']
+        sorted_df = all_parsed_df.copy()
+        sorted_df[group_cols] = sorted_df[group_cols].fillna('')
+        sorted_df = sorted_df.sort_values(group_cols + ['export_datetime'], ascending=[True, True, True, True, False]).reset_index(drop=True)
+        sorted_df['_keep_rank'] = sorted_df.groupby(group_cols, dropna=False).cumcount()  # 0 = newest
+
+        keep_mask = sorted_df['_keep_rank'] < keep_n_most_recent
+        outdated_df = sorted_df.loc[~keep_mask]
+        outdated_paths: List[Path] = [Path(p).resolve() for p in outdated_df['path'].tolist()]
+        outdated_paths = [p for p in outdated_paths if p.exists()]
+        print(f'keeping {int(keep_mask.sum())} / archiving {len(outdated_paths)} outdated version(s) (keep_n={keep_n_most_recent})')
+
+        archive_folder = cls.archive_old_files(collected_outputs_directory=collected_outputs_directory, excluded_or_outdated_files_list=outdated_paths, is_dry_run=is_dry_run)
+        return outdated_paths, archive_folder
 
 
     @function_attributes(short_name=None, tags=['filesystem', 'clean', 'delete', 'temporary'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-11-06 04:27', related_items=[])
     @classmethod
     def remove_backup_files_from_session_data_folders(cls, good_session_concrete_folders: List["ConcreteSessionFolder"],
-                                                   always_delete_patterns=None, conditional_delete_patterns=None, conditional_delete_files_cutoff_date: Optional[datetime.datetime]=None, is_dryrun: bool = True, debug_print:bool=False):
+                                                   always_delete_patterns=None, conditional_delete_patterns=None, conditional_delete_files_cutoff_date: Optional[datetime.datetime]=None, is_dryrun: bool = True, debug_print:bool=False,
+                                                   session_rel_search_dir: Optional[str] = None):
         """ cleans up the temporary pickle files that are created during the session data loading process to recover space.
         
         cutoff_date: files older than this date will be removed regardless of whether they are temporary or not!!
             conditional_delete_files_cutoff_date = datetime(2023, 9, 1)  # Example cutoff date
+
+        session_rel_search_dir: when None (default), scan each session's root and ``output/`` separately (legacy).
+            When set (e.g. ``'output/'``, ``''``, ``'/'``), scan only the resolved folder under each session
+            (same relative-path rules as ``AcrossSessionHelpers._copy_exported_files_from_session_folder_to_collected_outputs``).
         
         Usage:
             from pyphoplacecellanalysis.General.Batch.runBatch import ConcreteSessionFolder, BackupMethods
@@ -3627,6 +4214,15 @@ class OldFileArchiver:
             good_session_concrete_folders = ConcreteSessionFolder.build_concrete_session_folders(global_data_root_parent_path, included_session_contexts)
             deleted_file_list = OldFileArchiver.remove_backup_files_from_session_data_folders(good_session_concrete_folders=good_session_concrete_folders, is_dryrun=True)
             deleted_file_list
+
+            ## Custom conditional globs under session output/ only (mtime before cutoff):
+            deleted_file_list = OldFileArchiver.remove_backup_files_from_session_data_folders(
+                good_session_concrete_folders=good_session_concrete_folders,
+                conditional_delete_patterns={'h5': '**/*.h5', 'csv': '**/*.csv', 'pkl': '**/*.pkl'},
+                conditional_delete_files_cutoff_date=datetime(2026, 10, 29),
+                session_rel_search_dir='output/',
+                is_dryrun=True,
+            )
 
         """	
         # a_folder = good_session_concrete_folders[0]
@@ -3644,73 +4240,84 @@ class OldFileArchiver:
                 cutoff_timestamp = conditional_delete_files_cutoff_date.astimezone(datetime.timezone.utc).timestamp()
         else:
             cutoff_timestamp = None
-            
+
+        # Define patterns once (outside the per-session loop)
+        if always_delete_patterns is None:
+            always_delete_patterns = {
+                '.pkltmp': '*.pkltmp',
+                '.pkl.bak': '*.pkl.bak',
+            }
+
+        if conditional_delete_patterns is None:
+            conditional_delete_patterns = {
+                # '.pkl': '*.pkl',
+                'pipeline.pkl': '*loadedSessPickle*.pkl',
+                'global.pkl': '*global_computation_results*.pkl',
+            }
+
+        def _resolve_session_search_folder(session_path: Path, rel_search_dir: str) -> Path:
+            """ '' / '.' / '/' → session root; otherwise join relative path under session.path """
+            _rel = (rel_search_dir or '').strip().strip('/\\')
+            if _rel in ('', '.'):
+                return session_path
+            return session_path.joinpath(_rel)
+
+
+        def _search_folders_for_session(a_folder: "ConcreteSessionFolder") -> List[Path]:
+            if session_rel_search_dir is None:
+                return [a_folder.path, a_folder.output_folder]
+            return [_resolve_session_search_folder(a_folder.path, session_rel_search_dir)]
+
+
+        # Function to collect files based on patterns and cutoff_date
+        def collect_files(folder: Path, patterns: dict, condition: str = 'always') -> List[Path]:
+            """ captures debug_print, cutoff_timestamp from the outer function """
+            files = []
+            for desc, pattern in patterns.items():
+                matched_files = list(folder.glob(pattern))
+                if debug_print:
+                    print(f'\tLooking for {desc} files with pattern "{pattern}": Found {len(matched_files)} files.')
+                for file_path in matched_files:
+                    if not file_path.is_file():
+                        continue
+                    if condition == 'conditional' and cutoff_timestamp is not None:
+                        try:
+                            file_mtime = file_path.stat().st_mtime
+                        except OSError as e:
+                            print(f'\t\tError accessing file "{file_path}": {e}')
+                            continue
+                        if file_mtime >= cutoff_timestamp:
+                            if debug_print:
+                                print(f'\t\tSkipping "{file_path.as_posix()}" (modified on {datetime.fromtimestamp(file_mtime)}) - newer than cutoff.')
+                            continue
+                    elif condition == 'conditional' and cutoff_timestamp is None:
+                        # If conditional pattern but no cutoff_date provided, skip deletion
+                        if debug_print:
+                            print(f'\t\tNo cutoff_date provided. Skipping "{file_path.as_posix()}".')
+                        continue
+                    files.append(file_path)
+                ## END for file_path in matched_files...
+            ## END for desc, pattern in patterns.items()...
+            return files
+
 
         for a_folder in good_session_concrete_folders:
-            # Define patterns to always delete
-            if always_delete_patterns is None:
-                always_delete_patterns = {
-                    '.pkltmp': '*.pkltmp',
-                    '.pkl.bak': '*.pkl.bak',
-                }
-            
-            # Define patterns to conditionally delete
-            if conditional_delete_patterns is None:
-                conditional_delete_patterns = {
-                    # '.pkl': '*.pkl',
-                    'pipeline.pkl': '*loadedSessPickle*.pkl',
-                    'global.pkl': '*global_computation_results*.pkl',
-                }
-            
-            # Function to collect files based on patterns and cutoff_date
-            def collect_files(folder: Path, patterns: dict, condition: str = 'always') -> List[Path]:
-                """ captures debug_print, cutoff_timestamp, and is_dryrun from the outer function """
-                files = []
-                for desc, pattern in patterns.items():
-                    matched_files = list(folder.glob(pattern))
+            always_files: List[Path] = []
+            conditional_files: List[Path] = []
+            for search_folder in _search_folders_for_session(a_folder):
+                if not search_folder.is_dir():
                     if debug_print:
-                        print(f'\tLooking for {desc} files with pattern "{pattern}": Found {len(matched_files)} files.')
-                    for file_path in matched_files:
-                        if condition == 'conditional' and cutoff_timestamp is not None:
-                            try:
-                                file_mtime = file_path.stat().st_mtime
-                            except OSError as e:
-                                print(f'\t\tError accessing file "{file_path}": {e}')
-                                continue
-                            if file_mtime >= cutoff_timestamp:
-                                if debug_print:
-                                    print(f'\t\tSkipping "{file_path.as_posix()}" (modified on {datetime.fromtimestamp(file_mtime)}) - newer than cutoff.')
-                                continue
-                        elif condition == 'conditional' and cutoff_timestamp is None:
-                            # If conditional pattern but no cutoff_date provided, skip deletion
-                            if debug_print:
-                                print(f'\t\tNo cutoff_date provided. Skipping "{file_path.as_posix()}".')
-                            continue
-                        files.append(file_path)
-                return files
+                        print(f'\tSkipping missing search folder: {search_folder.as_posix()}')
+                    continue
+                always_files.extend(collect_files(search_folder, always_delete_patterns, condition='always'))
+                conditional_files.extend(collect_files(search_folder, conditional_delete_patterns, condition='conditional'))
+            ## END for search_folder in _search_folders_for_session(a_folder)...
 
-            # Collect files to always delete from session folder
-            session_always_files = collect_files(a_folder.path, always_delete_patterns, condition='always')
             if debug_print:
-                print(f'\tSession folder: {len(session_always_files)} files marked for always deletion.')
+                print(f'\t{a_folder.path.as_posix()}: {len(always_files)} always + {len(conditional_files)} conditional file(s) marked for deletion.')
 
-            # Collect files to conditionally delete from session folder
-            session_conditional_files = collect_files(a_folder.path, conditional_delete_patterns, condition='conditional')
-            if debug_print:
-                print(f'\tSession folder: {len(session_conditional_files)} *.pkl files marked for conditional deletion.')
-
-            # Collect files to always delete from output folder
-            output_always_files = collect_files(a_folder.output_folder, always_delete_patterns, condition='always')
-            if debug_print:
-                print(f'\tOutput folder: {len(output_always_files)} files marked for always deletion.')
-
-            # Collect files to conditionally delete from output folder
-            output_conditional_files = collect_files(a_folder.output_folder, conditional_delete_patterns, condition='conditional')
-            if debug_print:
-                print(f'\tOutput folder: {len(output_conditional_files)} *.pkl files marked for conditional deletion.')
-
-            # Combine all files to delete
-            all_files_to_delete = session_always_files + session_conditional_files + output_always_files + output_conditional_files
+            # Combine and dedupe (recursive ** globs / dual legacy search can hit the same path twice)
+            all_files_to_delete = list(dict.fromkeys(always_files + conditional_files))
 
             for a_path in all_files_to_delete:
                 print(f'\tDeleting "{a_path.as_posix()}"...')
@@ -3722,11 +4329,139 @@ class OldFileArchiver:
                         print(f'\t\tFailed to delete "{a_path.as_posix()}": {e}')
                         continue
                 deleted_file_list.append(a_path)
-                        
+            ## END for a_path in all_files_to_delete...
+
             print(f'\tDone processing folder "{a_folder.path.as_posix()}".')
+        ## END for a_folder in good_session_concrete_folders...
 
         print(f'Total files {"would be " if is_dryrun else ""}deleted: {len(deleted_file_list)}')
         return deleted_file_list
+
+
+    @function_attributes(short_name=None, tags=['filesystem', 'clean', 'delete', 'archive', 'collected_outputs'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-23 00:00', related_items=['OldFileArchiver.remove_backup_files_from_session_data_folders'])
+    @classmethod
+    def remove_or_archive_old_files_from_output_folders(cls, output_folder_paths: Dict[str, Path], output_custom_file_globs_dict: Dict[str, Dict[str, str]], conditional_delete_files_cutoff_date: Optional[datetime.datetime]=None, output_rel_search_dir: Optional[Union[str, Dict[str, str]]]=None, is_dryrun: bool=True, archive: bool=False, debug_print: bool=False) -> List[Path]:
+        """ Glob/mtime cleanup for shared Output folders (``collected_outputs``, ``gen_scripts``, ``collected_figures``).
+
+        Matches session-folder cleanup: ``Path.glob(pattern)``, filesystem mtime vs cutoff, dry-run by default.
+        ``archive=True`` moves matches into each folder's ``OLD/`` instead of unlinking. Paths under ``OLD/`` are skipped.
+
+        Usage:
+            selected_paths = OldFileArchiver.remove_or_archive_old_files_from_output_folders(
+                output_folder_paths={'collected_outputs': collected_outputs_path, 'gen_scripts': scripts_output_path},
+                output_custom_file_globs_dict={'collected_outputs': {'h5': '**/*.h5', 'pkl': '**/*.pkl'}, 'gen_scripts': {'py': '**/*.py'}},
+                conditional_delete_files_cutoff_date=datetime(2026, 12, 23),
+                is_dryrun=True,
+            )
+        """
+        selected_file_list: List[Path] = []
+        archive_folder_name: str = 'OLD'
+
+        if conditional_delete_files_cutoff_date is not None:
+            if conditional_delete_files_cutoff_date.tzinfo is None:
+                cutoff_timestamp = conditional_delete_files_cutoff_date.timestamp()
+            else:
+                cutoff_timestamp = conditional_delete_files_cutoff_date.astimezone(datetime.timezone.utc).timestamp()
+        else:
+            cutoff_timestamp = None
+
+
+        def _subfn_resolve_search_folder(folder_path: Path, rel_search_dir: Optional[str]) -> Path:
+            """ None / '' / '.' / '/' → folder root; otherwise join relative path under folder_path """
+            if rel_search_dir is None:
+                return folder_path
+            _rel = (rel_search_dir or '').strip().strip('/\\')
+            if _rel in ('', '.'):
+                return folder_path
+            return folder_path.joinpath(_rel)
+
+
+        def _subfn_rel_search_dir_for_folder(folder_name: str) -> Optional[str]:
+            if output_rel_search_dir is None:
+                return None
+            if isinstance(output_rel_search_dir, dict):
+                return output_rel_search_dir.get(folder_name)
+            return output_rel_search_dir
+
+
+        def _subfn_is_under_old(a_path: Path) -> bool:
+            return archive_folder_name in a_path.parts
+
+
+        def _subfn_collect_matching_files(search_folder: Path, patterns: Dict[str, str]) -> List[Path]:
+            files: List[Path] = []
+            for desc, pattern in patterns.items():
+                matched_files = list(search_folder.glob(pattern))
+                if debug_print:
+                    print(f'\tLooking for {desc} files with pattern "{pattern}": Found {len(matched_files)} files.')
+                for file_path in matched_files:
+                    if (not file_path.is_file()) or _subfn_is_under_old(file_path):
+                        continue
+                    if cutoff_timestamp is None:
+                        if debug_print:
+                            print(f'\t\tNo cutoff_date provided. Skipping "{file_path.as_posix()}".')
+                        continue
+                    try:
+                        file_mtime = file_path.stat().st_mtime
+                    except OSError as e:
+                        print(f'\t\tError accessing file "{file_path}": {e}')
+                        continue
+                    if file_mtime >= cutoff_timestamp:
+                        if debug_print:
+                            print(f'\t\tSkipping "{file_path.as_posix()}" (modified on {datetime.fromtimestamp(file_mtime)}) - newer than cutoff.')
+                        continue
+                    files.append(file_path)
+                ## END for file_path in matched_files...
+            ## END for desc, pattern in patterns.items()...
+            return files
+
+
+        def _subfn_archive_or_delete_file(a_path: Path, archive_folder: Path) -> bool:
+            action_name: str = 'archive' if archive else 'delete'
+            print(f'\t{"Would " if is_dryrun else ""}{action_name} "{a_path.as_posix()}"...')
+            if is_dryrun:
+                return True
+            try:
+                if archive:
+                    dest_path: Path = archive_folder.joinpath(a_path.name)
+                    shutil.move(str(a_path), str(dest_path))
+                    print(f'\t\tArchived "{a_path.as_posix()}" -> "{dest_path.as_posix()}".')
+                else:
+                    a_path.unlink()
+                    print(f'\t\tDeleted "{a_path.as_posix()}".')
+                return True
+            except OSError as e:
+                print(f'\t\tFailed to {action_name} "{a_path.as_posix()}": {e}')
+                return False
+
+
+        for folder_name, folder_path in output_folder_paths.items():
+            folder_path = Path(folder_path)
+            patterns: Optional[Dict[str, str]] = output_custom_file_globs_dict.get(folder_name)
+            if not patterns:
+                raise ValueError(f'output_custom_file_globs_dict is missing globs for selected folder {folder_name!r}')
+            search_folder: Path = _subfn_resolve_search_folder(folder_path, _subfn_rel_search_dir_for_folder(folder_name))
+            print(f'cleaning output folder {folder_name!r}: {search_folder.as_posix()} (archive={archive}, dryrun={is_dryrun})')
+            if not search_folder.is_dir():
+                print(f'\tSkipping missing search folder: {search_folder.as_posix()}')
+                continue
+
+            matched_files: List[Path] = list(dict.fromkeys(_subfn_collect_matching_files(search_folder, patterns)))
+            archive_folder: Path = folder_path.joinpath(archive_folder_name)
+            if archive and (not is_dryrun) and (len(matched_files) > 0):
+                archive_folder.mkdir(parents=False, exist_ok=True)
+
+            for a_path in matched_files:
+                if _subfn_archive_or_delete_file(a_path, archive_folder):
+                    selected_file_list.append(a_path)
+            ## END for a_path in matched_files...
+
+            print(f'\tDone processing output folder "{folder_name}": {len(matched_files)} file(s).')
+        ## END for folder_name, folder_path in output_folder_paths.items()...
+
+        action_word: str = 'archived' if archive else 'deleted'
+        print(f'Total Output-folder files {"would be " if is_dryrun else ""}{action_word}: {len(selected_file_list)}')
+        return selected_file_list
 
 
 
@@ -3750,7 +4485,7 @@ class AcrossSessionsVisualizations:
     _fig_out_man: Optional[FileOutputManager] = None
 
     @classmethod
-    def output_figure(cls, final_context: IdentifyingContext, fig, write_vector_format:bool=True, write_png:bool=True, debug_print=True, **kwargs):
+    def output_figure(cls, final_context: IdentifyingContext, fig, write_vector_format:bool=False, write_png:bool=False, write_svg:bool=True, debug_print=True, **kwargs):
         """ outputs the figure using the provided context, replacing the pipeline's curr_active_pipeline.output_figure(...) callback which isn't usually accessible for across session figures. """
 
         def register_output_file(output_path, output_metadata=None):
@@ -3767,12 +4502,12 @@ class AcrossSessionsVisualizations:
     
         cls._fig_out_man = fig_out_man
         
-        active_out_figure_paths = build_and_write_to_file(fig, final_context, fig_out_man, write_vector_format=write_vector_format, write_png=write_png, register_output_file_fn=register_output_file, **kwargs)
+        active_out_figure_paths = build_and_write_to_file(fig, final_context, fig_out_man, write_vector_format=write_vector_format, write_png=write_png, write_svg=write_svg, register_output_file_fn=register_output_file, **kwargs)
         return active_out_figure_paths, final_context
 
 
     @classmethod
-    def across_sessions_bar_graphs(cls, across_session_inst_fr_computation: InstantaneousSpikeRateGroupsComputation, num_sessions:int, save_figure=True, instantaneous_time_bin_size_seconds=0.003, **kwargs):
+    def across_sessions_bar_graphs(cls, across_session_inst_fr_computation: InstantaneousSpikeRateGroupsComputation, num_sessions:int, save_figure=True, instantaneous_time_bin_size_seconds=0.003, include_non_XdC_cells_as_inset: bool = False, **kwargs):
         """ 2023-07-21 - Across Sessions Aggregate Figure - I know this is hacked-up to use `PaperFigureTwo`'s existing plotting machinery (which was made to plot a single session) to plot something it isn't supposed to.
         Aggregate across all of the sessions to build a new combined `InstantaneousSpikeRateGroupsComputation`, which can be used to plot the "PaperFigureTwo", bar plots for many sessions.
         
@@ -3780,18 +4515,25 @@ class AcrossSessionsVisualizations:
         Values come from:
             `self.computation_result.Fig2_Laps_FR`
             `self.computation_result.Fig2_Replay_FR`
+
+        When `include_non_XdC_cells_as_inset=True`, also expects AnyC (non-XdC) data via
+        `Fig2_Laps_AnyC_FR` / `Fig2_Replay_AnyC_FR` on the shell object, or live `AnyC_*` trends
+        on `InstantaneousSpikeRateGroupsComputation`, plotted as a faint scatter series behind the main XdC bars.
             
         """
 
         # num_sessions = len(across_sessions_instantaneous_fr_dict)
         print(f'num_sessions: {num_sessions}')
 
+        # Allow callers that only pass **fig2_kwargs to override the explicit default
+        include_non_XdC_cells_as_inset = kwargs.pop('include_non_XdC_cells_as_inset', include_non_XdC_cells_as_inset)
+
         global_multi_session_context = IdentifyingContext(format_name='kdiba', num_sessions=num_sessions) # some global context across all of the sessions, not sure what to put here.
 
         # To correctly aggregate results across sessions, it only makes sense to combine entries at the `.cell_agg_inst_fr_list` variable and lower (as the number of cells can be added across sessions, treated as unique for each session).
 
         ## Display the aggregate across sessions:
-        _out_aggregate_fig_2 = PaperFigureTwo(instantaneous_time_bin_size_seconds=instantaneous_time_bin_size_seconds) # WARNING: we didn't save this info
+        _out_aggregate_fig_2: PaperFigureTwo = PaperFigureTwo(instantaneous_time_bin_size_seconds=instantaneous_time_bin_size_seconds) # WARNING: we didn't save this info
         _out_aggregate_fig_2.computation_result = across_session_inst_fr_computation
         _out_aggregate_fig_2.active_identifying_session_ctx = across_session_inst_fr_computation.active_identifying_session_ctx
         # Set callback, the only self-specific property
@@ -3808,8 +4550,18 @@ class AcrossSessionsVisualizations:
         _output_dict = {}
         matplotlib_configuration_update(is_interactive=True, backend='Qt5Agg')
         # Perform interactive Matplotlib operations with 'Qt5Agg' backend
-        _fig_2_theta_out, _fig_2_replay_out = _out_aggregate_fig_2.display(active_context=global_multi_session_context, title_modifier_fn=lambda original_title: f"{original_title} ({num_sessions} sessions)", save_figure=save_figure, **kwargs)
-        _output_dict.update( {'theta': _fig_2_theta_out, 'replay': _fig_2_replay_out})
+        _fig_2_theta_out, _fig_2_replay_out = _out_aggregate_fig_2.display(active_context=global_multi_session_context, title_modifier_fn=lambda original_title: f"{original_title} ({num_sessions} sessions)", save_figure=save_figure, include_non_XdC_cells_as_inset=include_non_XdC_cells_as_inset, **kwargs)
+        bar_graph_stats_str = None
+        bar_graph_t_results = None
+        if _fig_2_theta_out is not None:
+            bar_graph_stats_str = _fig_2_theta_out.get('bar_graph_stats_str', None)
+            bar_graph_t_results = _fig_2_theta_out.get('bar_graph_t_results', None)
+        _output_dict.update({
+            'theta': _fig_2_theta_out,
+            'replay': _fig_2_replay_out,
+            'bar_graph_stats_str': bar_graph_stats_str,
+            'bar_graph_t_results': bar_graph_t_results,
+        })
         if save_figure:
             # _out_aggregate_fig_2.perform_save(_fig_2_theta_out)
             print(f'save_figure()!')
@@ -3859,11 +4611,12 @@ class AcrossSessionsVisualizations:
 
 
     @classmethod
-    @function_attributes(short_name=None, tags=['across-session', 'figure', 'matplotlib', 'publication', 'figure-3'], input_requires=[], output_provides=[], uses=['_plot_long_short_firing_rate_indicies'], used_by=[], creation_date='2023-08-24 00:00', related_items=[])
+    @function_attributes(short_name=None, tags=['across-session', 'figure', 'matplotlib', 'publication', 'figure-3'], input_requires=[], output_provides=[], uses=['_plot_long_short_firing_rate_indicies', '_plot_diagonal_firing_rate_index_histogram'], used_by=[], creation_date='2023-08-24 00:00', related_items=[])
     def across_sessions_firing_rate_index_figure(cls, long_short_fr_indicies_analysis_results: pd.DataFrame, num_sessions:int, save_figure=True, include_axes_lines:bool=True, **kwargs):
         """ 2023-08-24 - Across Sessions Aggregate Figure - Supposed to be the equivalent for Figure 3.
 
         Uses: 'active_set_membership_from_user_annotations' to color points
+        `export_diagonal_histogram_svg=True` (default) writes the top-right y=x residual histogram as a separate SVG when `save_figure=True` and omits it from the main figure so it is not drawn twice. Override size with `diagonal_histogram_figsize`.
         
 
         Usage:
@@ -3878,9 +4631,13 @@ class AcrossSessionsVisualizations:
         """
         # _out2 = curr_active_pipeline.display('_display_long_and_short_firing_rate_replays_v_laps', curr_active_pipeline.get_session_context(), defer_render=defer_render, save_figure=save_figure)
         from neuropy.utils.result_context import DisplaySpecifyingIdentifyingContext
-        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContextComparingDisplayFunctions.LongShortTrackComparingDisplayFunctions import _plot_long_short_firing_rate_indicies
+        from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContextComparingDisplayFunctions.LongShortTrackComparingDisplayFunctions import _plot_long_short_firing_rate_indicies, _plot_diagonal_firing_rate_index_histogram
 
-        save_figure_kwargs = dict(write_vector_format=kwargs.pop('write_vector_format', False), write_png=kwargs.pop('write_png', True)) | pop_dict_subset(kwargs, ['bbox_inches', 'pad_inches'])
+        save_figure_kwargs = dict(write_vector_format=kwargs.pop('write_vector_format', False), write_svg=kwargs.pop('write_svg', True), write_png=kwargs.pop('write_png', True)) | pop_dict_subset(kwargs, ['bbox_inches', 'pad_inches'])
+        export_diagonal_histogram_svg: bool = bool(kwargs.pop('export_diagonal_histogram_svg', True))
+        diagonal_histogram_figsize = kwargs.pop('diagonal_histogram_figsize', None)
+        if export_diagonal_histogram_svg:
+            kwargs['enable_diagonal_histogram'] = False # draw it only on the separate SVG, not on the main figure
 
         # Plot long|short firing rate index:
         x_frs_index, y_frs_index = long_short_fr_indicies_analysis_results['x_frs_index'], long_short_fr_indicies_analysis_results['y_frs_index'] # use the all_results_dict as the computed data value
@@ -3962,28 +4719,50 @@ class AcrossSessionsVisualizations:
 
 
         _plot_long_short_firing_rate_indicies_kwargs = override_dict(dict(debug_print=True, is_centered=False, enable_hover_labels=False, enable_tiny_point_labels=False, facecolor='w', include_axes_lines=include_axes_lines), kwargs) | kwargs
-        
-        
-        fig, ax, scatter_plot = _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, final_context, **_plot_long_short_firing_rate_indicies_kwargs, **scatter_plot_kwargs) #, **kwargs  markeredgewidth=1.5,
-        
-        def _perform_write_to_file_callback():
-            active_out_figure_path, *args_L = cls.output_figure(final_context, fig, **save_figure_kwargs)
-            return (active_out_figure_path,)
+        prepare_for_publication: bool = bool(_plot_long_short_firing_rate_indicies_kwargs.get('prepare_for_publication', False))
+        _pub_rc = PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=True) if prepare_for_publication else {}
 
-        if save_figure:
-            active_out_figure_paths = _perform_write_to_file_callback()
-        else:
-            active_out_figure_paths = []
+        with mpl.rc_context(_pub_rc):
+            fig, ax, scatter_plot = _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, final_context, **_plot_long_short_firing_rate_indicies_kwargs, **scatter_plot_kwargs) #, **kwargs  markeredgewidth=1.5,
 
-        graphics_output_dict = MatplotlibRenderPlots(name='across_sessions_firing_rate_index_figure', figures=(fig, ), axes=tuple(fig.axes), plot_data={'scatter_plot': scatter_plot}, context=final_context, saved_figures=active_out_figure_paths)
+            diag_fig = None
+            diag_ax = None
+            if export_diagonal_histogram_svg and save_figure:
+                if diagonal_histogram_figsize is None:
+                    _main_figsize = kwargs.get('figsize', fig.get_size_inches())
+                    diagonal_histogram_figsize = (float(_main_figsize[0]) / 8.0, float(_main_figsize[1]) / 8.0)
+                diag_fig, diag_ax = _plot_diagonal_firing_rate_index_histogram(x_frs_index, y_frs_index, final_context, figsize=diagonal_histogram_figsize)
+            
+            def _perform_write_to_file_callback():
+                active_out_figure_path, *args_L = cls.output_figure(final_context, fig, **save_figure_kwargs)
+                saved_paths = list(active_out_figure_path or [])
+                if export_diagonal_histogram_svg and (diag_fig is not None):
+                    diag_context = final_context.overwriting_context(display_fn_name='across_sessions_firing_rate_index_diagonal_histogram')
+                    diag_save_kwargs = dict(write_svg=True, write_png=False, write_vector_format=False, bbox_inches=save_figure_kwargs.get('bbox_inches', 'tight'), pad_inches=save_figure_kwargs.get('pad_inches', 0))
+                    diag_paths, *_ = cls.output_figure(diag_context, diag_fig, **diag_save_kwargs)
+                    saved_paths.extend(list(diag_paths or []))
+                return (saved_paths,)
+
+            if save_figure:
+                active_out_figure_paths = _perform_write_to_file_callback()
+            else:
+                active_out_figure_paths = []
+        ## END with mpl.rc_context(_pub_rc)...
+
+        out_figures = (fig,) + ((diag_fig,) if diag_fig is not None else ())
+        out_axes = tuple(fig.axes) + ((diag_ax,) if diag_ax is not None else ())
+        graphics_output_dict = MatplotlibRenderPlots(name='across_sessions_firing_rate_index_figure', figures=out_figures, axes=out_axes, plot_data={'scatter_plot': scatter_plot, 'diagonal_histogram_fig': diag_fig, 'diagonal_histogram_ax': diag_ax}, context=final_context, saved_figures=active_out_figure_paths)
         # graphics_output_dict['plot_data'] = {'sort_indicies': (long_sort_ind, short_sort_ind), 'colors':(long_neurons_colors_array, short_neurons_colors_array)}
         return graphics_output_dict
+
 
     @classmethod
     @function_attributes(short_name=None, tags=['across-session', 'figure', 'matplotlib', 'figure-3'], input_requires=[], output_provides=[], uses=['_plot_single_track_firing_rate_compare'], used_by=[], creation_date='2023-08-24 00:00', related_items=[])
     def across_sessions_long_and_short_firing_rate_replays_v_laps_figure(cls, neuron_replay_stats_table: pd.DataFrame, num_sessions:int, save_figure=True, prepare_for_publication: bool = False, long_col_names:List[str]=['long_non_replay_mean', 'long_replay_mean'],
                                                                          short_col_names:List[str]=['short_non_replay_mean', 'short_replay_mean'], **kwargs):
         """ 2023-08-24 - Across Sessions Aggregate Figure - Supposed to be the equivalent for Figure 3.
+
+        Uses: 'active_set_membership_from_user_annotations' to color LxC/SxC (LdC/SdC) point edges like across_sessions_firing_rate_index_figure
 
         Based off of `pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContextComparingDisplayFunctions.LongShortTrackComparingDisplayFunctions._plot_session_long_short_track_firing_rate_figures`
 
@@ -4002,7 +4781,8 @@ class AcrossSessionsVisualizations:
         from neuropy.utils.matplotlib_helpers import fit_both_axes
         from pyphoplacecellanalysis.General.Pipeline.Stages.DisplayFunctions.MultiContextComparingDisplayFunctions.LongShortTrackComparingDisplayFunctions import _plot_single_track_firing_rate_compare
 
-        save_figure_kwargs = dict(write_vector_format=kwargs.pop('write_vector_format', False), write_png=kwargs.pop('write_png', True), bbox_inches=kwargs.pop('bbox_inches', 'tight'), pad_inches=kwargs.pop('pad_inches', 0))
+        save_figure_kwargs = dict(write_vector_format=kwargs.pop('write_vector_format', False), write_svg=kwargs.pop('write_svg', True), write_png=kwargs.pop('write_png', False), bbox_inches=kwargs.pop('bbox_inches', 'tight'), pad_inches=kwargs.pop('pad_inches', 0))
+        pop_dict_subset(kwargs, ['export_diagonal_histogram_svg', 'diagonal_histogram_figsize']) # scatter-only figure; ignore Fig3 index-histogram export kwargs
         
         global_multi_session_context = IdentifyingContext(format_name='kdiba', num_sessions=num_sessions) # some global context across all of the sessions, not sure what to put here.
         active_context = global_multi_session_context
@@ -4012,31 +4792,48 @@ class AcrossSessionsVisualizations:
 
         common_scatter_kwargs = dict(point_colors='#33333333', defer_render=True) | kwargs
         
-        ## Long Track Replay|Laps FR Figure
-        neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=long_col_names, inplace=False)
-        x_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[0]].items()} 
-        y_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[1]].items()}
-        fig_L, ax_L, active_display_context_L = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='long'), prepare_for_publication=prepare_for_publication, **common_scatter_kwargs)
+        _pub_rc = PhoPublicationFigureHelper.rc_context_kwargs(prepare_for_publication=True) if prepare_for_publication else {}
+        with mpl.rc_context(_pub_rc):
+            ## Long Track Replay|Laps FR Figure
+            neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=long_col_names, inplace=False).copy()
+            # same defaults/colors as across_sessions_firing_rate_index_figure (LdC/SdC = LxC/SxC edge emphasis)
+            neuron_replay_stats_df['point_colors'] = '#33333333'
+            neuron_replay_stats_df['edgecolors'] = '#33333300'
+            if 'active_set_membership_from_user_annotations' in neuron_replay_stats_df:
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'LxC', 'edgecolors'] = '#0000B3'
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'SxC', 'edgecolors'] = '#9C0000'
+            track_scatter_kwargs = common_scatter_kwargs | dict(point_colors=neuron_replay_stats_df['point_colors'].to_numpy(), edgecolors=neuron_replay_stats_df['edgecolors'].to_numpy(), zorder=5)
+            x_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[0]].items()} 
+            y_frs = {k:v for k,v in neuron_replay_stats_df[long_col_names[1]].items()}
+            fig_L, ax_L, active_display_context_L = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='long'), prepare_for_publication=prepare_for_publication, **track_scatter_kwargs)
 
-        ## Short Track Replay|Laps FR Figure
-        neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=short_col_names, inplace=False)
-        x_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[0]].items()} 
-        y_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[1]].items()}
-        fig_S, ax_S, active_display_context_S = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='short'), prepare_for_publication=prepare_for_publication, **common_scatter_kwargs)
+            ## Short Track Replay|Laps FR Figure
+            neuron_replay_stats_df = neuron_replay_stats_table.dropna(subset=short_col_names, inplace=False).copy()
+            # same defaults/colors as across_sessions_firing_rate_index_figure (LdC/SdC = LxC/SxC edge emphasis)
+            neuron_replay_stats_df['point_colors'] = '#33333333'
+            neuron_replay_stats_df['edgecolors'] = '#33333300'
+            if 'active_set_membership_from_user_annotations' in neuron_replay_stats_df:
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'LxC', 'edgecolors'] = '#0000B3'
+                neuron_replay_stats_df.loc[neuron_replay_stats_df['active_set_membership_from_user_annotations'] == 'SxC', 'edgecolors'] = '#9C0000'
+            track_scatter_kwargs = common_scatter_kwargs | dict(point_colors=neuron_replay_stats_df['point_colors'].to_numpy(), edgecolors=neuron_replay_stats_df['edgecolors'].to_numpy(), zorder=5)
+            x_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[0]].items()} 
+            y_frs = {k:v for k,v in neuron_replay_stats_df[short_col_names[1]].items()}
+            fig_S, ax_S, active_display_context_S = _plot_single_track_firing_rate_compare(x_frs, y_frs, active_context=final_context.adding_context_if_missing(filter_name='short'), prepare_for_publication=prepare_for_publication, **track_scatter_kwargs)
 
-        ## Fit both the axes:
-        fit_both_axes(ax_L, ax_S)
+            ## Fit both the axes:
+            fit_both_axes(ax_L, ax_S)
 
-        def _perform_write_to_file_callback():
-            ## Captures: save_figure_kwargs
-            active_out_figure_paths_L, *args_L = cls.output_figure(active_display_context_L, fig_L, **save_figure_kwargs)
-            active_out_figure_paths_S, *args_S = cls.output_figure(active_display_context_S, fig_S, **save_figure_kwargs)
-            return (active_out_figure_paths_L + active_out_figure_paths_S)
+            def _perform_write_to_file_callback():
+                ## Captures: save_figure_kwargs
+                active_out_figure_paths_L, *args_L = cls.output_figure(active_display_context_L, fig_L, **save_figure_kwargs)
+                active_out_figure_paths_S, *args_S = cls.output_figure(active_display_context_S, fig_S, **save_figure_kwargs)
+                return (active_out_figure_paths_L + active_out_figure_paths_S)
 
-        if save_figure:
-            active_out_figure_paths = _perform_write_to_file_callback()
-        else:
-            active_out_figure_paths = []
+            if save_figure:
+                active_out_figure_paths = _perform_write_to_file_callback()
+            else:
+                active_out_figure_paths = []
+        ## END with mpl.rc_context(_pub_rc)...
 
         graphics_output_dict = MatplotlibRenderPlots(name='across_sessions_long_and_short_firing_rate_replays_v_laps', figures=(fig_L, fig_S), axes=(ax_L, ax_S), context=(active_display_context_L, active_display_context_S), plot_data={'context': (active_display_context_L, active_display_context_S)}, saved_figures=active_out_figure_paths)
 
@@ -4213,12 +5010,26 @@ class ExportValueNameCleaner:
             'qclu': '[1, 2, 4, 6, 7, 8, 9]',
             'frateThresh': '2.0'}
         
+        Variant example (track-body peaks-only runs append a parser-safe '-variant_trackBodyPeakOnly' segment):
+            split_dict = cls.parse_comparable_custom_replay_name_to_separate_columns(comparable_custom_replay_name= 'withNormalComputedReplays-qclu_[1, 2, 4, 6, 7, 8, 9]-frateThresh_2.0-variant_trackBodyPeakOnly')
+
+            {'replayMethod': 'withNormalComputedReplays',
+            'qclu': '[1, 2, 4, 6, 7, 8, 9]',
+            'frateThresh': '2.0',
+            'variant': 'trackBodyPeakOnly'}
+        
         """
         replay_name, *split_parts = comparable_custom_replay_name.split('-')
         split_dict = {'replayMethod': replay_name}
         for a_part in split_parts:
-            a_key, a_value = a_part.split('_', maxsplit=1)
-            split_dict[a_key] = a_value
+            if '_' in a_part:
+                a_key, a_value = a_part.split('_', maxsplit=1)
+                split_dict[a_key] = a_value
+            else:
+                ## unknown extra segment without a key_value underscore separator (e.g. a bare suffix) -- store it under its own name so parsing doesn't fail:
+                split_dict[a_part] = ''
+        ## END for a_part in split_parts...
+
         return split_dict
 
 
@@ -4249,7 +5060,7 @@ class ExportValueNameCleaner:
 
 
 
-@metadata_attributes(short_name=None, tags=['perfmnc', 'perfmnc_sesssion', 'specific'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-08-28 08:06', related_items=[])
+@metadata_attributes(short_name=None, tags=['perfmnc', 'perfmnc_session', 'specific'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-08-28 08:06', related_items=[])
 class PerfmncMeasures:
     """ 2025-08-28 - Session-scale lap time bin context-decoding performance (percent of lap time bins that decode to the correct context)
      
@@ -4261,17 +5072,18 @@ class PerfmncMeasures:
         perfmnc_session_df
 
     """
-    @function_attributes(short_name=None, tags=['perfmnc', 'perfmnc_sesssion'], input_requires=[], output_provides=[], uses=['ExportValueNameCleaner.split_custom_replay_name_col_to_replayMethod_qclu_frateThresh_cols'], used_by=[], creation_date='2025-08-27 00:32', related_items=[])
+    @function_attributes(short_name=None, tags=['perfmnc', 'perfmnc_session'], input_requires=[], output_provides=[], uses=['cls.post_load_fixup_df', 'ExportValueNameCleaner.split_custom_replay_name_col_to_replayMethod_qclu_frateThresh_cols'], used_by=[], creation_date='2025-08-27 00:32', related_items=[])
     @classmethod
-    def find_and_load_most_recent_parsed_csv_files_df(cls, most_recent_parsed_csv_files_df: pd.DataFrame, debug_print=False, cuttoff_date: Optional[datetime]=None) -> pd.DataFrame:
-        """ 
+    def find_and_load_most_recent_parsed_csv_files_df(cls, most_recent_parsed_csv_files_df: pd.DataFrame, debug_print=False, cuttoff_date: Optional[datetime]=None, should_delete_broken_CSVs: bool=False) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """ Finds the exported .csv files produced by `pyphoplacecellanalysis.Analysis.Decoder.context_dependent.GenericDecoderDictDecodedEpochsDictResult.export_csvs(...)` when `should_export_session_correct_decoded_time_bin_performance_df == True`
+        
+        Usage:
         
         perfmnc_session_df: pd.DataFrame = find_and_load_most_recent_parsed_csv_files_df(most_recent_parsed_csv_files_df=most_recent_parsed_csv_files_df)
         perfmnc_session_df
         
         """
-        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import ExportValueNameCleaner
-        
+        invalid_CSV_paths = []
         ## INPUTS: most_recent_parsed_csv_files_df
         most_recent_parsed_perfmnc_session_csv_files_df: pd.DataFrame = deepcopy(most_recent_parsed_csv_files_df).pho.constrain_df_cols(file_type='perfmnc_session')
         if cuttoff_date is not None:
@@ -4293,33 +5105,82 @@ class PerfmncMeasures:
             if a_row.path.exists() and a_row.path.is_file():
                 ## load the CSV
                 loaded_df: pd.DataFrame = pd.read_csv(a_row.path)
-                loaded_df['custom_replay_name'] = a_row.custom_replay_name
-                loaded_dfs.append(loaded_df)
+                if len(loaded_df) > 0:
+                    loaded_df['custom_replay_name'] = a_row.custom_replay_name
+                    loaded_dfs.append(loaded_df)
+                else:
+                    # invalid .csv, it should just be deleted
+                    print(f'WARN: CSV a_row.path: "{a_row.path}" has ZERO ROWS. It is INVALID and will thus be DELETED.')
+                    invalid_CSV_paths.append(a_row.path)
+                    
                 if debug_print:
                     print(a_row.path)
+        ## END for a_row in most_recent_parsed_perfmnc_session_csv_files_df.itertuples()...
 
 
         perfmnc_session_df: pd.DataFrame = pd.concat(loaded_dfs)
+        (perfmnc_per_session_df, perfmnc_per_indv_epochs_df) = cls.post_load_fixup_df(perfmnc_session_df=perfmnc_session_df)
+
+        if should_delete_broken_CSVs:
+            ## do the dlete
+            print(f'WARN: DELETING {len(invalid_CSV_paths)} invalid CSV paths (empty files).\ninvalid_CSV_paths: {invalid_CSV_paths}...')
+            for a_path in invalid_CSV_paths:
+                try:
+                    if isinstance(a_path, str):
+                        a_path = Path(a_path)
+                    a_path.unlink(missing_ok=False)
+                    
+                except Exception as e:
+                    print(f'ERR: encountered exception e: {e} while trying to delete "{a_path}"')
+                    raise
+            ## END for a_path in invalid_CSV_paths...
+
+        else:
+            print(f'should_delete_broken_CSVs is False, so not deleting, but invalid_CSV_paths: {invalid_CSV_paths}.')
+
+        return (perfmnc_per_session_df, perfmnc_per_indv_epochs_df)	
+
+
+
+    @function_attributes(short_name=None, tags=['fixup'], input_requires=[], output_provides=[], uses=[], used_by=['cls.find_and_load_most_recent_parsed_csv_files_df'], creation_date='2025-10-23 08:28', related_items=[])
+    @classmethod
+    def post_load_fixup_df(cls, perfmnc_session_df: pd.DataFrame):
+        """ 
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import PerfmncMeasures
+        
+        (perfmnc_per_session_df, perfmnc_per_indv_epochs_df) = PerfmncMeasures.post_load_fixup_df(perfmnc_session_df=perfmnc_session_df)
+        
+        """
+        from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import ExportValueNameCleaner
+        from neuropy.core.user_annotations import UserAnnotationsManager
+        
+        session_shortname_to_full_name_dict: Dict[str, str] = {a_ctxt.session_name:a_ctxt.get_description(subset_includelist=a_ctxt._get_session_context_keys(), separator='_') for a_ctxt in UserAnnotationsManager.get_all_known_sessions()} 
+        
         drop_column_name = list(perfmnc_session_df.columns)[0]
         perfmnc_session_df = perfmnc_session_df.drop(columns=drop_column_name).reset_index(drop=True) ## drop first column like 'Unnamed: 0'
         perfmnc_session_df = perfmnc_session_df.pho.constrain_df_cols(known_named_decoding_epochs_type='laps') ## HARDCODED
-        perfmnc_session_df = perfmnc_session_df.sort_values(['custom_replay_name', 'time_bin_size', 'session_name', 'parent_epoch_id']).reset_index(drop=True)
+        perfmnc_session_df = perfmnc_session_df.sort_values([col for col in ['custom_replay_name', 'time_bin_size', 'session_name', 'parent_epoch_id'] if col in perfmnc_session_df]).reset_index(drop=True)
 
         ## Split custom_replay_name column to separate columns:
         perfmnc_session_df = ExportValueNameCleaner.split_custom_replay_name_col_to_replayMethod_qclu_frateThresh_cols(perfmnc_session_df)
+        perfmnc_session_df['animal'] = perfmnc_session_df['session_name'].map(lambda x: session_shortname_to_full_name_dict[x].split('_')[1])
 
         ## split on record type:        
         _out_dfs_dict = perfmnc_session_df.pho.partition_df_dict('record_type')
-        perfmnc_per_indv_epochs_df = _out_dfs_dict['epoch'].drop(columns=['worse_percent_correct', 'percent_correct_pre', 'n_correct_pre', 'n_total_pre', 'percent_correct_post', 'n_correct_post', 'n_total_post'])
+        perfmnc_per_indv_epochs_df = _out_dfs_dict['epoch'].drop(columns=['worse_percent_correct', 'percent_correct_pre', 'n_correct_pre', 'n_total_pre', 'percent_correct_post', 'n_correct_post', 'n_total_post']) # 'pefmnc_measured_post_prob_median', 'pefmnc_measured_post_prob', 'pefmnc_measured_post_prob_median', ''
         perfmnc_per_session_df = _out_dfs_dict['all_epochs'].drop(columns=['percent_correct', 'n_correct', 'n_total', 'pre_post_delta_category', 'parent_epoch_id'])
         perfmnc_per_session_df['percent_correct_diff'] = perfmnc_per_session_df['percent_correct_post'] - perfmnc_per_session_df['percent_correct_pre'] # (-1: always short, 0.0: neutral, +1 always long)
-        
-        return (perfmnc_per_session_df, perfmnc_per_indv_epochs_df)	
-    
+
+        ## Add extra columns:        
+        # perfmnc_per_indv_epochs_df['animal'] = perfmnc_per_indv_epochs_df['session_name'].map(lambda x: session_shortname_to_full_name_dict[x].split('_')[1])
+        # perfmnc_per_indv_epochs_df
+        return (perfmnc_per_session_df, perfmnc_per_indv_epochs_df)
+
+
 
     @function_attributes(short_name=None, tags=['plotly', 'figure'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-08-28 17:26', related_items=[])
     @classmethod
-    def plot_per_indiv(cls, perfmnc_per_indv_epochs_df: pd.DataFrame, time_bin_size:float=1.0, qclu='[1, 2, 4, 6, 7, 8, 9]'):
+    def plot_per_indiv(cls, perfmnc_per_indv_epochs_df: pd.DataFrame, time_bin_size:float=1.0, qclu='[1, 2, 4, 6, 7, 8, 9]', correct_score_col_name: str = 'percent_correct'):
         """ 
         
         """
@@ -4327,8 +5188,11 @@ class PerfmncMeasures:
         import plotly.express as px
         
         extra_plot_cmd_kwargs = dict(
-                                    opacity=0.5,
+                                    # opacity=0.9,
                                     # barmode='group',
+                                    # range_y = [0,1],
+                                    # facet_col='animal',
+                                    # color='time_bin_size',
         )
 
         active_df = deepcopy(perfmnc_per_indv_epochs_df)
@@ -4344,7 +5208,11 @@ class PerfmncMeasures:
                     # extra_plot_cmd_kwargs['color'] = 'time_bin_size'
                     pass
         
-        fig = px.bar(active_df, x='parent_epoch_id', y='percent_correct', facet_row='session_name', **extra_plot_cmd_kwargs) # , facet_col='qclu'
+        # fig = px.bar(active_df, x='parent_epoch_id', y='percent_correct', facet_row='session_name', **extra_plot_cmd_kwargs) # , facet_col='qclu'
+        fig = px.scatter(active_df, x='parent_epoch_id', y=correct_score_col_name, facet_row='session_name', **extra_plot_cmd_kwargs)
+        # fig = px.box(active_df, x='parent_epoch_id', y='percent_correct', facet_row='session_name', **extra_plot_cmd_kwargs)
+        # fig = fig.update_yaxes(matches='y', range=[0,1])
+        # fig = fig.update_layout(facet_row_spacing=0.02)
         fig = fig.update_layout(
             height=1600,
             xaxis=dict(showgrid=True, showline=True, mirror=True, linewidth=1, linecolor='black'),
@@ -4353,16 +5221,32 @@ class PerfmncMeasures:
         )
         # fig.update_yaxes(matches='y')
         fig = fig.update_yaxes(range=[0,1], matches='y', dtick=0.2, showgrid=True, gridcolor="grey", showline=True, mirror=True, linewidth=1, linecolor='black')
+        fig = fig.for_each_yaxis(lambda yaxis: yaxis.update(range=[0,1]))
 
         # Add horizontal line at y=0.5
         fig.add_hline(y=0.5, line_dash="dash", line_color="red", opacity=0.7)
 
 
         session_names = np.unique(active_df['session_name'].to_numpy())
+        if 'animal' in perfmnc_per_indv_epochs_df.columns:
+            session_animal_names = np.unique(active_df.apply(lambda x: '<br>'.join(x[['animal', 'session_name']].astype(str)), axis=1).to_numpy()) # .map(lambda x: x.str.join('\n'))
+            assert len(session_animal_names) == len(session_names)
+        else:
+            session_animal_names = None
+
         num_sessions: int = len(session_names)
         for i in np.arange(num_sessions):
             # Update y-axis labels for each facet row
-            fig = fig.update_yaxes(title_text=session_names[i], row=(i+1), col=1, title_font=dict(size=10))
+            
+            if session_animal_names is not None:
+                title_text: str = session_animal_names[i]
+            else:
+                title_text: str = session_names[i]
+                
+            # if 'animal' in perfmnc_per_indv_epochs_df.columns:
+            #     title_text = f"{title_text}"
+            
+            fig = fig.update_yaxes(range=[0,1], title_text=title_text, row=(i+1), col=1, title_font=dict(size=10))
             # fig = fig.add_annotation(xref="paper", yref="y"+str(i+1), 
             #                 x=-0.05, y=0.5,  # position on left of the row
             #                 text=session_names[i],
@@ -4370,7 +5254,7 @@ class PerfmncMeasures:
             #                 )
             # Change the bar mode
             # fig = fig.update_layout(barmode='group')
-
+        ## END for i in np.arange(num_sessions)...
 
 
         return fig
@@ -4378,10 +5262,18 @@ class PerfmncMeasures:
 
     @function_attributes(short_name=None, tags=['plotly', 'figure'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-08-28 17:26', related_items=[])
     @classmethod
-    def plot_per_session(cls, perfmnc_per_session_df: pd.DataFrame, time_bin_size:float=None, qclu='[1, 2, 4, 6, 7, 8, 9]', worst_only=True):
+    def plot_per_session(cls, perfmnc_per_session_df: pd.DataFrame, time_bin_size:float=None, qclu='[1, 2, 4, 6, 7, 8, 9]', x_col_name=None, correct_score_col_name: str = 'worse_percent_correct', worst_only: Optional[bool] = None):
         """ 
         
+        , correct_score_col_name: str = 'worse_percent_correct'
+        , correct_score_col_name: str = 'percent_correct'
+        , correct_score_col_name: str = 'pefmnc_measured_post_prob_median'/'pefmnc_measured_post_prob'
+        
+        Deprecated:
+            worst_only — prefer correct_score_col_name / x_col_name. If both are provided, worst_only is ignored.
+        
         """
+        import warnings
         import plotly.io as pio
         import plotly.express as px
 
@@ -4402,12 +5294,32 @@ class PerfmncMeasures:
                     extra_plot_cmd_kwargs['facet_col'] = 'time_bin_size' ## facet on the time bin size
                     # extra_plot_cmd_kwargs['color'] = 'time_bin_size'
                     pass
-                
-        if worst_only:
-            fig = px.scatter(active_df, x='time_bin_size', y='worse_percent_correct', color='session_name', **extra_plot_cmd_kwargs) # , facet_col='qclu'
+
+        if not x_col_name:
+            x_col_name = None
+
+        if worst_only is not None:
+            # Apply deprecated worst_only only when score/x were left at release defaults; otherwise prefer explicit kwargs.
+            using_default_score_and_x: bool = (x_col_name is None) and (correct_score_col_name == 'worse_percent_correct')
+            if using_default_score_and_x:
+                warnings.warn('PerfmncMeasures.plot_per_session: worst_only is deprecated; use correct_score_col_name / x_col_name instead.', DeprecationWarning, stacklevel=2)
+                if worst_only:
+                    correct_score_col_name = 'worse_percent_correct'
+                else:
+                    correct_score_col_name = 'percent_correct'
+            else:
+                warnings.warn('PerfmncMeasures.plot_per_session: worst_only is deprecated and ignored because correct_score_col_name / x_col_name were provided.', DeprecationWarning, stacklevel=2)
+
+        if (correct_score_col_name in ('percent_correct', 'pefmnc_measured_post_prob_median', 'pefmnc_measured_post_prob' )):
+            if x_col_name is None:
+                x_col_name = 'parent_epoch_id'            
+
+            fig = px.bar(active_df, x=x_col_name, y=correct_score_col_name, facet_row='session_name', **extra_plot_cmd_kwargs)
         else:
-            fig = px.bar(active_df, x='parent_epoch_id', y='percent_correct', facet_row='session_name', **extra_plot_cmd_kwargs)
-            
+            if x_col_name is None:
+                x_col_name = 'time_bin_size'
+            fig = px.scatter(active_df, x=x_col_name, y=correct_score_col_name, color='session_name', **extra_plot_cmd_kwargs) # , facet_col='qclu'
+
         fig = fig.update_layout(
             height=1400,
             xaxis=dict(showgrid=True, showline=True, mirror=True, linewidth=1, linecolor='black'),
@@ -4438,6 +5350,986 @@ class AcrossSessionHelpers:
     
     
     """
+
+
+    @function_attributes(short_name=None, tags=['bapun', 'across_sessions', 'collected_outputs'], input_requires=[], output_provides=[], uses=['load_bapun_across_sessions_exported_files'], used_by=[], creation_date='2026-11-27 17:00', related_items=['load_bapun_across_sessions_exported_files'])
+    @classmethod
+    def load_bapun_across_sessions_exported_files(cls, collected_outputs_directory: Optional[Path] = None, cuttoff_date: Optional[datetime] = None, debug_print: bool = False) -> Tuple[Dict[str, pd.DataFrame], pd.DataFrame]:
+        """Thin wrapper around module-level ``load_bapun_across_sessions_exported_files`` for notebook discoverability."""
+        return load_bapun_across_sessions_exported_files(collected_outputs_directory=collected_outputs_directory, cuttoff_date=cuttoff_date, debug_print=debug_print)
+
+
+    @function_attributes(short_name=None, tags=['shuffle', 'columns'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-10-28 12:48', related_items=['_subfn_perform_add_merged_complete_epoch_stats_df'])
+    @classmethod
+    def prepare_epoch_score_shuffle_transfer_columns(cls, shuffle_df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
+        """Adds `best_overall_*_z` columns and returns shuffle-score transfer column names (z/p/n_extreme), not raw `{metric}_{decoder}` scores."""
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.MultiContextComputationFunctions.SequenceBasedComputations import DEFAULT_SHUFFLE_DECODER_NAMES, SCORE_EXTREME_MODE
+
+        shuffle_df = deepcopy(shuffle_df)
+        decoder_names: List[str] = list(DEFAULT_SHUFFLE_DECODER_NAMES)
+        ## Union SCORE_EXTREME_MODE with V2 shuffle metric names so ss2_* transfer even if SCORE_EXTREME_MODE lags:
+        metric_names: List[str] = list(dict.fromkeys(list(SCORE_EXTREME_MODE.keys()) + list(SpatialSubsequenceExtraction.SHUFFLE_V2_METRIC_NAMES)))
+        transfer_col_names: List[str] = []
+
+        for col in ('wcorr_z_long', 'wcorr_z_short'):
+            if col in shuffle_df.columns:
+                transfer_col_names.append(col)
+        ## END for col in ('wcorr_z_long', 'wcorr_z_short')....
+
+        if ('wcorr_z_long' in shuffle_df.columns) and ('wcorr_z_short' in shuffle_df.columns):
+            if 'best_overall_wcorr_z' not in shuffle_df.columns:
+                shuffle_df['best_overall_wcorr_z'] = np.nanmax(np.abs(shuffle_df[['wcorr_z_long', 'wcorr_z_short']]), axis=1)
+            transfer_col_names.append('best_overall_wcorr_z')
+
+        for metric_name in metric_names:
+            z_cols = [f'{metric_name}_z_{decoder_name}' for decoder_name in decoder_names if (f'{metric_name}_z_{decoder_name}' in shuffle_df.columns)]
+            for kind in ('z', 'p', 'n_extreme'):
+                for decoder_name in decoder_names:
+                    col = f'{metric_name}_{kind}_{decoder_name}'
+                    if col in shuffle_df.columns:
+                        transfer_col_names.append(col)
+                ## END for decoder_name in decoder_names....
+            ## END for kind in ('z', 'p', 'n_extreme')....
+            if (len(z_cols) > 0) and (metric_name != 'wcorr'):
+                best_col: str = f'best_overall_{metric_name}_z'
+                if best_col not in shuffle_df.columns:
+                    shuffle_df[best_col] = np.nanmax(np.abs(shuffle_df[z_cols]), axis=1)
+                transfer_col_names.append(best_col)
+        ## END for metric_name in metric_names....
+
+        seen_col_names = set()
+        unique_transfer_col_names: List[str] = []
+        for col in transfer_col_names:
+            if col not in seen_col_names:
+                seen_col_names.add(col)
+                unique_transfer_col_names.append(col)
+        ## END for col in transfer_col_names....
+
+        return shuffle_df, unique_transfer_col_names
+
+
+    @function_attributes(short_name=None, tags=['shuffle', 'FAT', 'merge'], input_requires=[], output_provides=[], uses=['prepare_epoch_score_shuffle_transfer_columns', 'ExportValueNameCleaner'], used_by=[], creation_date='2026-10-28 13:00', related_items=['prepare_epoch_score_shuffle_transfer_columns'])
+    @classmethod
+    def merge_epoch_score_shuffle_onto_fat_df(cls, fat_df: pd.DataFrame, shuffle_df: Optional[pd.DataFrame], debug_print: bool=True) -> pd.DataFrame:
+        """Left-merge wide epoch-score shuffle z/p/n_extreme columns onto FAT PBE rows by session, replay, time_bin_size, and epoch start.
+
+        Does not overwrite columns already on FAT. Laps / unmatched rows stay NaN. `per_time_bin` PBE rows match via `parent_epoch_start_t`.
+        """
+        if (fat_df is None) or (len(fat_df) == 0) or (shuffle_df is None) or (len(shuffle_df) == 0):
+            return fat_df
+
+        n_rows_before: int = len(fat_df)
+        shuffle_df, transfer_col_names = cls.prepare_epoch_score_shuffle_transfer_columns(shuffle_df)
+        transfer_col_names = [c for c in transfer_col_names if c not in fat_df.columns]
+        if len(transfer_col_names) == 0:
+            if debug_print:
+                print('WARN: merge_epoch_score_shuffle_onto_fat_df: no new shuffle transfer columns to add; skipping.')
+            return fat_df
+
+        left_join_col: Optional[str] = None
+        for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start'):
+            if a_candidate_col in fat_df.columns:
+                left_join_col = a_candidate_col
+                break
+        ## END for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start')....
+
+        if left_join_col is None:
+            if debug_print:
+                print('WARN: merge_epoch_score_shuffle_onto_fat_df: FAT_df missing epoch-start join column; skipping.')
+            return fat_df
+
+        ## Slim join frame only: do not deepcopy the full FAT table. Transfer columns are written onto fat_df in place.
+        left_col_names: List[str] = [c for c in ('session_name', 'custom_replay_name', 'time_bin_size', 'known_named_decoding_epochs_type') if c in fat_df.columns]
+        if left_join_col not in left_col_names:
+            left_col_names.append(left_join_col)
+        left_df: pd.DataFrame = fat_df.loc[:, left_col_names].copy()
+        right_df: pd.DataFrame = deepcopy(shuffle_df)
+        for a_df in (left_df, right_df):
+            if 'session_name' in a_df.columns:
+                a_df['session_name'] = a_df['session_name'].astype(str).str.replace('_', '-')
+            if 'custom_replay_name' in a_df.columns:
+                a_df['custom_replay_name'] = a_df['custom_replay_name'].astype(str)
+                a_df['custom_replay_name'] = ExportValueNameCleaner.clean_all(name_list=a_df['custom_replay_name'].to_list(), return_only_unique=False)
+                a_df['custom_replay_name'] = a_df['custom_replay_name'].str.replace('_', '-')
+            if 'time_bin_size' in a_df.columns:
+                a_df['time_bin_size'] = pd.to_numeric(a_df['time_bin_size'], errors='coerce')
+        ## END for a_df in (left_df, right_df)....
+
+        if 'start' not in right_df.columns:
+            if debug_print:
+                print('WARN: merge_epoch_score_shuffle_onto_fat_df: shuffle_df missing "start"; skipping.')
+            return fat_df
+
+        left_df['_shuffle_join_start'] = pd.to_numeric(left_df[left_join_col], errors='coerce')
+        right_df['_shuffle_join_start'] = pd.to_numeric(right_df['start'], errors='coerce')
+        join_keys: List[str] = ['_shuffle_join_start']
+        for a_key in ('session_name', 'custom_replay_name', 'time_bin_size'):
+            if (a_key in left_df.columns) and (a_key in right_df.columns):
+                join_keys.append(a_key)
+        ## END for a_key in ('session_name', 'custom_replay_name', 'time_bin_size')....
+
+        if 'known_named_decoding_epochs_type' in left_df.columns:
+            is_pbe_row = left_df['known_named_decoding_epochs_type'].isin(['pbe', 'ripple'])
+        else:
+            if debug_print:
+                print('WARN: merge_epoch_score_shuffle_onto_fat_df: FAT_df missing known_named_decoding_epochs_type; merging all rows.')
+            is_pbe_row = pd.Series(True, index=left_df.index)
+
+        n_pbe_rows: int = int(is_pbe_row.sum())
+        if n_pbe_rows == 0:
+            if debug_print:
+                print('WARN: merge_epoch_score_shuffle_onto_fat_df: no PBE/ripple rows on FAT_df; skipping.')
+            return fat_df
+
+        right_subset: pd.DataFrame = right_df[join_keys + transfer_col_names].drop_duplicates(subset=join_keys, keep='first')
+        left_pbe: pd.DataFrame = left_df.loc[is_pbe_row, join_keys].copy()
+        left_pbe = left_pbe.reset_index(names='_orig_index')
+        merged_pbe: pd.DataFrame = left_pbe.merge(right_subset, how='left', on=join_keys)
+        if len(merged_pbe) != len(left_pbe):
+            raise ValueError(f'merge_epoch_score_shuffle_onto_fat_df: left-merge changed PBE row count ({len(left_pbe)} -> {len(merged_pbe)}); refusing to apply')
+
+        for a_col in transfer_col_names:
+            fat_df[a_col] = np.nan
+            fat_df.loc[merged_pbe['_orig_index'].to_numpy(), a_col] = merged_pbe[a_col].to_numpy()
+        ## END for a_col in transfer_col_names....
+
+        if len(fat_df) != n_rows_before:
+            raise ValueError(f'merge_epoch_score_shuffle_onto_fat_df: FAT row count changed ({n_rows_before} -> {len(fat_df)}); refusing to apply')
+        n_matched: int = int(fat_df.loc[left_df.index[is_pbe_row], transfer_col_names[0]].notna().sum())
+        if debug_print:
+            print(f'merge_epoch_score_shuffle_onto_fat_df: matched {n_matched}/{n_pbe_rows} PBE/ripple rows using left start col "{left_join_col}" and join keys {join_keys}; added {len(transfer_col_names)} columns.')
+        return fat_df
+
+
+    @function_attributes(short_name=None, tags=['flickering', 'FAT', 'merge', 'PBE'], input_requires=[], output_provides=[], uses=['ExportValueNameCleaner'], used_by=[], creation_date='2026-11-27 17:40', related_items=['merge_epoch_score_shuffle_onto_fat_df'])
+    @classmethod
+    def merge_pbe_flickering_onto_fat_df(cls, fat_df: pd.DataFrame, pbe_flickering_df: Optional[pd.DataFrame], preferred_source_tbin: float = 0.025, start_tol_sec: float = 0.05, debug_print: bool = True) -> pd.DataFrame:
+        """Left-merge PBE flickering epoch metrics onto FAT rows by session/replay/start, with cross-tbin asof fallback.
+
+        Exact match on `(session_name, custom_replay_name, time_bin_size, start)` when the FAT row's tbin exists in
+        `pbe_flickering_df`. Otherwise nearest-start asof merge from `preferred_source_tbin` (default 0.025) so 25 ms
+        flickering labels annotate 75 ms Figure-4 PBE rows without changing FAT row counts.
+        """
+        if (fat_df is None) or (len(fat_df) == 0) or (pbe_flickering_df is None) or (len(pbe_flickering_df) == 0):
+            return fat_df
+
+        n_rows_before: int = len(fat_df)
+        right_df: pd.DataFrame = deepcopy(pbe_flickering_df)
+        if 'epoch_type' in right_df.columns:
+            right_df = right_df[right_df['epoch_type'].astype(str).str.lower().isin(['pbe', 'ripple'])].copy()
+        if len(right_df) == 0:
+            if debug_print:
+                print('WARN: merge_pbe_flickering_onto_fat_df: no pbe/ripple rows in pbe_flickering_df; skipping.')
+            return fat_df
+
+        reserved_join_cols = {'session_name', 'custom_replay_name', 'time_bin_size', 'start', 'stop', 'epoch_type', 'label', 'epoch_idx',
+                              'delta_aligned_start_t', 'pre_post_delta_category', 'session', 'animal', 'exper_name', 'day_date'}
+        transfer_col_names: List[str] = [c for c in right_df.columns if (c not in reserved_join_cols) and (c not in fat_df.columns) and (not str(c).startswith('Unnamed'))]
+        if len(transfer_col_names) == 0:
+            if debug_print:
+                print('WARN: merge_pbe_flickering_onto_fat_df: no new flickering transfer columns to add; skipping.')
+            return fat_df
+
+        left_join_col: Optional[str] = None
+        for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start'):
+            if a_candidate_col in fat_df.columns:
+                left_join_col = a_candidate_col
+                break
+        ## END for a_candidate_col in ('parent_epoch_start_t', 'epoch_start_t', 'ripple_start_t', 'start')....
+        if left_join_col is None:
+            if debug_print:
+                print('WARN: merge_pbe_flickering_onto_fat_df: FAT_df missing epoch-start join column; skipping.')
+            return fat_df
+        if 'start' not in right_df.columns:
+            if debug_print:
+                print('WARN: merge_pbe_flickering_onto_fat_df: pbe_flickering_df missing "start"; skipping.')
+            return fat_df
+
+        ## Slim join frame only: do not deepcopy the full FAT table. Transfer columns are written onto fat_df in place.
+        left_col_names: List[str] = [c for c in ('session_name', 'custom_replay_name', 'time_bin_size', 'known_named_decoding_epochs_type') if c in fat_df.columns]
+        if left_join_col not in left_col_names:
+            left_col_names.append(left_join_col)
+        left_df: pd.DataFrame = fat_df.loc[:, left_col_names].copy()
+        for a_df in (left_df, right_df):
+            if 'session_name' in a_df.columns:
+                a_df['session_name'] = a_df['session_name'].astype(str).str.replace('_', '-')
+            if 'custom_replay_name' in a_df.columns:
+                a_df['custom_replay_name'] = a_df['custom_replay_name'].astype(str)
+                a_df['custom_replay_name'] = ExportValueNameCleaner.clean_all(name_list=a_df['custom_replay_name'].to_list(), return_only_unique=False)
+                a_df['custom_replay_name'] = a_df['custom_replay_name'].str.replace('_', '-')
+            if 'time_bin_size' in a_df.columns:
+                a_df['time_bin_size'] = pd.to_numeric(a_df['time_bin_size'], errors='coerce')
+        ## END for a_df in (left_df, right_df)....
+
+        left_df['_flicker_join_start'] = pd.to_numeric(left_df[left_join_col], errors='coerce')
+        right_df['_flicker_join_start'] = pd.to_numeric(right_df['start'], errors='coerce')
+
+        if 'known_named_decoding_epochs_type' in left_df.columns:
+            is_pbe_row = left_df['known_named_decoding_epochs_type'].isin(['pbe', 'ripple'])
+        else:
+            if debug_print:
+                print('WARN: merge_pbe_flickering_onto_fat_df: FAT_df missing known_named_decoding_epochs_type; merging all rows.')
+            is_pbe_row = pd.Series(True, index=left_df.index)
+
+        n_pbe_rows: int = int(is_pbe_row.sum())
+        if n_pbe_rows == 0:
+            if debug_print:
+                print('WARN: merge_pbe_flickering_onto_fat_df: no PBE/ripple rows on FAT_df; skipping.')
+            return fat_df
+
+        for a_col in transfer_col_names:
+            fat_df[a_col] = np.nan
+        ## END for a_col in transfer_col_names....
+
+        left_pbe: pd.DataFrame = left_df.loc[is_pbe_row].copy()
+        left_pbe = left_pbe.reset_index(names='_orig_index')
+        merged_values = pd.DataFrame(index=left_pbe.index, columns=transfer_col_names, data=np.nan)
+        matched_exact = pd.Series(False, index=left_pbe.index)
+
+        exact_join_keys: List[str] = ['_flicker_join_start']
+        for a_key in ('session_name', 'custom_replay_name', 'time_bin_size'):
+            if (a_key in left_pbe.columns) and (a_key in right_df.columns):
+                exact_join_keys.append(a_key)
+        ## END for a_key in ('session_name', 'custom_replay_name', 'time_bin_size')....
+
+        right_exact = right_df[exact_join_keys + transfer_col_names].drop_duplicates(subset=exact_join_keys, keep='first')
+        exact_merged = left_pbe[exact_join_keys + ['_orig_index']].merge(right_exact, how='left', on=exact_join_keys)
+        if len(exact_merged) != len(left_pbe):
+            raise ValueError(f'merge_pbe_flickering_onto_fat_df: exact left-merge changed PBE row count ({len(left_pbe)} -> {len(exact_merged)}); refusing to apply')
+        exact_hit = exact_merged[transfer_col_names[0]].notna()
+        matched_exact.loc[exact_hit.to_numpy()] = True
+        merged_values.loc[exact_hit.to_numpy(), transfer_col_names] = exact_merged.loc[exact_hit.to_numpy(), transfer_col_names].to_numpy()
+
+        # Cross-tbin asof fallback from preferred_source_tbin for unmatched rows
+        unmatched = ~matched_exact
+        n_unmatched: int = int(unmatched.sum())
+        n_asof_matched: int = 0
+        if n_unmatched > 0:
+            preferred_tbin = float(preferred_source_tbin)
+            if 'time_bin_size' in right_df.columns:
+                right_asof_src = right_df[np.isclose(right_df['time_bin_size'].to_numpy(dtype=float), preferred_tbin, atol=1e-9, equal_nan=False)].copy()
+            else:
+                right_asof_src = right_df.copy()
+            if len(right_asof_src) > 0:
+                asof_group_keys = [k for k in ('session_name', 'custom_replay_name') if (k in left_pbe.columns) and (k in right_asof_src.columns)]
+                left_unmatched = left_pbe.loc[unmatched].copy()
+                ## merge_asof forbids nulls on `on` / `by` keys; leave those rows unmatched:
+                left_valid = left_unmatched['_flicker_join_start'].notna()
+                for a_by_key in asof_group_keys:
+                    left_valid = left_valid & left_unmatched[a_by_key].notna()
+                ## END for a_by_key in asof_group_keys...
+                n_skip_left: int = int((~left_valid).sum())
+                left_unmatched = left_unmatched.loc[left_valid].copy()
+                right_valid = right_asof_src['_flicker_join_start'].notna()
+                for a_by_key in asof_group_keys:
+                    right_valid = right_valid & right_asof_src[a_by_key].notna()
+                ## END for a_by_key in asof_group_keys...
+                right_asof_src = right_asof_src.loc[right_valid].copy()
+                if debug_print and (n_skip_left > 0):
+                    print(f'WARN: merge_pbe_flickering_onto_fat_df: skipping {n_skip_left} unmatched left rows with null on/by keys for asof fallback.')
+                if (len(left_unmatched) > 0) and (len(right_asof_src) > 0):
+                    ## Per-group merge_asof (avoids global sort+by monotonic failures):
+                    asof_parts: List[pd.DataFrame] = []
+                    if len(asof_group_keys) > 0:
+                        left_groups = left_unmatched.groupby(asof_group_keys, sort=False, dropna=False)
+                        right_grouped = {k: g for k, g in right_asof_src.groupby(asof_group_keys, sort=False, dropna=False)}
+                        for group_key, left_grp in left_groups:
+                            right_grp = right_grouped.get(group_key)
+                            if (right_grp is None) or (len(right_grp) < 1):
+                                continue
+                            left_grp = left_grp.sort_values('_flicker_join_start', kind='mergesort')
+                            right_grp = right_grp.sort_values('_flicker_join_start', kind='mergesort')
+                            asof_parts.append(pd.merge_asof(
+                                left_grp[['_orig_index', '_flicker_join_start']],
+                                right_grp[['_flicker_join_start'] + transfer_col_names],
+                                on='_flicker_join_start',
+                                direction='nearest', tolerance=float(start_tol_sec),
+                            ))
+                        ## END for group_key, left_grp in left_groups...
+                    else:
+                        left_unmatched = left_unmatched.sort_values('_flicker_join_start', kind='mergesort')
+                        right_asof_src = right_asof_src.sort_values('_flicker_join_start', kind='mergesort')
+                        asof_parts.append(pd.merge_asof(
+                            left_unmatched[['_orig_index', '_flicker_join_start']],
+                            right_asof_src[['_flicker_join_start'] + transfer_col_names],
+                            on='_flicker_join_start',
+                            direction='nearest', tolerance=float(start_tol_sec),
+                        ))
+                    if len(asof_parts) > 0:
+                        asof_merged = pd.concat(asof_parts, axis='index', ignore_index=True)
+                        asof_hit = asof_merged[transfer_col_names[0]].notna()
+                        n_asof_matched = int(asof_hit.sum())
+                        if n_asof_matched > 0:
+                            hit_orig = asof_merged.loc[asof_hit, '_orig_index'].to_numpy()
+                            # map orig index -> left_pbe row position
+                            orig_to_pos = {int(o): i for i, o in enumerate(left_pbe['_orig_index'].to_numpy())}
+                            hit_positions = [orig_to_pos[int(o)] for o in hit_orig]
+                            merged_values.iloc[hit_positions, :] = asof_merged.loc[asof_hit, transfer_col_names].to_numpy()
+                        ## END if n_asof_matched > 0...
+                    ## END if len(asof_parts) > 0...
+                ## END if (len(left_unmatched) > 0) and (len(right_asof_src) > 0)...
+            ## END if len(right_asof_src) > 0...
+        ## END if n_unmatched > 0...
+
+        for a_col in transfer_col_names:
+            fat_df.loc[left_pbe['_orig_index'].to_numpy(), a_col] = merged_values[a_col].to_numpy()
+        ## END for a_col in transfer_col_names....
+
+        # Convenience boolean flags for DataFrameFilter
+        if 'conf_dynamic_class' in fat_df.columns and 'is_flickering_pbe' not in fat_df.columns:
+            fat_df['is_flickering_pbe'] = fat_df['conf_dynamic_class'].astype(str).str.lower().eq('flicker')
+        if 'has_paused_resumed_trajectory' in fat_df.columns and 'is_paused_resumed_pbe' not in fat_df.columns:
+            fat_df['is_paused_resumed_pbe'] = fat_df['has_paused_resumed_trajectory'].fillna(False).astype(bool)
+
+        if len(fat_df) != n_rows_before:
+            raise ValueError(f'merge_pbe_flickering_onto_fat_df: FAT row count changed ({n_rows_before} -> {len(fat_df)}); refusing to apply')
+        n_matched: int = int(fat_df.loc[left_df.index[is_pbe_row], transfer_col_names[0]].notna().sum())
+        if debug_print:
+            print(f'merge_pbe_flickering_onto_fat_df: matched {n_matched}/{n_pbe_rows} PBE/ripple rows (exact={int(matched_exact.sum())}, asof={n_asof_matched}) using left start col "{left_join_col}"; added {len(transfer_col_names)} columns.')
+        return fat_df
+
+
+    @function_attributes(short_name=None, tags=['traj', 'phenotype', 'FAT', 'merge', 'PBE', 'spatial', 'flow'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2026-12-09 07:55', related_items=['merge_pbe_flickering_onto_fat_df', 'classify_both_methods'])
+    @classmethod
+    def merge_pbe_traj_phenotypes_onto_fat_df(cls, fat_df: pd.DataFrame, phenotypes_by_method: Optional[Dict[str, pd.DataFrame]], start_tol_sec: float = 0.05, debug_print: bool = True) -> pd.DataFrame:
+        """Left-merge dual-method traj phenotype labels onto FAT PBE/ripple rows without changing row count.
+
+        ``phenotypes_by_method`` maps method name (``spatial_pli``, ``flow``) -> per-epoch phenotype dataframe from
+        ``classify_both_methods``. Transfer columns are prefixed with ``{method}_`` (e.g. ``flow_phenotype``).
+        Adds ``traj_phenotype_agree`` when both methods are present.
+        """
+        if (fat_df is None) or (len(fat_df) == 0) or (phenotypes_by_method is None) or (len(phenotypes_by_method) == 0):
+            return fat_df
+
+        fat_df = deepcopy(fat_df)
+        n_rows_before: int = len(fat_df)
+
+        left_join_col: Optional[str] = None
+        for a_candidate_col in ('parent_epoch_start_t', 'parent_epoch_start', 'epoch_start_t', 'ripple_start_t', 'start'):
+            if a_candidate_col in fat_df.columns:
+                left_join_col = a_candidate_col
+                break
+        ## END for a_candidate_col in (...)....
+        if left_join_col is None:
+            if debug_print:
+                print('WARN: merge_pbe_traj_phenotypes_onto_fat_df: FAT_df missing epoch-start join column; skipping.')
+            return fat_df
+
+        if 'known_named_decoding_epochs_type' in fat_df.columns:
+            is_pbe_row = fat_df['known_named_decoding_epochs_type'].isin(['pbe', 'ripple'])
+        else:
+            if debug_print:
+                print('WARN: merge_pbe_traj_phenotypes_onto_fat_df: FAT_df missing known_named_decoding_epochs_type; merging all rows.')
+            is_pbe_row = pd.Series(True, index=fat_df.index)
+
+        n_pbe_rows: int = int(is_pbe_row.sum())
+        if n_pbe_rows == 0:
+            if debug_print:
+                print('WARN: merge_pbe_traj_phenotypes_onto_fat_df: no PBE/ripple rows on FAT_df; skipping.')
+            return fat_df
+
+        reserved_cols = {'session_name', 'epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'method', 'start', 'stop', 'label'}
+        phenotype_core_cols = ['phenotype', 'is_concurrent', 'is_time_multiplex', 'is_solo_context', 'is_non_replay',
+                               'n_qualifying_runs', 'n_active_decoders', 'n_active_track_contexts', 'max_concurrent_decoders',
+                               'coverage_frac', 'dominant_track_context', 'best_quality']
+
+        left_pbe = fat_df.loc[is_pbe_row].copy()
+        left_pbe = left_pbe.reset_index(names='_orig_index')
+        if 'session_name' in left_pbe.columns:
+            left_pbe['session_name'] = left_pbe['session_name'].astype(str).str.replace('_', '-', regex=False)
+        left_pbe['_traj_join_start'] = pd.to_numeric(left_pbe[left_join_col], errors='coerce')
+
+        merged_method_phenotype_cols: List[str] = []
+        for method_name, phenotypes_df in phenotypes_by_method.items():
+            if (phenotypes_df is None) or (len(phenotypes_df) == 0):
+                continue
+            method_key = str(method_name).strip()
+            right_df = deepcopy(phenotypes_df)
+            if 'session_name' in right_df.columns:
+                right_df['session_name'] = right_df['session_name'].astype(str).str.replace('_', '-', regex=False)
+            if 'parent_epoch_start' not in right_df.columns:
+                if debug_print:
+                    print(f'WARN: merge_pbe_traj_phenotypes_onto_fat_df: phenotypes for {method_key} missing parent_epoch_start; skipping.')
+                continue
+            right_df['_traj_join_start'] = pd.to_numeric(right_df['parent_epoch_start'], errors='coerce')
+
+            transfer_src_cols = [c for c in phenotype_core_cols if c in right_df.columns]
+            if len(transfer_src_cols) == 0:
+                transfer_src_cols = [c for c in right_df.columns if (c not in reserved_cols) and (not str(c).startswith('_')) and (c not in fat_df.columns)]
+            if len(transfer_src_cols) == 0:
+                continue
+
+            prefixed = {c: f'{method_key}_{c}' for c in transfer_src_cols}
+            right_xfer = right_df[['_traj_join_start'] + ([c for c in ('session_name',) if c in right_df.columns]) + transfer_src_cols].copy()
+            right_xfer = right_xfer.rename(columns=prefixed)
+            transfer_col_names = list(prefixed.values())
+            for a_col in transfer_col_names:
+                if a_col not in fat_df.columns:
+                    fat_df[a_col] = np.nan
+            ## END for a_col in transfer_col_names....
+
+            exact_keys = ['_traj_join_start']
+            if ('session_name' in left_pbe.columns) and ('session_name' in right_xfer.columns):
+                exact_keys.append('session_name')
+
+            right_exact = right_xfer[exact_keys + transfer_col_names].drop_duplicates(subset=exact_keys, keep='first')
+            exact_merged = left_pbe[exact_keys + ['_orig_index']].merge(right_exact, how='left', on=exact_keys)
+            if len(exact_merged) != len(left_pbe):
+                raise ValueError(f'merge_pbe_traj_phenotypes_onto_fat_df: exact left-merge changed PBE row count for {method_key} ({len(left_pbe)} -> {len(exact_merged)}); refusing to apply')
+
+            exact_hit = exact_merged[transfer_col_names[0]].notna()
+            if int(exact_hit.sum()) > 0:
+                fat_df.loc[exact_merged.loc[exact_hit, '_orig_index'].to_numpy(), transfer_col_names] = exact_merged.loc[exact_hit, transfer_col_names].to_numpy()
+
+            unmatched_mask = ~exact_hit
+            n_asof = 0
+            if int(unmatched_mask.sum()) > 0:
+                left_unmatched = left_pbe.loc[unmatched_mask.to_numpy()].copy()
+                left_valid = left_unmatched['_traj_join_start'].notna()
+                if 'session_name' in exact_keys:
+                    left_valid = left_valid & left_unmatched['session_name'].notna()
+                left_unmatched = left_unmatched.loc[left_valid].copy()
+                right_asof = right_xfer.copy()
+                right_valid = right_asof['_traj_join_start'].notna()
+                if 'session_name' in exact_keys:
+                    right_valid = right_valid & right_asof['session_name'].notna()
+                right_asof = right_asof.loc[right_valid].copy()
+                asof_parts: List[pd.DataFrame] = []
+                if ('session_name' in exact_keys) and (len(left_unmatched) > 0) and (len(right_asof) > 0):
+                    right_grouped = {k: g for k, g in right_asof.groupby('session_name', sort=False, dropna=False)}
+                    for sess_name, left_grp in left_unmatched.groupby('session_name', sort=False, dropna=False):
+                        right_grp = right_grouped.get(sess_name)
+                        if (right_grp is None) or (len(right_grp) < 1):
+                            continue
+                        left_grp = left_grp.sort_values('_traj_join_start', kind='mergesort')
+                        right_grp = right_grp.sort_values('_traj_join_start', kind='mergesort')
+                        asof_parts.append(pd.merge_asof(
+                            left_grp[['_orig_index', '_traj_join_start']],
+                            right_grp[['_traj_join_start'] + transfer_col_names],
+                            on='_traj_join_start',
+                            direction='nearest', tolerance=float(start_tol_sec),
+                        ))
+                    ## END for sess_name, left_grp in left_unmatched.groupby(...)...
+                elif (len(left_unmatched) > 0) and (len(right_asof) > 0):
+                    left_unmatched = left_unmatched.sort_values('_traj_join_start', kind='mergesort')
+                    right_asof = right_asof.sort_values('_traj_join_start', kind='mergesort')
+                    asof_parts.append(pd.merge_asof(
+                        left_unmatched[['_orig_index', '_traj_join_start']],
+                        right_asof[['_traj_join_start'] + transfer_col_names],
+                        on='_traj_join_start',
+                        direction='nearest', tolerance=float(start_tol_sec),
+                    ))
+                if len(asof_parts) > 0:
+                    asof_merged = pd.concat(asof_parts, axis='index', ignore_index=True)
+                    asof_hit = asof_merged[transfer_col_names[0]].notna()
+                    n_asof = int(asof_hit.sum())
+                    if n_asof > 0:
+                        fat_df.loc[asof_merged.loc[asof_hit, '_orig_index'].to_numpy(), transfer_col_names] = asof_merged.loc[asof_hit, transfer_col_names].to_numpy()
+            ## END if int(unmatched_mask.sum()) > 0...
+
+            if f'{method_key}_phenotype' in transfer_col_names:
+                merged_method_phenotype_cols.append(f'{method_key}_phenotype')
+            n_matched_method = int(fat_df.loc[left_pbe['_orig_index'].to_numpy(), transfer_col_names[0]].notna().sum())
+            if debug_print:
+                print(f'merge_pbe_traj_phenotypes_onto_fat_df[{method_key}]: matched {n_matched_method}/{n_pbe_rows} (exact={int(exact_hit.sum())}, asof={n_asof}); added {len(transfer_col_names)} columns.')
+        ## END for method_name, phenotypes_df in phenotypes_by_method.items()...
+
+        if ('spatial_pli_phenotype' in fat_df.columns) and ('flow_phenotype' in fat_df.columns):
+            spat = fat_df['spatial_pli_phenotype'].astype(str)
+            flow = fat_df['flow_phenotype'].astype(str)
+            both = fat_df['spatial_pli_phenotype'].notna() & fat_df['flow_phenotype'].notna()
+            fat_df['traj_phenotype_agree'] = np.where(both, spat.eq(flow), np.nan)
+
+        if len(fat_df) != n_rows_before:
+            raise ValueError(f'merge_pbe_traj_phenotypes_onto_fat_df: FAT row count changed ({n_rows_before} -> {len(fat_df)}); refusing to apply')
+        return fat_df
+
+
+    @function_attributes(short_name=None, tags=['parse', 'PBE_epochs_from_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_filename'], used_by=['load_PBE_epochs_from_subsequences_csvs'], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def parse_PBE_epochs_from_subsequences_filename(cls, path: Union[Path, str], should_print_unparsable_filenames: bool = False) -> Tuple[Optional[datetime], Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Parse `*(PBE_epochs_from_subsequences_df)*` basenames; fall back when Apogee embeds custom_replay in the date prefix.
+
+        Returns:
+            (export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str)
+        """
+        path_obj: Path = Path(path) if (not isinstance(path, Path)) else path
+        stem: str = path_obj.stem if (path_obj.suffix.lower() == '.csv') else path_obj.name
+        export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = parse_filename(stem, should_print_unparsable_filenames=False, debug_print=False)
+        if (session_str is not None) and (export_file_type is not None):
+            return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+        ## Apogee fallback: date[_machine]_...-kdiba_...__custom_replay-(PBE_epochs_from_subsequences_df)_tbin-X
+        session_match = re.search(r'(kdiba_[a-zA-Z0-9]+_[a-zA-Z0-9]+_[0-9\-]+_[0-9\-]+)', stem)
+        tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
+        file_type_match = re.search(r'\((PBE_epochs_from_subsequences_df)\)', stem)
+        date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
+        if (session_match is None) or (file_type_match is None):
+            if should_print_unparsable_filenames:
+                print(f'ERR: Could not parse PBE_epochs_from_subsequences filename: "{stem}"')
+            return None, None, None, None, None
+
+        session_str = str(session_match.group(1))
+        export_file_type = str(file_type_match.group(1))
+        decoding_time_bin_size_str = str(tbin_match.group(1)) if (tbin_match is not None) else None
+        export_datetime = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
+        custom_replay_name = None
+        replay_match = re.search(rf'{re.escape(session_str)}__(.+?)-\(PBE_epochs_from_subsequences_df\)', stem)
+        if replay_match is not None:
+            custom_replay_name = str(replay_match.group(1))
+        return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+
+    @function_attributes(short_name=None, tags=['load', 'PBE_epochs_from_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_PBE_epochs_from_subsequences_filename'], used_by=['merge_subsequence_interval_mask_onto_ripple_time_bin_df'], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def load_PBE_epochs_from_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Discover/load most-recent `PBE_epochs_from_subsequences_df` CSVs; prefer `preferred_tbin` per session.
+
+        Returns:
+            (all_sessions_PBE_epochs_from_subsequences_df, selected_files_df)
+        """
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        Assert.path_exists(collected_outputs_directory)
+        csv_paths: List[Path] = sorted(collected_outputs_directory.glob('*(PBE_epochs_from_subsequences_df)*.csv'))
+        empty_intervals = pd.DataFrame(columns=['session_name', 'start', 'stop', 'custom_replay_name', 'decoding_time_bin_size', 'export_datetime', 'path'])
+        empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
+        if len(csv_paths) < 1:
+            if debug_print:
+                print_loud_warning(f'load_PBE_epochs_from_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
+            return empty_intervals, empty_files
+
+        parsed_rows: List[Dict[str, Any]] = []
+        for a_path in csv_paths:
+            export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = cls.parse_PBE_epochs_from_subsequences_filename(a_path, should_print_unparsable_filenames=debug_print)
+            if (session_str is None) or (export_file_type is None):
+                continue
+            if (cuttoff_date is not None) and (export_datetime is not None) and (export_datetime < cuttoff_date):
+                continue
+            parsed_rows.append(dict(export_datetime=export_datetime, session=session_str, custom_replay_name=custom_replay_name, file_type=export_file_type, decoding_time_bin_size_str=decoding_time_bin_size_str, path=a_path))
+        ## END for a_path in csv_paths...
+
+        if len(parsed_rows) < 1:
+            if debug_print:
+                print_loud_warning(f'load_PBE_epochs_from_subsequences_csvs: no parsable subsequence CSVs after filters. n_csv={len(csv_paths)}, cuttoff_date={cuttoff_date}')
+            return empty_intervals, empty_files
+
+        all_files_df: pd.DataFrame = pd.DataFrame(parsed_rows)
+        all_files_df['decoding_time_bin_size'] = pd.to_numeric(all_files_df['decoding_time_bin_size_str'], errors='coerce')
+        all_files_df = all_files_df.sort_values(['session', 'decoding_time_bin_size', 'export_datetime'], ascending=[True, True, False], kind='mergesort').reset_index(drop=True)
+
+        preferred_tbin_f: float = float(preferred_tbin)
+        selected_rows: List[Dict[str, Any]] = []
+        for session_name, session_group in all_files_df.groupby('session', sort=False):
+            preferred_group = session_group[np.isclose(session_group['decoding_time_bin_size'].to_numpy(dtype=float), preferred_tbin_f, atol=1e-9, equal_nan=False)]
+            if len(preferred_group) > 0:
+                selected_rows.append(preferred_group.iloc[0].to_dict())
+            else:
+                selected_rows.append(session_group.iloc[0].to_dict())
+        ## END for session_name, session_group in all_files_df.groupby('session', sort=False)...
+
+        selected_files_df: pd.DataFrame = pd.DataFrame(selected_rows).reset_index(drop=True)
+        loaded_parts: List[pd.DataFrame] = []
+        for _, file_row in selected_files_df.iterrows():
+            a_path = Path(file_row['path'])
+            a_df: pd.DataFrame = pd.read_csv(a_path, index_col=0)
+            if ('start' not in a_df.columns) or ('stop' not in a_df.columns):
+                if ('start_t' in a_df.columns) and ('end_t' in a_df.columns):
+                    a_df['start'] = pd.to_numeric(a_df['start_t'], errors='coerce')
+                    a_df['stop'] = pd.to_numeric(a_df['end_t'], errors='coerce')
+                else:
+                    if debug_print:
+                        print(f'WARN: load_PBE_epochs_from_subsequences_csvs: missing start/stop in {a_path.name}; skipping.')
+                    continue
+            a_df['start'] = pd.to_numeric(a_df['start'], errors='coerce')
+            a_df['stop'] = pd.to_numeric(a_df['stop'], errors='coerce')
+            a_df = a_df[np.isfinite(a_df['start'].to_numpy(dtype=float)) & np.isfinite(a_df['stop'].to_numpy(dtype=float)) & (a_df['stop'] > a_df['start'])].copy()
+            a_df['session_name'] = str(file_row['session'])
+            a_df['custom_replay_name'] = file_row.get('custom_replay_name', None)
+            a_df['decoding_time_bin_size'] = file_row.get('decoding_time_bin_size', np.nan)
+            a_df['export_datetime'] = file_row.get('export_datetime', None)
+            a_df['path'] = str(a_path)
+            loaded_parts.append(a_df)
+        ## END for _, file_row in selected_files_df.iterrows()...
+
+        if len(loaded_parts) < 1:
+            return empty_intervals, selected_files_df
+
+        all_sessions_df: pd.DataFrame = pd.concat(loaded_parts, axis='index', ignore_index=True)
+        all_sessions_df = all_sessions_df.drop_duplicates(subset=['session_name', 'start', 'stop'], keep='first').reset_index(drop=True)
+        if debug_print:
+            print(f'load_PBE_epochs_from_subsequences_csvs: selected {len(selected_files_df)} session CSV(s); {len(all_sessions_df)} unique intervals (preferred_tbin={preferred_tbin_f}).')
+        return all_sessions_df, selected_files_df
+
+
+    @function_attributes(short_name=None, tags=['parse', 'spatial_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_filename'], used_by=['load_spatial_subsequences_csvs'], creation_date='2026-12-08 19:15', related_items=[])
+    @classmethod
+    def parse_spatial_subsequences_filename(cls, path: Union[Path, str], should_print_unparsable_filenames: bool = False) -> Tuple[Optional[datetime], Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Parse `*(spatial_subsequences_df)*` basenames; fall back when Apogee embeds custom_replay in the date prefix.
+
+        Returns:
+            (export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str)
+        """
+        path_obj: Path = Path(path) if (not isinstance(path, Path)) else path
+        stem: str = path_obj.stem if (path_obj.suffix.lower() == '.csv') else path_obj.name
+        export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = parse_filename(stem, should_print_unparsable_filenames=False, debug_print=False)
+        if (session_str is not None) and (export_file_type is not None):
+            return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+        ## Apogee fallback: date[_machine]_...-kdiba_...__custom_replay-(spatial_subsequences_df)_tbin-X
+        session_match = re.search(r'(kdiba_[a-zA-Z0-9]+_[a-zA-Z0-9]+_[0-9\-]+_[0-9\-]+)', stem)
+        tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
+        file_type_match = re.search(r'\((spatial_subsequences_df|spatial_subsequences_v2_df)\)', stem)
+        date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
+        if (session_match is None) or (file_type_match is None):
+            if should_print_unparsable_filenames:
+                print(f'ERR: Could not parse spatial_subsequences filename: "{stem}"')
+            return None, None, None, None, None
+
+        session_str = str(session_match.group(1))
+        export_file_type = str(file_type_match.group(1))
+        decoding_time_bin_size_str = str(tbin_match.group(1)) if (tbin_match is not None) else None
+        export_datetime = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
+        custom_replay_name = None
+        replay_match = re.search(rf'{re.escape(session_str)}__(.+?)-\((?:spatial_subsequences_df|spatial_subsequences_v2_df)\)', stem)
+        if replay_match is not None:
+            custom_replay_name = str(replay_match.group(1))
+        return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+
+    @function_attributes(short_name=None, tags=['load', 'spatial_subsequences', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_spatial_subsequences_filename'], used_by=[], creation_date='2026-12-08 19:15', related_items=[])
+    @classmethod
+    def load_spatial_subsequences_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True, algorithm: str = 'v2') -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Discover/load most-recent spatial-subsequence CSVs; prefer `preferred_tbin` per session.
+
+        Default ``algorithm='v2'`` loads ``(spatial_subsequences_v2_df)`` exports (``SpatialSubsequenceExtraction`` v2 columns). Pass ``algorithm='v1'`` for the older ``(spatial_subsequences_df)`` CSVs.
+
+        Returns:
+            (all_sessions_spatial_subsequences_df, selected_files_df)
+        """
+        from pyphoplacecellanalysis.Analysis.Decoder.heuristic_replay_scoring import SpatialSubsequenceExtraction
+
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        Assert.path_exists(collected_outputs_directory)
+        is_v2: bool = (str(algorithm) == 'v2')
+        data_identifier: str = '(spatial_subsequences_v2_df)' if is_v2 else '(spatial_subsequences_df)'
+        csv_paths: List[Path] = sorted(collected_outputs_directory.glob(f'*{data_identifier}*.csv'))
+        spatial_cols: List[str] = list(SpatialSubsequenceExtraction.SPATIAL_SUBSEQUENCE_COLUMNS_V2 if is_v2 else SpatialSubsequenceExtraction.SPATIAL_SUBSEQUENCE_COLUMNS)
+        empty_intervals = pd.DataFrame(columns=spatial_cols + ['session_name', 'custom_replay_name', 'decoding_time_bin_size', 'export_datetime', 'path'])
+        empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
+        if len(csv_paths) < 1:
+            if debug_print:
+                print_loud_warning(f'load_spatial_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
+            return empty_intervals, empty_files
+
+        parsed_rows: List[Dict[str, Any]] = []
+        for a_path in csv_paths:
+            export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = cls.parse_spatial_subsequences_filename(a_path, should_print_unparsable_filenames=debug_print)
+            if (session_str is None) or (export_file_type is None):
+                continue
+            if (cuttoff_date is not None) and (export_datetime is not None) and (export_datetime < cuttoff_date):
+                continue
+            parsed_rows.append(dict(export_datetime=export_datetime, session=session_str, custom_replay_name=custom_replay_name, file_type=export_file_type, decoding_time_bin_size_str=decoding_time_bin_size_str, path=a_path))
+        ## END for a_path in csv_paths...
+
+        if len(parsed_rows) < 1:
+            if debug_print:
+                print_loud_warning(f'load_spatial_subsequences_csvs: no parsable spatial subsequence CSVs after filters. n_csv={len(csv_paths)}, cuttoff_date={cuttoff_date}, algorithm={algorithm}')
+            return empty_intervals, empty_files
+
+        all_files_df: pd.DataFrame = pd.DataFrame(parsed_rows)
+        all_files_df['decoding_time_bin_size'] = pd.to_numeric(all_files_df['decoding_time_bin_size_str'], errors='coerce')
+        all_files_df = all_files_df.sort_values(['session', 'decoding_time_bin_size', 'export_datetime'], ascending=[True, True, False], kind='mergesort').reset_index(drop=True)
+
+        preferred_tbin_f: float = float(preferred_tbin)
+        selected_rows: List[Dict[str, Any]] = []
+        for session_name, session_group in all_files_df.groupby('session', sort=False):
+            preferred_group = session_group[np.isclose(session_group['decoding_time_bin_size'].to_numpy(dtype=float), preferred_tbin_f, atol=1e-9, equal_nan=False)]
+            if len(preferred_group) > 0:
+                selected_rows.append(preferred_group.iloc[0].to_dict())
+            else:
+                selected_rows.append(session_group.iloc[0].to_dict())
+        ## END for session_name, session_group in all_files_df.groupby('session', sort=False)...
+
+        selected_files_df: pd.DataFrame = pd.DataFrame(selected_rows).reset_index(drop=True)
+        loaded_parts: List[pd.DataFrame] = []
+        for _, file_row in selected_files_df.iterrows():
+            a_path = Path(file_row['path'])
+            a_df: pd.DataFrame = pd.read_csv(a_path, index_col=0)
+            if len(a_df) < 1:
+                a_df = pd.DataFrame(columns=spatial_cols)
+            for col_name in ('start_t', 'end_t', 'parent_epoch_start', 'parent_epoch_stop', 'start_bin', 'end_bin', 'n_member_bins', 'n_intrusion_bins', 'total_distance_traveled', 'track_coverage_score', 'n_decoders_in_joint', 'direction', 'epoch_idx', 'joint_subsequence_idx',
+                             'displacement_cm', 'span_cm', 'duration_s', 'speed_cm_per_s', 'linear_fit_r', 'max_step_cm', 'mean_pli_score', 'mean_mass_share', 'mean_active_cells', 'n_decoders_in_joint_nonredundant'):
+                if col_name in a_df.columns:
+                    a_df[col_name] = pd.to_numeric(a_df[col_name], errors='coerce')
+            ## END for col_name in (...)...
+            if 'redundant_with' in a_df.columns:
+                a_df['redundant_with'] = a_df['redundant_with'].astype(object).where(a_df['redundant_with'].notna(), '').astype(str) ## '' is written to CSV and read back as NaN
+            if is_v2 and ('algorithm' not in a_df.columns):
+                a_df['algorithm'] = 'v2'
+
+            if ('start_t' in a_df.columns) and ('end_t' in a_df.columns) and (len(a_df) > 0):
+                a_df = a_df[np.isfinite(a_df['start_t'].to_numpy(dtype=float)) & np.isfinite(a_df['end_t'].to_numpy(dtype=float)) & (a_df['end_t'] > a_df['start_t'])].copy()
+            a_df['session_name'] = str(file_row['session'])
+            a_df['custom_replay_name'] = file_row.get('custom_replay_name', None)
+            a_df['decoding_time_bin_size'] = file_row.get('decoding_time_bin_size', np.nan)
+            a_df['export_datetime'] = file_row.get('export_datetime', None)
+            a_df['path'] = str(a_path)
+            loaded_parts.append(a_df)
+        ## END for _, file_row in selected_files_df.iterrows()...
+
+        if len(loaded_parts) < 1:
+            return empty_intervals, selected_files_df
+
+        all_sessions_df: pd.DataFrame = pd.concat(loaded_parts, axis='index', ignore_index=True)
+        dedupe_subset = [c for c in ['session_name', 'epoch_idx', 'joint_subsequence_idx', 'decoder_name', 'start_t', 'end_t'] if c in all_sessions_df.columns]
+        if len(dedupe_subset) > 0:
+            all_sessions_df = all_sessions_df.drop_duplicates(subset=dedupe_subset, keep='first').reset_index(drop=True)
+        if debug_print:
+            print(f'load_spatial_subsequences_csvs: selected {len(selected_files_df)} session CSV(s); {len(all_sessions_df)} unique rows (preferred_tbin={preferred_tbin_f}).')
+        return all_sessions_df, selected_files_df
+
+
+    @function_attributes(short_name=None, tags=['parse', 'posterior_flow_trajectories', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_filename'], used_by=['load_posterior_flow_trajectories_csvs'], creation_date='2026-12-08 22:02', related_items=[])
+    @classmethod
+    def parse_posterior_flow_trajectories_filename(cls, path: Union[Path, str], should_print_unparsable_filenames: bool = False) -> Tuple[Optional[datetime], Optional[str], Optional[str], Optional[str], Optional[str]]:
+        """Parse `*(posterior_flow_trajectories_df)*` basenames; fall back when Apogee embeds custom_replay in the date prefix.
+
+        Returns:
+            (export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str)
+        """
+        path_obj: Path = Path(path) if (not isinstance(path, Path)) else path
+        stem: str = path_obj.stem if (path_obj.suffix.lower() == '.csv') else path_obj.name
+        export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = parse_filename(stem, should_print_unparsable_filenames=False, debug_print=False)
+        if (session_str is not None) and (export_file_type is not None):
+            return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+        ## Apogee fallback: date[_machine]_...-kdiba_...__custom_replay-(posterior_flow_trajectories_df)_tbin-X
+        session_match = re.search(r'(kdiba_[a-zA-Z0-9]+_[a-zA-Z0-9]+_[0-9\-]+_[0-9\-]+)', stem)
+        tbin_match = re.search(r'_tbin-([0-9.]+)', stem)
+        file_type_match = re.search(r'\((posterior_flow_trajectories_df)\)', stem)
+        date_match = re.match(r'^(\d{4}-\d{2}-\d{2})', stem)
+        if (session_match is None) or (file_type_match is None):
+            if should_print_unparsable_filenames:
+                print(f'ERR: Could not parse posterior_flow_trajectories filename: "{stem}"')
+            return None, None, None, None, None
+
+        session_str = str(session_match.group(1))
+        export_file_type = str(file_type_match.group(1))
+        decoding_time_bin_size_str = str(tbin_match.group(1)) if (tbin_match is not None) else None
+        export_datetime = datetime.strptime(str(date_match.group(1)), '%Y-%m-%d') if (date_match is not None) else None
+        custom_replay_name = None
+        replay_match = re.search(rf'{re.escape(session_str)}__(.+?)-\(posterior_flow_trajectories_df\)', stem)
+        if replay_match is not None:
+            custom_replay_name = str(replay_match.group(1))
+        return export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str
+
+
+    @function_attributes(short_name=None, tags=['load', 'posterior_flow_trajectories', 'collected_outputs'], input_requires=[], output_provides=[], uses=['parse_posterior_flow_trajectories_filename'], used_by=[], creation_date='2026-12-08 22:02', related_items=[])
+    @classmethod
+    def load_posterior_flow_trajectories_csvs(cls, collected_outputs_directory: Path, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Discover/load most-recent `posterior_flow_trajectories_df` CSVs; prefer `preferred_tbin` per session.
+
+        Returns:
+            (all_sessions_posterior_flow_trajectories_df, selected_files_df)
+        """
+        flow_cols: List[str] = ['epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'decoder_name', 'start_bin', 'end_bin', 'start_t', 'end_t', 'direction', 'n_bins', 'travel_cm', 'smoothness', 'detail', 'mean_coherence', 'score']
+        collected_outputs_directory = Path(collected_outputs_directory).resolve()
+        Assert.path_exists(collected_outputs_directory)
+        csv_paths: List[Path] = sorted(collected_outputs_directory.glob('*(posterior_flow_trajectories_df)*.csv'))
+        empty_intervals = pd.DataFrame(columns=flow_cols + ['session_name', 'custom_replay_name', 'decoding_time_bin_size', 'export_datetime', 'path'])
+        empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
+        if len(csv_paths) < 1:
+            if debug_print:
+                print(f'load_posterior_flow_trajectories_csvs: no matching CSVs under {collected_outputs_directory}')
+            return empty_intervals, empty_files
+
+        parsed_rows: List[Dict[str, Any]] = []
+        for a_path in csv_paths:
+            export_datetime, session_str, custom_replay_name, export_file_type, decoding_time_bin_size_str = cls.parse_posterior_flow_trajectories_filename(a_path, should_print_unparsable_filenames=debug_print)
+            if (session_str is None) or (export_file_type is None):
+                continue
+            if (cuttoff_date is not None) and (export_datetime is not None) and (export_datetime < cuttoff_date):
+                continue
+            parsed_rows.append(dict(export_datetime=export_datetime, session=session_str, custom_replay_name=custom_replay_name, file_type=export_file_type, decoding_time_bin_size_str=decoding_time_bin_size_str, path=a_path))
+        ## END for a_path in csv_paths...
+
+        if len(parsed_rows) < 1:
+            if debug_print:
+                print('load_posterior_flow_trajectories_csvs: no parsable posterior flow trajectory CSVs after filters.')
+            return empty_intervals, empty_files
+
+        all_files_df: pd.DataFrame = pd.DataFrame(parsed_rows)
+        all_files_df['decoding_time_bin_size'] = pd.to_numeric(all_files_df['decoding_time_bin_size_str'], errors='coerce')
+        all_files_df = all_files_df.sort_values(['session', 'decoding_time_bin_size', 'export_datetime'], ascending=[True, True, False], kind='mergesort').reset_index(drop=True)
+
+        preferred_tbin_f: float = float(preferred_tbin)
+        selected_rows: List[Dict[str, Any]] = []
+        for session_name, session_group in all_files_df.groupby('session', sort=False):
+            preferred_group = session_group[np.isclose(session_group['decoding_time_bin_size'].to_numpy(dtype=float), preferred_tbin_f, atol=1e-9, equal_nan=False)]
+            if len(preferred_group) > 0:
+                selected_rows.append(preferred_group.iloc[0].to_dict())
+            else:
+                selected_rows.append(session_group.iloc[0].to_dict())
+        ## END for session_name, session_group in all_files_df.groupby('session', sort=False)...
+
+        selected_files_df: pd.DataFrame = pd.DataFrame(selected_rows).reset_index(drop=True)
+        loaded_parts: List[pd.DataFrame] = []
+        for _, file_row in selected_files_df.iterrows():
+            a_path = Path(file_row['path'])
+            a_df: pd.DataFrame = pd.read_csv(a_path, index_col=0)
+            if len(a_df) < 1:
+                a_df = pd.DataFrame(columns=flow_cols)
+            for col_name in ('epoch_idx', 'parent_epoch_start', 'parent_epoch_stop', 'start_bin', 'end_bin', 'start_t', 'end_t', 'direction', 'n_bins', 'travel_cm', 'smoothness', 'detail', 'mean_coherence', 'score'):
+                if col_name in a_df.columns:
+                    a_df[col_name] = pd.to_numeric(a_df[col_name], errors='coerce')
+            ## END for col_name in (...)...
+
+            if ('start_t' in a_df.columns) and ('end_t' in a_df.columns) and (len(a_df) > 0):
+                a_df = a_df[np.isfinite(a_df['start_t'].to_numpy(dtype=float)) & np.isfinite(a_df['end_t'].to_numpy(dtype=float)) & (a_df['end_t'] > a_df['start_t'])].copy()
+            a_df['session_name'] = str(file_row['session'])
+            a_df['custom_replay_name'] = file_row.get('custom_replay_name', None)
+            a_df['decoding_time_bin_size'] = file_row.get('decoding_time_bin_size', np.nan)
+            a_df['export_datetime'] = file_row.get('export_datetime', None)
+            a_df['path'] = str(a_path)
+            loaded_parts.append(a_df)
+        ## END for _, file_row in selected_files_df.iterrows()...
+
+        if len(loaded_parts) < 1:
+            return empty_intervals, selected_files_df
+
+        all_sessions_df: pd.DataFrame = pd.concat(loaded_parts, axis='index', ignore_index=True)
+        dedupe_subset = [c for c in ['session_name', 'epoch_idx', 'decoder_name', 'start_t', 'end_t'] if c in all_sessions_df.columns]
+        if len(dedupe_subset) > 0:
+            all_sessions_df = all_sessions_df.drop_duplicates(subset=dedupe_subset, keep='first').reset_index(drop=True)
+        if debug_print:
+            print(f'load_posterior_flow_trajectories_csvs: selected {len(selected_files_df)} session CSV(s); {len(all_sessions_df)} unique rows (preferred_tbin={preferred_tbin_f}).')
+        return all_sessions_df, selected_files_df
+
+
+    @function_attributes(short_name=None, tags=['merge', 'interval', 'predicate', 'time_bin'], input_requires=[], output_provides=[], uses=[], used_by=['merge_subsequence_interval_mask_onto_ripple_time_bin_df', 'merge_spatial_subsequence_interval_mask_onto_ripple_time_bin_df'], creation_date='2026-12-09 15:20', related_items=[])
+    @classmethod
+    def apply_interval_overlap_mask_onto_ripple_time_bin_df(cls, all_sessions_ripple_time_bin_df: pd.DataFrame, intervals_df: Optional[pd.DataFrame], mask_column_name: str, preferred_tbin: float = 0.025, start_col: str = 'start', stop_col: str = 'stop', debug_print: bool = True) -> pd.DataFrame:
+        """Attach boolean overlap mask for bins falling in any interval row (`start_col`/`stop_col`).
+
+        Overlap rule matches batch in-place masking: `max(b0, st) < min(b1, en)`.
+        Bin edges use `start`/`stop` when present; else `t_bin_center ± time_bin_size/2`.
+        Accepts alias columns `start_t`/`end_t` when `start`/`stop` are absent on `intervals_df`.
+        """
+        out_df: pd.DataFrame = deepcopy(all_sessions_ripple_time_bin_df)
+        n_rows_before: int = len(out_df)
+        out_df[mask_column_name] = False
+        if (intervals_df is None) or (len(intervals_df) < 1) or (len(out_df) < 1) or ('session_name' not in out_df.columns):
+            if debug_print:
+                print_loud_warning(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: no intervals or empty time-bin df; {mask_column_name}=False.')
+            return out_df
+
+        iv_df: pd.DataFrame = deepcopy(intervals_df)
+        if (start_col not in iv_df.columns) or (stop_col not in iv_df.columns):
+            if ('start_t' in iv_df.columns) and ('end_t' in iv_df.columns):
+                iv_df[start_col] = pd.to_numeric(iv_df['start_t'], errors='coerce')
+                iv_df[stop_col] = pd.to_numeric(iv_df['end_t'], errors='coerce')
+            elif ('start' in iv_df.columns) and ('stop' in iv_df.columns):
+                iv_df[start_col] = pd.to_numeric(iv_df['start'], errors='coerce')
+                iv_df[stop_col] = pd.to_numeric(iv_df['stop'], errors='coerce')
+            else:
+                raise ValueError(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: intervals_df needs {start_col}/{stop_col} or start_t/end_t (have={list(iv_df.columns)})')
+        if 'session_name' not in iv_df.columns:
+            raise ValueError('apply_interval_overlap_mask_onto_ripple_time_bin_df: intervals_df missing session_name')
+
+        has_start_stop: bool = ('start' in out_df.columns) and ('stop' in out_df.columns)
+        has_center: bool = 't_bin_center' in out_df.columns
+        if (not has_start_stop) and (not has_center):
+            raise ValueError('apply_interval_overlap_mask_onto_ripple_time_bin_df: need start/stop or t_bin_center on ripple time-bin df.')
+
+        mask_arr = np.zeros((len(out_df),), dtype=bool)
+        out_session = out_df['session_name'].astype(str).to_numpy()
+        for session_name, session_intervals in iv_df.groupby('session_name', sort=False):
+            session_key: str = str(session_name)
+            row_idxs = np.flatnonzero(out_session == session_key)
+            if len(row_idxs) < 1:
+                ## try underscore/dash normalized match once:
+                session_key_alt: str = session_key.replace('_', '-')
+                row_idxs = np.flatnonzero(np.asarray([str(s).replace('_', '-') for s in out_session]) == session_key_alt)
+            if len(row_idxs) < 1:
+                continue
+
+            starts_arr = pd.to_numeric(session_intervals[start_col], errors='coerce').to_numpy(dtype=float)
+            stops_arr = pd.to_numeric(session_intervals[stop_col], errors='coerce').to_numpy(dtype=float)
+            finite_iv = np.isfinite(starts_arr) & np.isfinite(stops_arr) & (stops_arr > starts_arr)
+            starts_arr = starts_arr[finite_iv]
+            stops_arr = stops_arr[finite_iv]
+            if len(starts_arr) < 1:
+                continue
+            order = np.argsort(starts_arr, kind='mergesort')
+            starts_arr = starts_arr[order]
+            stops_arr = stops_arr[order]
+
+            if has_start_stop:
+                b0_arr = pd.to_numeric(out_df.iloc[row_idxs]['start'], errors='coerce').to_numpy(dtype=float)
+                b1_arr = pd.to_numeric(out_df.iloc[row_idxs]['stop'], errors='coerce').to_numpy(dtype=float)
+            else:
+                centers = pd.to_numeric(out_df.iloc[row_idxs]['t_bin_center'], errors='coerce').to_numpy(dtype=float)
+                if 'time_bin_size' in out_df.columns:
+                    half_dt = 0.5 * pd.to_numeric(out_df.iloc[row_idxs]['time_bin_size'], errors='coerce').to_numpy(dtype=float)
+                else:
+                    half_dt = np.full((len(row_idxs),), 0.5 * float(preferred_tbin), dtype=float)
+                half_dt = np.where(np.isfinite(half_dt), half_dt, 0.5 * float(preferred_tbin))
+                b0_arr = centers - half_dt
+                b1_arr = centers + half_dt
+
+            for local_i, (b0, b1) in enumerate(zip(b0_arr, b1_arr)):
+                if (not np.isfinite(b0)) or (not np.isfinite(b1)) or (b1 <= b0):
+                    continue
+                i1 = int(np.searchsorted(starts_arr, float(b1), side='left'))
+                if (i1 > 0) and np.any(stops_arr[:i1] > float(b0)):
+                    mask_arr[int(row_idxs[local_i])] = True
+            ## END for local_i, (b0, b1) in enumerate(zip(b0_arr, b1_arr))...
+        ## END for session_name, session_intervals in iv_df.groupby('session_name', sort=False)...
+
+        out_df[mask_column_name] = mask_arr
+        if len(out_df) != n_rows_before:
+            raise ValueError(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: row count changed ({n_rows_before} -> {len(out_df)}); refusing to apply')
+        if debug_print:
+            n_iv = int(len(iv_df.drop_duplicates(subset=['session_name', start_col, stop_col]))) if ({start_col, stop_col}.issubset(iv_df.columns)) else int(len(iv_df))
+            print(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: {int(mask_arr.sum())}/{len(out_df)} bins True for "{mask_column_name}" from ~{n_iv} interval(s).')
+        return out_df
+
+
+    @function_attributes(short_name=None, tags=['merge', 'PBE_epochs_from_subsequences', 'predicate', 'time_bin'], input_requires=[], output_provides=[], uses=['load_PBE_epochs_from_subsequences_csvs', 'apply_interval_overlap_mask_onto_ripple_time_bin_df'], used_by=[], creation_date='2026-12-08 07:45', related_items=[])
+    @classmethod
+    def merge_subsequence_interval_mask_onto_ripple_time_bin_df(cls, collected_outputs_directory: Path, all_sessions_ripple_time_bin_df: pd.DataFrame, preferred_tbin: float = 0.025, cuttoff_date: Optional[datetime] = None, mask_column_name: str = 'is_in_passing_heuristic_subsequence', debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Attach boolean overlap mask for bins falling in any loaded `PBE_epochs_from_subsequences_df` interval."""
+        intervals_df, selected_files_df = cls.load_PBE_epochs_from_subsequences_csvs(collected_outputs_directory=collected_outputs_directory, preferred_tbin=preferred_tbin, cuttoff_date=cuttoff_date, debug_print=debug_print)
+        out_df = cls.apply_interval_overlap_mask_onto_ripple_time_bin_df(all_sessions_ripple_time_bin_df=all_sessions_ripple_time_bin_df, intervals_df=intervals_df, mask_column_name=mask_column_name, preferred_tbin=preferred_tbin, debug_print=False)
+        if debug_print:
+            n_true = int(out_df[mask_column_name].astype(bool).sum()) if (mask_column_name in out_df.columns) else 0
+            merge_msg: str = f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: {n_true}/{len(out_df)} bins True for "{mask_column_name}" from {int(selected_files_df.shape[0])} session CSV(s).'
+            if (int(selected_files_df.shape[0]) < 1) or (n_true < 1):
+                print_loud_warning(merge_msg)
+            else:
+                print(merge_msg)
+        return out_df, intervals_df
+
+
+    @function_attributes(short_name=None, tags=['merge', 'spatial_subsequences', 'predicate', 'time_bin', 'fig5'], input_requires=[], output_provides=[], uses=['apply_interval_overlap_mask_onto_ripple_time_bin_df'], used_by=[], creation_date='2026-12-09 15:20', related_items=['load_spatial_subsequences_csvs'])
+    @classmethod
+    def merge_spatial_subsequence_interval_mask_onto_ripple_time_bin_df(cls, all_sessions_ripple_time_bin_df: pd.DataFrame, all_sessions_spatial_subsequences_df: Optional[pd.DataFrame], mask_column_name: str = 'is_in_spatial_trajectory_subsequence', preferred_tbin: float = 0.025, debug_print: bool = True) -> Tuple[pd.DataFrame, pd.DataFrame]:
+        """Attach overlap mask for ripple time bins inside any spatial-subsequence window (`start_t`/`end_t`).
+
+        Dedupes intervals on ``(session_name, start_t, end_t)`` so multi-decoder joint members do not inflate masking work.
+        """
+        intervals_df: pd.DataFrame = pd.DataFrame() if (all_sessions_spatial_subsequences_df is None) else deepcopy(all_sessions_spatial_subsequences_df)
+        if len(intervals_df) > 0:
+            if ('start_t' in intervals_df.columns) and ('end_t' in intervals_df.columns):
+                intervals_df['start'] = pd.to_numeric(intervals_df['start_t'], errors='coerce')
+                intervals_df['stop'] = pd.to_numeric(intervals_df['end_t'], errors='coerce')
+            if {'session_name', 'start', 'stop'}.issubset(intervals_df.columns):
+                intervals_df = intervals_df.dropna(subset=['session_name', 'start', 'stop']).drop_duplicates(subset=['session_name', 'start', 'stop'], keep='first').reset_index(drop=True)
+        out_df = cls.apply_interval_overlap_mask_onto_ripple_time_bin_df(all_sessions_ripple_time_bin_df=all_sessions_ripple_time_bin_df, intervals_df=intervals_df, mask_column_name=mask_column_name, preferred_tbin=preferred_tbin, start_col='start', stop_col='stop', debug_print=debug_print)
+        return out_df, intervals_df
+
+
     @function_attributes(short_name=None, tags=['merge', 'correlation'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-11-18 11:33', related_items=[])
     @classmethod
     def _subfn_perform_add_merged_complete_epoch_stats_df(cls, a_paired_main_ripple_df: pd.DataFrame, an_all_sessions_merged_complete_epoch_stats_df: pd.DataFrame,
@@ -4652,8 +6544,14 @@ class AcrossSessionHelpers:
 
     @function_attributes(short_name=None, tags=['filesystem', 'copy', 'file', 'session_folder'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2024-11-19 06:02', related_items=[])
     @classmethod
-    def _copy_exported_files_from_session_folder_to_collected_outputs(cls, target_dir: Path, BATCH_DATE_TO_USE = '2024-11-19', cuttoff_date = datetime(2024, 11, 16), is_dry_run:bool=True, debug_print:bool=False, custom_file_globs_dict=None, find_most_recent_files_kwargs=None, rename_backup_basename_fn: Optional[Callable]=None):
+    def _copy_exported_files_from_session_folder_to_collected_outputs(cls, target_dir: Path, BATCH_DATE_TO_USE = '2024-11-19', cuttoff_date = datetime(2024, 11, 16), is_dry_run:bool=True, debug_print:bool=False, custom_file_globs_dict=None, find_most_recent_files_kwargs=None, rename_backup_basename_fn: Optional[Callable]=None, session_rel_search_dir: str = 'output/', global_data_root_parent_path: Optional[Path] = None):
         """ Extracts the output files (.pkl, .h5, etc) from the individual session folders to the target folder
+
+        session_rel_search_dir (str): relative path under each session folder to search. Defaults to 'output/'.
+            Use '' or '.' to search the session root (e.g. for loadedSessPickle*.pkl).
+
+        global_data_root_parent_path (Optional[Path]): root under which session folders are resolved (e.g. .../Data).
+            If None, the first extant path from the hardcoded list is used.
 
         
         from pyphoplacecellanalysis.SpecificResults.AcrossSessionResults import AcrossSessionHelpers
@@ -4680,6 +6578,13 @@ class AcrossSessionHelpers:
            'h5': '*.h5',
         }, rename_backup_basename_fn=_across_session_h5_output_basename_fn, is_dry_run=False)
         copy_dict
+
+        ## Pipeline pickles at session root (not under output/):
+        copy_dict, moved_files_dict_files = AcrossSessionHelpers._copy_exported_files_from_session_folder_to_collected_outputs(
+            BATCH_DATE_TO_USE='2024-11-19', cuttoff_date=datetime(2024, 11, 16), target_dir=collected_outputs_directory,
+            custom_file_globs_dict={'pipeline_pkl': '*loadedSessPickle*.pkl'},
+            session_rel_search_dir='',  # session root (not output/)
+            rename_backup_basename_fn=_across_session_h5_output_basename_fn, is_dry_run=False)
         
         
         
@@ -4716,9 +6621,14 @@ class AcrossSessionHelpers:
 
         included_session_contexts = UserAnnotationsManager.get_hardcoded_good_sessions()
         
-        known_global_data_root_parent_paths = [Path('/Users/pho/data'), Path(r'/nfs/turbo/umms-kdiba/Data'), Path(r'/media/halechr/MAX/Data'), Path(r'W:/Data'), Path(r'/home/halechr/FastData'), Path(r'/Volumes/MoverNew/data')] # Path(r'/home/halechr/cloud/turbo/Data'), , Path(r'/nfs/turbo/umms-kdiba/Data'), Path(r'/home/halechr/turbo/Data'), 
-        global_data_root_parent_path = find_first_extant_path(known_global_data_root_parent_paths)
-        assert global_data_root_parent_path.exists(), f"global_data_root_parent_path: {global_data_root_parent_path} does not exist! Is the right computer's config commented out above?"
+        if global_data_root_parent_path is not None:
+            global_data_root_parent_path = Path(global_data_root_parent_path) # .resolve()
+            if not global_data_root_parent_path.exists():
+                raise FileNotFoundError(f'user-provided `global_data_root_parent_path` does not exist: {global_data_root_parent_path}')
+        else:
+            known_global_data_root_parent_paths = [Path('/Users/pho/data'), Path(r'/nfs/turbo/umms-kdiba/Data'), Path(r'/media/halechr/MAX/Data'), Path(r'W:/Data'), Path(r'/home/halechr/FastData'), Path(r'/Volumes/MoverNew/data')] # Path(r'/home/halechr/cloud/turbo/Data'), , Path(r'/nfs/turbo/umms-kdiba/Data'), Path(r'/home/halechr/turbo/Data'), 
+            global_data_root_parent_path = find_first_extant_path(known_global_data_root_parent_paths)
+            assert global_data_root_parent_path.exists(), f"auto-discovered global_data_root_parent_path: {global_data_root_parent_path} does not exist! Is the right computer's config commented out above?"
         good_session_concrete_folders = ConcreteSessionFolder.build_concrete_session_folders(global_data_root_parent_path, included_session_contexts)
         session_basedirs_dict: Dict[IdentifyingContext, Path] = {a_session_folder.context:a_session_folder.path for a_session_folder in good_session_concrete_folders}
 
@@ -4757,8 +6667,13 @@ class AcrossSessionHelpers:
                 print(f'a_good_session_concrete_folder: "{a_good_session_concrete_folder}", a_session_basedir: "{a_session_basedir}", session_descr: "{session_descr}"')
                 
             should_skip_session: bool = True
-                
-            a_session_output_folder = a_good_session_concrete_folder.output_folder
+
+            # '' / '.' / None → session root; otherwise join relative path under session.path
+            _rel = (session_rel_search_dir or '').strip().strip('/\\')
+            if _rel in ('', '.'):
+                a_session_search_folder = a_good_session_concrete_folder.path
+            else:
+                a_session_search_folder = a_good_session_concrete_folder.path.joinpath(_rel)
             
             if a_good_session_concrete_folder.context in included_session_contexts:
                 should_skip_session = False
@@ -4776,13 +6691,17 @@ class AcrossSessionHelpers:
                 
                 for k, a_glob in custom_file_globs_dict.items():
                     
-                    all_found_custom_glob_files_dict[k] = list(a_session_output_folder.glob(a_glob))
+                    if a_session_search_folder.exists():
+                        all_found_custom_glob_files_dict[k] = list(a_session_search_folder.glob(a_glob))
+                    else:
+                        all_found_custom_glob_files_dict[k] = []
                     _, a_most_recent_parsed_files_df, all_parsed_files_df  = find_most_recent_files(found_session_export_paths=all_found_custom_glob_files_dict[k], cuttoff_date=cuttoff_date, **find_most_recent_files_kwargs)
                     a_most_recent_parsed_files_df['filename'] = a_most_recent_parsed_files_df['path'].map(lambda x: x.name)
                     
                     ## Build desired filepaths optionally using the `rename_backup_basename_fn` to rename them
                     # a_most_recent_parsed_files_df['desired_filepath'] = a_most_recent_parsed_files_df['path'].map(lambda x: target_dir.joinpath(x.name))
-                    a_most_recent_parsed_files_df['desired_filepath'] = []
+                    desired_filepaths = []
+                    # a_most_recent_parsed_files_df['desired_filepath'] = []
                     for src_file in a_most_recent_parsed_files_df['path']:
                         basename: str = src_file.stem
                         if rename_backup_basename_fn is not None:
@@ -4794,8 +6713,11 @@ class AcrossSessionHelpers:
                         if debug_print:
                             print(f'\tfinal_dest_name: {final_dest_name}')
                         dest_path: Path = target_dir.joinpath(final_dest_name).resolve()
-                        a_most_recent_parsed_files_df['desired_filepath'].append(dest_path)
-
+                        # a_most_recent_parsed_files_df['desired_filepath'].append(dest_path)
+                        desired_filepaths.append(dest_path)
+                    ## END for src_fi..
+                    assert len(desired_filepaths) == len(a_most_recent_parsed_files_df), f"len(a_most_recent_parsed_files_df): {len(a_most_recent_parsed_files_df)} != len(desired_filepaths): {len(desired_filepaths)}"
+                    a_most_recent_parsed_files_df['desired_filepath'] = desired_filepaths
 
                     all_found_custom_glob_parsed_files_df_dict[k] = deepcopy(a_most_recent_parsed_files_df)
                     
@@ -5039,10 +6961,10 @@ class AcrossSessionIdentityDataframeAccessor:
         if curr_session_t_delta is not None:
             if time_col is None:
                 # time_col = 'start' # 'ripple_start_t' for ripples, etc
-                time_col: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(df, col_connonical_name='start', required_columns_synonym_dict={"start":{'begin','start_t','ripple_start_t'}, "stop":['end','stop_t']}, should_raise_exception_on_fail=should_raise_exception_on_fail)
+                time_col: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(df, col_connonical_name='start', required_columns_synonym_dict={"start":['begin','start_t','ripple_start_t'], "stop":['end','stop_t']}, should_raise_exception_on_fail=should_raise_exception_on_fail)
                 
             if end_time_col_name is None:
-                end_time_col_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(df, col_connonical_name='stop', required_columns_synonym_dict={"start":{'begin','start_t','ripple_start_t'}, "stop":['end','stop_t']}, should_raise_exception_on_fail=should_raise_exception_on_fail)
+                end_time_col_name: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(df, col_connonical_name='stop', required_columns_synonym_dict={"start":['begin','start_t','ripple_start_t'], "stop":['end','stop_t']}, should_raise_exception_on_fail=should_raise_exception_on_fail)
 
             if time_col is not None:
                 if time_col not in df.columns:
@@ -5192,7 +7114,7 @@ class SingleFatDataframe:
                     a_df[a_ctxt_key] = a_ctxt_value_str ## need to turn this into a flat string ValueError: Length of values (6) does not match length of index (19102)
                 
             # time_col = 'start' # 'ripple_start_t' for ripples, etc
-            extant_time_col: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(a_df, col_connonical_name='t_bin_center', required_columns_synonym_dict={"t_bin_center":{'lap_start_t','ripple_start_t','start_t','start', 't'}}, should_raise_exception_on_fail=(not allow_missing_time_columns))
+            extant_time_col: str = TimeColumnAliasesProtocol.find_first_extant_suitable_columns_name(a_df, col_connonical_name='t_bin_center', required_columns_synonym_dict={"t_bin_center":['lap_start_t','ripple_start_t','start_t','start', 't']}, should_raise_exception_on_fail=(not allow_missing_time_columns))
             if extant_time_col is not None:
                 if extant_time_col != 't_bin_center':
                     a_df['t_bin_center'] = deepcopy(a_df[extant_time_col])

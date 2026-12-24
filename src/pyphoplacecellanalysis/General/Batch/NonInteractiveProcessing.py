@@ -15,6 +15,8 @@ from matplotlib.backends import backend_pdf
 
 from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder # for batch_load_session
 # from neuropy.core.session.Formats.Specific.NWBDataSessionFormat import NWBDataSessionFormatRegisteredClass  # noqa: F401 - registers format_name='dandi_nwb'
+# from neuropy.core.session.Formats.Specific.DANDI001754NWBDataSessionFormat import DANDI001754NWBDataSessionFormatRegisteredClass  # noqa: F401 - registers format_name='dandi_nwb_001754'
+# from neuropy.core.session.Formats.Specific.DANDI001695NWBDataSessionFormat import DANDI001695NWBDataSessionFormatRegisteredClass  # noqa: F401 - registers format_name='dandi_nwb_001695'
 from neuropy.utils.misc import compute_paginated_grid_config # for paginating shared aclus
 from neuropy.utils.result_context import IdentifyingContext
 
@@ -32,6 +34,7 @@ from pyphoplacecellanalysis.General.Model.SpecificComputationValidation import S
 from pyphoplacecellanalysis.General.Mixins.CrossComputationComparisonHelpers import SplitPartitionMembership # needed for batch_extended_computations, batch_programmatic_figures
 from pyphoplacecellanalysis.General.Mixins.ExportHelpers import programmatic_display_to_PDF, programmatic_render_to_file
 from pyphoplacecellanalysis.General.Mixins.ExportHelpers import build_pdf_metadata_from_display_context # newer version of build_pdf_export_metadata
+from pyphoplacecellanalysis.General.Mixins.ExportHelpers import postprocess_matplotlib_svg_for_publication, savefig_svg_semantic
 from pyphoplacecellanalysis.General.Pipeline.NeuropyPipeline import NeuropyPipeline, PipelineSavingScheme # for batch_load_session
 
 from pyphoplacecellanalysis.SpecificResults.fourthYearPresentation import export_active_relative_entropy_results_videos
@@ -287,19 +290,22 @@ def batch_load_session(global_data_root_parent_path: Path, active_data_mode_name
     if update_global_variable_fn:
         update_global_variable_fn('curr_active_pipeline', curr_active_pipeline)
         
-    try:
-        curr_active_pipeline.save_pipeline(saving_mode=saving_mode, active_pickle_filename=active_pickle_filename, override_pickle_path=kwargs.get('override_pickle_path', None))
-    except Exception as e:
-        exception_info = sys.exc_info()
-        an_error = CapturedException(e, exception_info, curr_active_pipeline)
-        print(f'WARNING: Failed to save pipeline via `curr_active_pipeline.save_pipeline(...)` with error: {an_error}')
-        if update_global_variable_fn:
-            update_global_variable_fn('curr_active_pipeline', curr_active_pipeline)
-        if fail_on_exception:
-            raise
+    if skip_save_on_initial_load:
+        print(f'skip_save_on_initial_load is True so not saving at the end of batch_load_session')
+    else:
+        try:
+            curr_active_pipeline.save_pipeline(saving_mode=saving_mode, active_pickle_filename=active_pickle_filename, override_pickle_path=kwargs.get('override_pickle_path', None))
+        except Exception as e:
+            exception_info = sys.exc_info()
+            an_error = CapturedException(e, exception_info, curr_active_pipeline)
+            print(f'WARNING: Failed to save pipeline via `curr_active_pipeline.save_pipeline(...)` with error: {an_error}')
+            if update_global_variable_fn:
+                update_global_variable_fn('curr_active_pipeline', curr_active_pipeline)
+            if fail_on_exception:
+                raise
 
-    if not saving_mode.shouldSave:
-        print(f'saving_mode.shouldSave == False, so not saving at the end of batch_load_session')
+        if not saving_mode.shouldSave:
+            print(f'saving_mode.shouldSave == False, so not saving at the end of batch_load_session')
 
     ## Load pickled global computations:
     # If previously pickled global results were saved, they will typically no longer be relevent if the pipeline was recomputed. We need a system of invalidating/versioning the global results when the other computations they depend on change.
@@ -364,10 +370,10 @@ def batch_evaluate_required_computations(curr_active_pipeline, include_includeli
         if progress_print:
             print(f'Running batch_evaluate_required_computations(...) with global_epoch_name: "{global_epoch_name}"')
     else:
+        global_epoch_name = curr_active_pipeline.find_Global_epoch_name()
         if progress_print:
             print(f'Running batch_evaluate_required_computations(...) with included_computation_filter_names: "{included_computation_filter_names}"')
-            global_epoch_name = included_computation_filter_names[-1]
-            print(f'\tWARN: using `global_epoch_name = included_computation_filter_names[-1]`: global_epoch_name: "{global_epoch_name}", included_computation_filter_names: {included_computation_filter_names}. NOT CHECKED, hope this is right.')
+            print(f'\tusing find_Global_epoch_name(): global_epoch_name: "{global_epoch_name}", included_computation_filter_names: {included_computation_filter_names}.')
 
     ## Specify the computations and the requirements to validate them.
 
@@ -498,8 +504,7 @@ def batch_extended_computations(curr_active_pipeline, include_includelist=None, 
     else:
         if progress_print:
             print(f'Running batch_extended_computations(...) with included_computation_filter_names: "{included_computation_filter_names}"')
-        # global_epoch_name = curr_active_pipeline.find_Global_epoch_name()
-        global_epoch_name = included_computation_filter_names[-1]
+        global_epoch_name = curr_active_pipeline.find_Global_epoch_name()
     
     ## Specify the computations and the requirements to validate them.
 
@@ -598,7 +603,7 @@ class BatchPlotting:
         """
         from pyphocorehelpers.Filesystem.path_helpers import find_first_extant_path
 
-        known_collected_outputs_paths = [Path(v).resolve() for v in ['/Users/pho/data/collected_outputs',
+        known_collected_outputs_paths = [Path(v) for v in ['/Users/pho/data/collected_outputs',
                                                                     '/Volumes/SwapSSD/Data/collected_outputs', r"K:/scratch/collected_outputs", '/Users/pho/Dropbox (University of Michigan)/MED-DibaLabDropbox/Data/Pho/Outputs/output/collected_outputs', r'C:/Users/pho/repos/Spike3DWorkEnv/Spike3D/output/collected_outputs',
                                                                     '/home/halechr/cloud/turbo/Data/Output/collected_outputs',
                                                                     '/home/halechr/cloud/turbo/Pho/Output/collected_outputs',
@@ -614,7 +619,7 @@ class BatchPlotting:
         # display(_active_folder_widget)
 
         # Create a 'figures' subfolder if it doesn't exist
-        collected_figures_folder: Path = collected_outputs_directory.parent.joinpath('collected_figures').resolve()
+        collected_figures_folder: Path = collected_outputs_directory.parent.joinpath('collected_figures')
         collected_figures_folder.mkdir(parents=False, exist_ok=True)
         assert collected_figures_folder.exists()
         print(f'\tcollected_figures_folder: "{collected_figures_folder}"')
@@ -924,17 +929,21 @@ class BatchPhoJonathanFiguresHelper:
 
     Currently meant to generate and save figures in the background.
     
-    
+    Usage:
+
+        from pyphoplacecellanalysis.General.Batch.NonInteractiveProcessing import BatchPhoJonathanFiguresHelper
+
     """
     _display_fn_name = '_display_batch_pho_jonathan_replay_firing_rate_comparison' # used as the display function called in `_subfn_batch_plot_automated(...)`
     _display_fn_context_display_name = 'BatchPhoJonathanReplayFRC' # used in `_build_batch_plot_kwargs` as the display_fn_name for the generated context. Affects the output names of the figures like f'kdiba_gor01_one_2006-6-09_1-22-43_{cls._display_fn_context_display_name}_long_only_[5, 23, 29, 38, 70, 85, 97, 103].pdf'. 
     is_publication_ready_figure: bool = True
 
     @classmethod
-    def perform_run(cls, curr_active_pipeline, shared_aclus=None, long_only_aclus=None, short_only_aclus=None, n_max_page_rows=10, write_vector_format=False, write_png=True, progress_print=True, debug_print=False, disable_top_row=False, **kwargs) -> Dict[IdentifyingContext, MatplotlibRenderPlots]:
+    def perform_run(cls, curr_active_pipeline, shared_aclus=None, long_only_aclus=None, short_only_aclus=None, n_max_page_rows=10, write_vector_format=False, write_png=True, vector_format: str = 'svg', progress_print=True, debug_print=False, disable_top_row=False, **kwargs) -> Dict[IdentifyingContext, MatplotlibRenderPlots]:
         """ The only public function. Performs the batch plotting.
         
         # split_by_short_long_shared, bool: whether to create separate figures for the short/long exclusive cells and the shared. If False all will be treated as "shared"
+        # vector_format: 'svg' (default) or 'pdf' when write_vector_format=True
         
         """
         if long_only_aclus is None:
@@ -952,18 +961,19 @@ class BatchPhoJonathanFiguresHelper:
         active_identifying_session_ctx = curr_active_pipeline.sess.get_context() # 'bapun_RatN_Day4_2019-10-15_11-30-06'
         
         _batch_plot_kwargs_list = cls._build_batch_plot_kwargs(long_only_aclus, short_only_aclus, shared_aclus, active_identifying_session_ctx, n_max_page_rows=n_max_page_rows, _extra_kwargs=dict(disable_top_row=disable_top_row))
-        active_out_figure_container_dict: Dict[IdentifyingContext, MatplotlibRenderPlots] = cls._perform_batch_plot(curr_active_pipeline, _batch_plot_kwargs_list, write_vector_format=write_vector_format, write_png=write_png, progress_print=progress_print, debug_print=debug_print, **kwargs)
+        active_out_figure_container_dict: Dict[IdentifyingContext, MatplotlibRenderPlots] = cls._perform_batch_plot(curr_active_pipeline, _batch_plot_kwargs_list, write_vector_format=write_vector_format, write_png=write_png, vector_format=vector_format, progress_print=progress_print, debug_print=debug_print, **kwargs)
         
         return active_out_figure_container_dict
 
 
     @function_attributes(short_name=None, tags=['MAIN'], input_requires=[], output_provides=[], uses=['cls.perform_run(...)'], used_by=[], creation_date='2025-06-30 22:27', related_items=[])
     @classmethod
-    def run(cls, curr_active_pipeline, neuron_replay_stats_df, included_unit_neuron_IDs=None, n_max_page_rows=10, write_vector_format=False, write_png=True, progress_print=True, debug_print=False,
+    def run(cls, curr_active_pipeline, neuron_replay_stats_df, included_unit_neuron_IDs=None, n_max_page_rows=10, write_vector_format=False, write_png=True, vector_format: str = 'svg', progress_print=True, debug_print=False,
              show_only_refined_cells:bool=False, disable_top_row=False, split_by_short_long_shared: bool = True, override_fig_man=None) -> Dict[IdentifyingContext, MatplotlibRenderPlots]:
         """ The only public function. Performs the batch plotting.
         
         # split_by_short_long_shared, bool: whether to create separate figures for the short/long exclusive cells and the shared. If False all will be treated as "shared"
+        # vector_format: 'svg' (default) or 'pdf' when write_vector_format=True
         
         """
         if included_unit_neuron_IDs is not None:
@@ -1000,7 +1010,7 @@ class BatchPhoJonathanFiguresHelper:
             shared_df = neuron_replay_stats_df.copy()
             shared_aclus = np.unique(shared_df.index.values).tolist()
         
-        return cls.perform_run(curr_active_pipeline=curr_active_pipeline, shared_aclus=shared_aclus, long_only_aclus=long_only_aclus, short_only_aclus=short_only_aclus, n_max_page_rows=n_max_page_rows, write_vector_format=write_vector_format, write_png=write_png, progress_print=progress_print, debug_print=debug_print,
+        return cls.perform_run(curr_active_pipeline=curr_active_pipeline, shared_aclus=shared_aclus, long_only_aclus=long_only_aclus, short_only_aclus=short_only_aclus, n_max_page_rows=n_max_page_rows, write_vector_format=write_vector_format, write_png=write_png, vector_format=vector_format, progress_print=progress_print, debug_print=debug_print,
             disable_top_row=disable_top_row, override_fig_man=override_fig_man,
         )
         # return active_out_figure_container_dict
@@ -1095,15 +1105,16 @@ class BatchPhoJonathanFiguresHelper:
         return _batch_plot_kwargs_list
 
 
-    @function_attributes(short_name=None, tags=['save', 'export', 'single-figure'], input_requires=[], output_provides=[], uses=[], used_by=['cls._perform_save_batch_plotted_figures'], creation_date='2025-06-30 22:45', related_items=[])
+    @function_attributes(short_name=None, tags=['save', 'export', 'single-figure'], input_requires=[], output_provides=[], uses=['savefig_svg_semantic'], used_by=['cls._perform_save_batch_plotted_figures'], creation_date='2025-06-30 22:45', related_items=[])
     @classmethod
-    def _perform_save_single_plotted_fig(cls, curr_active_pipeline, curr_active_identifying_ctx: IdentifyingContext, a_fig_container: MatplotlibRenderPlots, subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, override_fig_man: Optional[FileOutputManager]=None, progress_print=True, debug_print=False):
+    def _perform_save_single_plotted_fig(cls, curr_active_pipeline, curr_active_identifying_ctx: IdentifyingContext, a_fig_container: MatplotlibRenderPlots, subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, vector_format: str = 'svg', override_fig_man: Optional[FileOutputManager]=None, progress_print=True, debug_print=False):
         """ Saves a single figure produced by the first half of `_perform_batch_plot` 
             
         ## perform saving if needed:
         if (write_png or write_vector_format):
-            cls._perform_save_batch_plotted_figures(curr_active_pipeline, active_out_figure_container_dict=active_out_figure_container_dict, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist, write_vector_format=write_vector_format, write_png=write_png, progress_print=progress_print, debug_print=debug_print)
-    
+            cls._perform_save_batch_plotted_figures(...)
+        
+        vector_format: 'svg' (default) or 'pdf' when write_vector_format=True
         """
         output_file_paths = []
         if override_fig_man is None:
@@ -1118,18 +1129,36 @@ class BatchPhoJonathanFiguresHelper:
         final_figure_file_path = fig_man.get_figure_save_file_path(curr_active_identifying_ctx, make_folder_if_needed=True) # complete file path without extension: e.g. '/ProgrammaticDisplayFunctionTesting/2023-06-15/kdiba_pin01_one_11-03_12-3-25_BatchPhoJonathanReplayFRC_short_only_[13, 22, 28]'
         a_fig, subfigs, axs, plot_data = a_fig_container.figures[0], a_fig_container.subfigs, a_fig_container.axes, a_fig_container.plot_data
         
-        # One plot at a time to PDF:
+        # Vector export (default SVG; PDF still supported via vector_format='pdf'):
         if write_vector_format:
-            active_pdf_metadata, _UNUSED_pdf_save_filename = build_pdf_metadata_from_display_context(curr_active_identifying_ctx, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist)
-            curr_pdf_save_path = final_figure_file_path.with_suffix('.pdf')
-            with backend_pdf.PdfPages(curr_pdf_save_path, keep_empty=False, metadata=active_pdf_metadata) as pdf:
-                # Save out PDF page:
-                pdf.savefig(a_fig)
-                curr_active_pipeline.register_output_file(output_path=curr_pdf_save_path, output_metadata={'context': curr_active_identifying_ctx, 'fig': (a_fig), 'pdf_metadata': active_pdf_metadata})
-                output_file_paths.append(curr_pdf_save_path)
-                a_fig_container.saved_figures.append(curr_pdf_save_path)
-                if progress_print:
-                    print(f'\t saved {curr_pdf_save_path}')
+            vector_format_norm = str(vector_format or 'svg').lower().lstrip('.')
+            if vector_format_norm not in ('svg', 'pdf'):
+                raise ValueError(f"vector_format must be 'svg' or 'pdf', got {vector_format!r}")
+
+            if vector_format_norm == 'svg':
+                curr_vector_save_path = final_figure_file_path.with_suffix('.svg')
+                savefig_svg_semantic(a_fig, curr_vector_save_path, a_fig_container=a_fig_container, bbox_inches=None, pad_inches=None)
+                output_metadata = {'context': curr_active_identifying_ctx, 'fig': (a_fig), 'fig_format': 'matplotlib_svg'}
+            else:
+                active_pdf_metadata, _UNUSED_pdf_save_filename = build_pdf_metadata_from_display_context(curr_active_identifying_ctx, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist)
+                curr_vector_save_path = final_figure_file_path.with_suffix('.pdf')
+                # Drop needless matplotlib clip masks so Illustrator/vector PDFs aren't full of empty clipping paths
+                for an_artist in a_fig.findobj():
+                    try:
+                        an_artist.set_clip_on(False)
+                        an_artist.set_clip_path(None)
+                    except Exception:
+                        pass
+                ## END for an_artist in a_fig.findobj()...
+                with backend_pdf.PdfPages(curr_vector_save_path, keep_empty=False, metadata=active_pdf_metadata) as pdf:
+                    pdf.savefig(a_fig)
+                output_metadata = {'context': curr_active_identifying_ctx, 'fig': (a_fig), 'pdf_metadata': active_pdf_metadata, 'fig_format': 'matplotlib_pdf'}
+
+            curr_active_pipeline.register_output_file(output_path=curr_vector_save_path, output_metadata=output_metadata)
+            output_file_paths.append(curr_vector_save_path)
+            a_fig_container.saved_figures.append(curr_vector_save_path)
+            if progress_print:
+                print(f'\t saved {curr_vector_save_path}')
 
         # Also save .png versions:
         if write_png:
@@ -1150,13 +1179,12 @@ class BatchPhoJonathanFiguresHelper:
 
     @function_attributes(short_name=None, tags=['save', 'export', 'multi-figure'], input_requires=[], output_provides=[], uses=['cls._perform_save_single_plotted_fig'], used_by=[], creation_date='2025-06-30 22:45', related_items=[])
     @classmethod
-    def _perform_save_batch_plotted_figures(cls, curr_active_pipeline, active_out_figure_container_dict: Dict[IdentifyingContext, MatplotlibRenderPlots], subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, override_fig_man: Optional[FileOutputManager]=None, progress_print=True, debug_print=False):
+    def _perform_save_batch_plotted_figures(cls, curr_active_pipeline, active_out_figure_container_dict: Dict[IdentifyingContext, MatplotlibRenderPlots], subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, vector_format: str = 'svg', override_fig_man: Optional[FileOutputManager]=None, progress_print=True, debug_print=False):
         """ Saves all plots produced by the first half of `_perform_batch_plot` 
             
         ## perform saving if needed:
         if (write_png or write_vector_format):
-            cls._perform_save_batch_plotted_figures(curr_active_pipeline, active_out_figure_container_dict=active_out_figure_container_dict, subset_includelist=subset_includelist, subset_excludelist=subset_excludelist, write_vector_format=write_vector_format, write_png=write_png, progress_print=progress_print, debug_print=debug_print)
-    
+            cls._perform_save_batch_plotted_figures(...)
         """
         output_file_paths = []
         if override_fig_man is None:
@@ -1170,7 +1198,7 @@ class BatchPhoJonathanFiguresHelper:
             ## 2023-06-14 - New way using `fig_man.get_figure_save_file_path(...)` - this is correct
             curr_output_file_paths = cls._perform_save_single_plotted_fig(curr_active_pipeline=curr_active_pipeline, curr_active_identifying_ctx=curr_active_identifying_ctx, a_fig_container=a_fig_container,
                                                                   subset_includelist=subset_includelist, subset_excludelist=subset_excludelist,
-                                                                  write_vector_format=write_vector_format, write_png=write_png, override_fig_man=fig_man,
+                                                                  write_vector_format=write_vector_format, write_png=write_png, vector_format=vector_format, override_fig_man=fig_man,
                                                                   progress_print=progress_print, debug_print=debug_print)
             output_file_paths.extend(curr_output_file_paths)
         ## END for curr_active_identifying_ctx, a_fig_container in active_out_figure_container_dict.items()...
@@ -1180,7 +1208,7 @@ class BatchPhoJonathanFiguresHelper:
 
 
     @classmethod
-    def _perform_batch_plot(cls, curr_active_pipeline, active_kwarg_list, subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, progress_print=True, debug_print=False, close_figures_to_save_memory: bool = True, override_fig_man: Optional[FileOutputManager]=None, **kwargs) -> Dict[IdentifyingContext, MatplotlibRenderPlots]:
+    def _perform_batch_plot(cls, curr_active_pipeline, active_kwarg_list, subset_includelist=None, subset_excludelist=None, write_vector_format=False, write_png=True, vector_format: str = 'svg', progress_print=True, debug_print=False, close_figures_to_save_memory: bool = True, override_fig_man: Optional[FileOutputManager]=None, **kwargs) -> Dict[IdentifyingContext, MatplotlibRenderPlots]:
         """ Plots everything by calling `cls._subfn_batch_plot_automated` using the kwargs provided in `active_kwarg_list`
 
         Args:
@@ -1188,6 +1216,7 @@ class BatchPhoJonathanFiguresHelper:
             figures_parent_out_path (_type_, optional): _description_. Defaults to None.
             write_vector_format (bool, optional): _description_. Defaults to False.
             write_png (bool, optional): _description_. Defaults to True.
+            vector_format (str, optional): 'svg' (default) or 'pdf' when write_vector_format=True.
             progress_print (bool, optional): _description_. Defaults to True.
             debug_print (bool, optional): _description_. Defaults to False.
 
@@ -1220,7 +1249,7 @@ class BatchPhoJonathanFiguresHelper:
                     print(f'writing images...')
                 output_file_paths = cls._perform_save_single_plotted_fig(curr_active_pipeline, curr_active_identifying_ctx=curr_active_identifying_ctx, a_fig_container=a_fig_container,
                                                               subset_includelist=subset_includelist, subset_excludelist=subset_excludelist,
-                                                              write_vector_format=write_vector_format, write_png=write_png, override_fig_man=fig_man,
+                                                              write_vector_format=write_vector_format, write_png=write_png, vector_format=vector_format, override_fig_man=fig_man,
                                                              progress_print=progress_print, debug_print=debug_print)
                 if progress_print:
                     print(f'\tdone.')
@@ -1248,13 +1277,13 @@ class BatchPhoJonathanFiguresHelper:
 # ==================================================================================================================== #
 # Main Public Plot Function                                                                                            #
 # ==================================================================================================================== #
-@function_attributes(short_name=None, tags=['active', 'batch', 'public', 'neptune', 'figures', 'output'], input_requires=[], output_provides=[],
+@function_attributes(short_name=None, tags=['active', 'batch', 'public', 'wandb', 'figures', 'output'], input_requires=[], output_provides=[],
                       uses=['batch_programmatic_figures', 'batch_extended_programmatic_figures'], used_by=[], creation_date='2023-06-12 14:23', related_items=[])
-def batch_perform_all_plots(curr_active_pipeline, enable_neptune=True, neptuner=None, debug_print: bool = False):
+def batch_perform_all_plots(curr_active_pipeline, enable_wandb=True, wandb_logger=None, debug_print: bool = False):
     """ 2023-05-25 - Performs all the batch plotting commands. 
 
     Note: takes ~20 minutes to plot all figures and generates MANY new figure windows with an interactive backend
-    NEPTUNE NOTE: Always uses the "PhoDibaLongShortUpdated" neptue project
+    W&B NOTE: Uses the consolidated PhoDibaBatch project (job_type=figures)
         
     Usage:
         from pyphoplacecellanalysis.General.Batch.NonInteractiveProcessing import batch_perform_all_plots
@@ -1264,20 +1293,20 @@ def batch_perform_all_plots(curr_active_pipeline, enable_neptune=True, neptuner=
     
     
     """
-    if enable_neptune:
+    if enable_wandb:
         try:
-            from pyphoplacecellanalysis.General.Batch.NeptuneAiHelpers import Neptuner
+            from pyphoplacecellanalysis.General.Batch.WandbHelpers import WandbLogger
 
-            if neptuner is None:
-                neptuner = Neptuner.init_with_pipeline(curr_active_pipeline)
+            if wandb_logger is None:
+                wandb_logger = WandbLogger.init_with_pipeline(curr_active_pipeline)
 
         except Exception as e:
-            print(f'in `batch_perform_all_plots(...)`: Neptuner.init_with_pipeline(curr_active_pipeline)(...) failed with exception: {e}. Continuing but disabling neptune.')
-            enable_neptune = False
-            print(f'\t since neptune setup failed, neptune will be disabled going forward.')
-            neptuner = None
+            print(f'in `batch_perform_all_plots(...)`: WandbLogger.init_with_pipeline(curr_active_pipeline)(...) failed with exception: {e}. Continuing but disabling wandb.')
+            enable_wandb = False
+            print(f'\t since wandb setup failed, wandb will be disabled going forward.')
+            wandb_logger = None
     else:
-        neptuner = None
+        wandb_logger = None
 
 
     curr_active_pipeline.reload_default_display_functions()
@@ -1292,17 +1321,17 @@ def batch_perform_all_plots(curr_active_pipeline, enable_neptune=True, neptuner=
     except Exception as e:
         print(f'in `batch_perform_all_plots(...)`: batch_extended_programmatic_figures(...) failed with exception: {e}. Continuing.')
     
-    if enable_neptune:
+    if enable_wandb:
         try:
-            succeeded_fig_paths, failed_fig_paths = neptuner.upload_figures(curr_active_pipeline, debug_print=debug_print)
-            # neptune_output_figures(curr_active_pipeline)
+            succeeded_fig_paths, failed_fig_paths = wandb_logger.upload_figures(curr_active_pipeline, debug_print=debug_print)
+            # wandb_output_figures(curr_active_pipeline)
         except Exception as e:
-            print(f'in `batch_perform_all_plots(...)`: neptune_output_figures(...) failed with exception: {e}. Continuing.')
+            print(f'in `batch_perform_all_plots(...)`: wandb_output_figures(...) failed with exception: {e}. Continuing.')
         finally:
-            neptuner.stop()
-        neptuner.stop()
+            wandb_logger.stop()
+        wandb_logger.stop()
         
-    return neptuner
+    return wandb_logger
     
 
 

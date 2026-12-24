@@ -146,13 +146,15 @@ class SpikeRastersDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Displa
         
         included_neuron_ids = kwargs.pop('included_neuron_ids', None)
         spikes_df: pd.DataFrame = computation_result.sess.spikes_df ## pulls from the session here
+
         if included_neuron_ids is None:
             included_neuron_ids = spikes_df.spikes.neuron_ids
 
         # TODO: slice neuron_sort_order, neuron_colors as well now
 
         spikes_df = spikes_df.spikes.sliced_by_neuron_id(included_neuron_ids).copy()
-        
+        spikes_df = spikes_df.spikes.fixing_time_column()
+
         ## Finally, add the display function to the active context
         active_display_fn_identifying_ctx = active_identifying_context.adding_context('display_fn', display_fn_name='display_spike_rasters_window')
         active_display_fn_identifying_ctx_string = active_display_fn_identifying_ctx.get_description(separator='|') # Get final discription string:
@@ -165,7 +167,10 @@ class SpikeRastersDisplayFunctions(AllFunctionEnumeratingMixin, metaclass=Displa
         # Set Window Title Options:
         a_file_prefix = str(computation_result.sess.filePrefix.resolve())
         spike_raster_window.setWindowFilePath(a_file_prefix)
-        spike_raster_window.setWindowTitle(f'Spike Raster Window - {active_config_name} - {a_file_prefix}')
+        if hasattr(spike_raster_window, 'set_dynamic_window_title_suffix'):
+            spike_raster_window.set_dynamic_window_title_suffix(f'{active_config_name} - {a_file_prefix}')
+        else:
+            spike_raster_window.setWindowTitle(f'Spike Raster Window - {active_config_name} - {a_file_prefix}')
         
         ## Build the additional menus:
         output_references = _build_additional_window_menus(spike_raster_window, owning_pipeline_reference, computation_result, active_display_fn_identifying_ctx) ## the menus on the other hand take the entire pipeline, because they might need that valuable DATA
@@ -643,16 +648,11 @@ class NewSimpleRaster:
         
         # INLINEING `build_spikes_data_values_from_df`: ______________________________________________________________________ #
         # curr_spike_x, curr_spike_y, curr_spike_pens, all_scatterplot_tooltips_kwargs, all_spots, curr_n = cls.build_spikes_data_values_from_df(spikes_df, config_fragile_linear_neuron_IDX_map, is_spike_included=is_spike_included, should_return_data_tooltips_kwargs=should_return_data_tooltips_kwargs, **kwargs)
+        # All units at once approach:    
         # All units at once approach:
+        active_spikes_df: pd.DataFrame = active_spikes_df.spikes.fixing_time_column()
         active_time_variable_name = active_spikes_df.spikes.time_variable_name
-        if active_time_variable_name != 't': 
-            active_spikes_df = TimeColumnAliasesProtocol.renaming_synonym_columns_if_needed(active_spikes_df, required_columns_synonym_dict={"t":{active_time_variable_name,'t_rel_seconds', 't_seconds'}})
-            active_spikes_df = active_spikes_df.drop(columns=[active_time_variable_name], inplace=False) ## drop the old column    
-            active_time_variable_name = 't' ## get the new one
-            active_spikes_df.spikes.set_time_variable_name('t')
-            # default_datapoint_column_names = [active_spikes_df.spikes.time_variable_name, 'aclu', 'fragile_linear_neuron_IDX']
-            # active_datapoint_column_names = default_datapoint_column_names
-            
+
         # Copy only the relevent columns so filtering is easier:
         filtered_spikes_df = active_spikes_df[[active_time_variable_name, 'visualization_raster_y_location',  'visualization_raster_emphasis_state', 'aclu', 'fragile_linear_neuron_IDX']].copy()
         
@@ -709,8 +709,12 @@ class NewSimpleRaster:
         # config_fragile_linear_neuron_IDX_map values are of the form: (i, fragile_linear_neuron_IDX, curr_pen, self._series_identity_lower_y_values[i], self._series_identity_upper_y_values[i])
         # Emphasis/Deemphasis-Dependent Pens:
         # curr_spike_pens = [config_fragile_linear_neuron_IDX_map[a_fragile_linear_neuron_IDX][2][a_spike_emphasis_state] for a_fragile_linear_neuron_IDX, a_spike_emphasis_state in zip(filtered_spikes_df['fragile_linear_neuron_IDX'].to_numpy(), filtered_spikes_df['visualization_raster_emphasis_state'].to_numpy())] # get the pens for each spike from the configs map
-        curr_spike_pens = [pg.mkPen(self.neuron_colors[aclu], width=1) for aclu, a_spike_emphasis_state in zip(filtered_spikes_df['aclu'].to_numpy(), filtered_spikes_df['visualization_raster_emphasis_state'].to_numpy())] # ignores emphasis state ## 2024-11-05 12:36 AttributeError: 'NewSimpleRaster' object has no attribute 'neuron_colors'
-        curr_spikes_brushes = [pg.mkBrush(self.neuron_colors[aclu]) for aclu, a_spike_emphasis_state in zip(filtered_spikes_df['aclu'].to_numpy(), filtered_spikes_df['visualization_raster_emphasis_state'].to_numpy())] # ignores emphasis state
+        # Cache 1 QPen and 1 QBrush per unique neuron `aclu` so SymbolAtlas stays O(N_cells) instead of O(N_spikes):
+        pen_cache = {aclu: pg.mkPen(col, width=1) for aclu, col in self.neuron_colors.items()}
+        brush_cache = {aclu: pg.mkBrush(col) for aclu, col in self.neuron_colors.items()}
+        aclu_arr = filtered_spikes_df['aclu'].to_numpy()
+        curr_spike_pens = [pen_cache[aclu] for aclu in aclu_arr] # ignores emphasis state
+        curr_spikes_brushes = [brush_cache[aclu] for aclu in aclu_arr] # ignores emphasis state
 
         curr_n = len(curr_spike_t) # curr number of spikes
         # builds the 'all_spots' tuples suitable for setting self.plots_data.all_spots from ALL Spikes
@@ -750,6 +754,7 @@ def new_plot_raster_plot(spikes_df: pd.DataFrame, included_neuron_ids, unit_sort
 
     """
     downsampling_rate: int = kwargs.pop('downsampling_rate', None)
+    use_fast_raster_item: bool = kwargs.pop('use_fast_raster_item', True)
     
     needs_create_new = ((win is None) or (plots_data is None) or (plots is None))
     if needs_create_new:
@@ -764,40 +769,63 @@ def new_plot_raster_plot(spikes_df: pd.DataFrame, included_neuron_ids, unit_sort
     assert len(unit_sort_order) == len(included_neuron_ids)
     active_sorted_neuron_ids = included_neuron_ids[unit_sort_order]
     plots_data.new_sorted_raster = NewSimpleRaster.init_from_neuron_ids(active_sorted_neuron_ids, neuron_colors=unit_colors_list) ## about data, not hte plot itself
-    # self.plots.scatter_plot.opts['useCache'] = True
     
     ## Add the source data (spikes_df) to the plot_data
     plots_data.spikes_df = deepcopy(spikes_df)    
     # Update the dataframe
     plots_data.spikes_df = plots_data.new_sorted_raster.update_spikes_df_visualization_columns(spikes_df=plots_data.spikes_df)
-    ## Build the spots for the raster plot:
-    plots_data.all_spots, plots_data.all_scatterplot_tooltips_kwargs = plots_data.new_sorted_raster.build_spikes_all_spots_from_df(spikes_df=plots_data.spikes_df, should_return_data_tooltips_kwargs=True, generate_debug_tuples=False, downsampling_rate=downsampling_rate)
-    # self.plots.scatter_plot.opts['useCache'] = True
-    
-    # Add header label
-    if add_debug_header_label:
-        # plots.debug_header_label = pg.LabelItem(justify='right', text='debug_header_label')
-        # win.addItem(plots.debug_header_label)
-        plots.debug_header_label = win.addLabel("debug_header_label") # , row=1, colspan=4
-        win.nextRow()
-        # plots.debug_label2 = win.addLabel("Label2") # , col=1, colspan=4
-        # win.nextRow()
-    
-    # # Actually setup the plot:
-    if (not plots.has_attr('root_plot')):
-        plots.root_plot = win.addPlot(title="Raster") # this seems to be the equivalent to an 'axes'
 
     if scatter_plot_kwargs is None:
         scatter_plot_kwargs = {} ## make them empty at least
+    wants_hover_tooltips: bool = bool(scatter_plot_kwargs.get('hoverable', False))
 
+    # Add header label
+    if add_debug_header_label:
+        plots.debug_header_label = win.addLabel("debug_header_label") # , row=1, colspan=4
+        win.nextRow()
+    
+    # Actually setup the plot:
+    if (not plots.has_attr('root_plot')):
+        plots.root_plot = win.addPlot(title="Raster") # this seems to be the equivalent to an 'axes'
+
+    # Remove any prior scatter_plot item on root_plot so repeated calls never stack duplicate spikes:
+    if plots.has_attr('scatter_plot') and (plots.scatter_plot is not None):
+        try:
+            plots.root_plot.removeItem(plots.scatter_plot)
+        except Exception:
+            pass
 
     scatter_plot_kwargs = build_scatter_plot_kwargs(scatter_plot_kwargs=scatter_plot_kwargs, tick_width=scatter_plot_kwargs.pop('tick_width', 0.1), tick_height=scatter_plot_kwargs.pop('tick_height', 1.0))
-    
-    plots.scatter_plot = pg.ScatterPlotItem(**scatter_plot_kwargs)
-    plots.scatter_plot.setObjectName('scatter_plot') # this seems necissary, the 'name' parameter in addPlot(...) seems to only change some internal property related to the legend AND drastically slows down the plotting
-    plots.scatter_plot.opts['useCache'] = True
-    plots.scatter_plot.addPoints(plots_data.all_spots, **(plots_data.all_scatterplot_tooltips_kwargs or {})) # , hoverable=True
-    plots.root_plot.addItem(plots.scatter_plot)
+
+    if use_fast_raster_item and (not wants_hover_tooltips):
+        from pyphoplacecellanalysis.GUI.PyQtPlot.Widgets.GraphicsObjects.FastCullableSpikeRasterItem import FastCullableSpikeRasterItem
+        plots_data.all_spots = []
+        plots_data.all_scatterplot_tooltips_kwargs = None
+        spike_t, spike_y, palette_rgba, spike_pal_idx = FastCullableSpikeRasterItem.build_spike_arrays_from_df(
+            plots_data.spikes_df,
+            neuron_colors_by_aclu=plots_data.new_sorted_raster.neuron_colors,
+            downsampling_rate=downsampling_rate if (downsampling_rate is not None) else 1,
+        )
+        plots.scatter_plot = FastCullableSpikeRasterItem(**scatter_plot_kwargs)
+        plots.scatter_plot.setObjectName('scatter_plot')
+        plots.scatter_plot.opts['useCache'] = True
+        y_vals_list = list(plots_data.new_sorted_raster.neuron_y_pos.values())
+        y_bounds = (float(min(y_vals_list)) - 0.5, float(max(y_vals_list)) + 0.5) if len(y_vals_list) > 0 else None
+        plots.scatter_plot.setSpikeArrays(spike_t, spike_y, palette_rgba, spike_pal_idx, y_bounds=y_bounds)
+        plots.root_plot.addItem(plots.scatter_plot)
+    else:
+        ## Build the spots for the raster plot:
+        plots_data.all_spots, plots_data.all_scatterplot_tooltips_kwargs = plots_data.new_sorted_raster.build_spikes_all_spots_from_df(
+            spikes_df=plots_data.spikes_df,
+            should_return_data_tooltips_kwargs=wants_hover_tooltips,
+            generate_debug_tuples=False,
+            downsampling_rate=downsampling_rate,
+        )
+        plots.scatter_plot = pg.ScatterPlotItem(**scatter_plot_kwargs)
+        plots.scatter_plot.setObjectName('scatter_plot')
+        plots.scatter_plot.opts['useCache'] = True
+        plots.scatter_plot.addPoints(plots_data.all_spots, **(plots_data.all_scatterplot_tooltips_kwargs or {}))
+        plots.root_plot.addItem(plots.scatter_plot)
 
     # build the y-axis grid to separate the units
     plots.grid = _build_units_y_grid(plots.root_plot)
@@ -1449,7 +1477,7 @@ PairedSeparatelySortNeuronsResult = namedtuple(
 
 
 @function_attributes(short_name=None, tags=['sort', 'raster', 'sorting', 'important', 'visualization', 'order', 'neuron_ids'], input_requires=[], output_provides=[], uses=['DataSeriesColorHelpers.build_cell_colors', 'paired_incremental_sorting'], used_by=[], creation_date='2023-11-29 17:13', related_items=['paired_incremental_sort_neurons'])
-def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neuron_ids_dict_dict=None, sortable_values_list_dict=None):
+def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neuron_ids_dict_dict=None, sortable_values_list_dict=None, extra_neuron_ids_for_colormap=None):
     """ Given a set of decoders (or more generally placefields, ratemaps, or anything else with neuron_IDs and a property that can be sorted) return the iterative successive sort.
     
     History: Built from working `paired_incremental_sort_neurons` with an attempt to generalize for raster plotting.
@@ -1466,6 +1494,8 @@ def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neu
 
     sorted_neuron_IDs_lists, sort_helper_neuron_id_to_neuron_colors_dicts, sort_helper_neuron_id_to_sort_IDX_dicts = paired_incremental_sort_neurons(decoders_dict=track_templates.get_decoders_dict(), included_any_context_neuron_ids=included_any_context_neuron_ids)
     sorted_pf_tuning_curves = [a_decoder.pf.ratemap.pdf_normalized_tuning_curves[np.array(list(a_sort_helper_neuron_id_to_IDX_dict.values())), :] for a_decoder, a_sort_helper_neuron_id_to_IDX_dict in zip(decoders_dict.values(), sort_helper_neuron_id_to_sort_IDX_dicts)]
+
+    extra_neuron_ids_for_colormap: optional extra aclus (e.g. Pseudo2D-only) included in the shared unit colormap so downstream panels share one palette.
         
         
     """
@@ -1473,7 +1503,14 @@ def paired_separately_sort_neurons(decoders_dict: Dict, included_any_context_neu
     # 2023-11-28 - New Sorting using `paired_individual_sorting`
     original_neuron_IDs_lists = [deepcopy(a_decoder.neuron_IDs) for a_decoder in decoders_dict.values()] # immutable, required to get proper original indicies after exclusions
     neuron_IDs_lists = [deepcopy(a_decoder.neuron_IDs) for a_decoder in decoders_dict.values()] # [A, B, C, D, ...]
-    unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps(neuron_IDs_lists)
+    color_map_neuron_IDs_lists = list(neuron_IDs_lists)
+    if extra_neuron_ids_for_colormap is not None:
+        _extra_ids = np.asarray(extra_neuron_ids_for_colormap, dtype=int)
+        if len(_extra_ids) > 0:
+            color_map_neuron_IDs_lists.append(_extra_ids)
+        ## END if len(_extra_ids) > 0...
+    ## END if extra_neuron_ids_for_colormap is not None...
+    unit_colors_map, _unit_colors_ndarray_map = build_shared_sorted_neuron_color_maps(color_map_neuron_IDs_lists)
     # `unit_colors_map` is main colors output
 
     if sortable_values_list_dict is None:
@@ -1644,6 +1681,12 @@ def _build_additional_window_menus(spike_raster_window: Spike3DRasterWindowWidge
         _createLinkedWidget_menu_provider = None
 
     
+    ## RMB on menu items that wrap display/commands copies notebook-equivalent code (Launcher "Copy Display Code"):
+    try:
+        PhoMenuHelper.install_rmb_copy_programmatic_code(spike_raster_window.main_menu_window.menuBar(), parent=spike_raster_window.main_menu_window)
+    except Exception as e:
+        print(f'WARN: failed to install RMB copy-programmatic-code on SpikeRasterWindow menubar: {e}')
+
     output_references.extend([curr_main_menu_window, menuConnections, connections_actions_dict, # note .extend(...) function works in-place and does not return a result, which is why this function was returning None originally.
         curr_main_menu_window, menuCreateNewConnectedWidget, createNewConnected_actions_dict,
         _debug_menu_provider,

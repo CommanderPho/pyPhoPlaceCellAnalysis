@@ -14,6 +14,7 @@ import nptyping as ND
 from nptyping import NDArray
 import neuropy.utils.type_aliases as types
 
+from neuropy.core.epoch import ensure_dataframe
 from neuropy.core.neuron_identities import PlotStringBrevityModeEnum, NeuronType  # for plot_short_v_long_pf1D_comparison (_display_long_short_pf1D_comparison)
 from neuropy.plotting.figure import Fig # for plot_short_v_long_pf1D_comparison (_display_long_short_pf1D_comparison)
 from neuropy.plotting.ratemaps import plot_ratemap_1D # for plot_short_v_long_pf1D_comparison (_display_long_short_pf1D_comparison)
@@ -146,21 +147,16 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
                 curr_active_pipeline.display('_display_jonathan_interactive_replay_firing_rate_comparison', active_identifying_session_ctx)
 
             """
-            if include_includelist is None:
-                include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
-
             if included_neuron_types is None:
                 included_neuron_types = NeuronType.from_any_string_series(['pyr'])
 
+            if include_includelist is None:
+                include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
 
-            long_epoch_name = include_includelist[0] # 'maze1_PYR'
-            short_epoch_name = include_includelist[1] # 'maze2_PYR'
-            if len(include_includelist) > 2:
-                global_epoch_name = include_includelist[-1] # 'maze_PYR'
-            else:
+            # For kdiba: Primary/Secondary == Long/Short (maze1_any / maze2_any), not maze1_odd / maze2_odd.
+            long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.safe_resolve_PrimarySecondaryGlobal_epoch_names(include_includelist)
+            if (global_epoch_name == '') or (global_epoch_name is None):
                 print(f'WARNING: no global_epoch detected.')
-                global_epoch_name = '' # None
-                
 
             print(f'include_includelist: {include_includelist}\nlong_epoch_name: {long_epoch_name}, short_epoch_name: {short_epoch_name}, global_epoch_name: {global_epoch_name}')
             pf1d_long = computation_results[long_epoch_name]['computed_data']['pf1D']
@@ -219,10 +215,9 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
             if include_includelist is None:
                 include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
 
-            long_epoch_name = include_includelist[0] # 'maze1_PYR'
-            short_epoch_name = include_includelist[1] # 'maze2_PYR'
-            assert len(include_includelist) > 2
-            global_epoch_name = include_includelist[-1] # 'maze_PYR'
+            # For kdiba: Primary/Secondary == Long/Short (maze1_any / maze2_any), not maze1_odd / maze2_odd.
+            long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.safe_resolve_PrimarySecondaryGlobal_epoch_names(include_includelist)
+            assert (global_epoch_name != '') and (global_epoch_name is not None)
             print(f'include_includelist: {include_includelist}\nlong_epoch_name: {long_epoch_name}, short_epoch_name: {short_epoch_name}, global_epoch_name: {global_epoch_name}')
 
             # ## TODO: move this computation elsewhere, this is BAD:
@@ -418,10 +413,9 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
             if include_includelist is None:
                 include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
 
-            long_epoch_name = include_includelist[0] # 'maze1_PYR'
-            short_epoch_name = include_includelist[1] # 'maze2_PYR'
-            assert len(include_includelist) > 2
-            global_epoch_name = include_includelist[-1] # 'maze_PYR'
+            # For kdiba: Primary/Secondary == Long/Short (maze1_any / maze2_any), not maze1_odd / maze2_odd.
+            long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.safe_resolve_PrimarySecondaryGlobal_epoch_names(include_includelist)
+            assert (global_epoch_name != '') and (global_epoch_name is not None)
             if debug_print:
                 print(f'include_includelist: {include_includelist}\nlong_epoch_name: {long_epoch_name}, short_epoch_name: {short_epoch_name}, global_epoch_name: {global_epoch_name}')           
     
@@ -510,10 +504,9 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
             if include_includelist is None:
                 include_includelist = owning_pipeline_reference.active_completed_computation_result_names # ['maze', 'sprinkle']
 
-            long_epoch_name = include_includelist[0] # 'maze1_PYR'
-            short_epoch_name = include_includelist[1] # 'maze2_PYR'
-            assert len(include_includelist) > 2
-            global_epoch_name = include_includelist[-1] # 'maze_PYR'
+            # For kdiba: Primary/Secondary == Long/Short (maze1_any / maze2_any), not maze1_odd / maze2_odd.
+            long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.safe_resolve_PrimarySecondaryGlobal_epoch_names(include_includelist)
+            assert (global_epoch_name != '') and (global_epoch_name is not None)
             if debug_print:
                 print(f'include_includelist: {include_includelist}\nlong_epoch_name: {long_epoch_name}, short_epoch_name: {short_epoch_name}, global_epoch_name: {global_epoch_name}')           
     
@@ -616,7 +609,10 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
             # long_epoch_context, short_epoch_context, global_epoch_context = [owning_pipeline_reference.filtered_contexts[a_name] for a_name in (long_epoch_name, short_epoch_name, global_epoch_name)]
             long_session, short_session, global_session = [owning_pipeline_reference.filtered_sessions[an_epoch_name] for an_epoch_name in [long_epoch_name, short_epoch_name, global_epoch_name]]
             from pyphoplacecellanalysis.PhoPositionalData.plotting.laps import plot_laps_2d
-            fig, out_axes_list = plot_laps_2d(global_session, legacy_plotting_mode=False, **kwargs)
+            # Hide interval edge lines by default; callers can override via even_lap_kwargs/odd_lap_kwargs.
+            even_lap_kwargs = dict(include_edge_lines=False) | kwargs.pop('even_lap_kwargs', {})
+            odd_lap_kwargs = dict(include_edge_lines=False) | kwargs.pop('odd_lap_kwargs', {})
+            fig, out_axes_list = plot_laps_2d(global_session, legacy_plotting_mode=False, even_lap_kwargs=even_lap_kwargs, odd_lap_kwargs=odd_lap_kwargs, **kwargs)
             out_axes_list[0].set_title('Estimated Laps')
             fig.canvas.manager.set_window_title('Estimated Laps')
 
@@ -740,7 +736,7 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
         ## long_short_decoding_analyses:
         curr_long_short_decoding_analyses = global_computation_results.computed_data['long_short_leave_one_out_decoding_analysis']
         ## Extract variables from results object:
-        replay_result_df = deepcopy(curr_long_short_decoding_analyses.long_results_obj.active_filter_epochs.to_dataframe())
+        replay_result_df = ensure_dataframe(deepcopy(curr_long_short_decoding_analyses.long_results_obj.active_filter_epochs))
         maze_epochs = owning_pipeline_reference.sess.epochs
             
         fig, (ax1, ax2), plot_data_dict = _subfn_perform_plot(running_pos_df, replay_result_df, maze_epochs=maze_epochs)
@@ -897,8 +893,8 @@ class LongShortTrackComparingDisplayFunctions(AllFunctionEnumeratingMixin, metac
 
             params_kwargs = {'enable_per_epoch_action_buttons': False,
                     'skip_plotting_most_likely_positions': True, 'skip_plotting_measured_positions': True, 
-                    'enable_decoded_most_likely_position_curve': False, 'enable_radon_transform_info': False, 'enable_weighted_correlation_info': False,
-                    # 'enable_radon_transform_info': False, 'enable_weighted_correlation_info': False,
+                    'enable_decoded_most_likely_position_curve': False, 'enable_radon_transform_info': False, 'enable_overlay_labels_info': False,
+                    # 'enable_radon_transform_info': False, 'enable_overlay_labels_info': False,
                     # 'disable_y_label': True,
                     # 'isPaginatorControlWidgetBackedMode': True,
                     'isPaginatorControlWidgetBackedMode': False,
@@ -975,25 +971,26 @@ class PhoJonathanPlotHelpers:
     
     @classmethod
     def get_default_spike_scatter_kwargs_dict(cls, prepare_for_publication: bool=True, spikes_alpha:float=0.9) -> Dict[str, Dict]:
-        common_simple_kwargs_overrides = {'spikes_color_RGB': None, 'spikes_alpha': None}
+        # gid → SVG <g id="..."> groups for Illustrator/Inkscape layer selection
+        common_simple_kwargs_overrides = {'spikes_color_RGB': None, 'spikes_alpha': None, 'should_use_hairy_plot_for_spikes': False} # False → circular ax.plot markers; True → HairyLinePlot ticks (ignores marker/markersize)
         if not prepare_for_publication:
             spike_plot_kwargs_dict = {
-                'all': {**common_simple_kwargs_overrides, 'markersize':4.0, 'marker': '.', 'markerfacecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.6*0.5)), 'markeredgecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.5)), 'zorder':10},
-                'is_included_long_pf1D': {**common_simple_kwargs_overrides, 'markersize':5.0, 'marker': '.', 'markerfacecolor':(0, 0, 1, (spikes_alpha*0.6)), 'markeredgecolor':(0, 0, 1, spikes_alpha), 'zorder':15},
-                'is_included_short_pf1D': {**common_simple_kwargs_overrides, 'markersize':5.0, 'marker': '.', 'markerfacecolor':(1, 0, 0, (spikes_alpha*0.6)), 'markeredgecolor':(1, 0, 0, spikes_alpha), 'zorder':15},
-                'is_included_PBE': {**common_simple_kwargs_overrides, 'markersize':5.0, 'marker': '.', 'markerfacecolor':(0.102, 0.831, 0, (spikes_alpha*0.6)), 'markeredgecolor':(0.102, 0.831, 0, spikes_alpha), 'zorder':15},
+                'all': {**common_simple_kwargs_overrides, 'gid': 'spikes_all', 'markersize':4.0, 'marker': '.', 'markerfacecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.6*0.5)), 'markeredgecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.5)), 'zorder':10},
+                'is_included_long_pf1D': {**common_simple_kwargs_overrides, 'gid': 'spikes_long_pf1D', 'markersize':5.0, 'marker': '.', 'markerfacecolor':(0, 0, 1, (spikes_alpha*0.6)), 'markeredgecolor':(0, 0, 1, spikes_alpha), 'zorder':15},
+                'is_included_short_pf1D': {**common_simple_kwargs_overrides, 'gid': 'spikes_short_pf1D', 'markersize':5.0, 'marker': '.', 'markerfacecolor':(1, 0, 0, (spikes_alpha*0.6)), 'markeredgecolor':(1, 0, 0, spikes_alpha), 'zorder':15},
+                'is_included_PBE': {**common_simple_kwargs_overrides, 'gid': 'spikes_PBE', 'markersize':5.0, 'marker': '.', 'markerfacecolor':(0.102, 0.831, 0, (spikes_alpha*0.6)), 'markeredgecolor':(0.102, 0.831, 0, spikes_alpha), 'zorder':15},
             }
         else:
-            ## publication figure
+            ## publication figure — keep subtle '.' markers, but larger than 1/2 so they remain readable on thin rows
             spike_plot_kwargs_dict = {
                 # 'all': {**common_simple_kwargs_overrides, 'markersize': 8.0, 'marker': '.', 'markerfacecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.6*0.5)), 'markeredgecolor': 'none', 'zorder':10},
                 # 'is_included_long_pf1D': {**common_simple_kwargs_overrides, 'markersize': 10.0, 'marker': '.', 'markerfacecolor':(0, 0, 1, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
                 # 'is_included_short_pf1D': {**common_simple_kwargs_overrides, 'markersize': 10.0, 'marker': '.', 'markerfacecolor':(1, 0, 0, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
                 # 'is_included_PBE': {**common_simple_kwargs_overrides, 'markersize': 10.0, 'marker': '.', 'markerfacecolor':(0.102, 0.831, 0, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
-                'all': {**common_simple_kwargs_overrides, 'markersize': 1.0, 'marker': '.', 'markerfacecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.6*0.5)), 'markeredgecolor': 'none', 'zorder':10},
-                'is_included_long_pf1D': {**common_simple_kwargs_overrides, 'markersize': 2.0, 'marker': '.', 'markerfacecolor':(0, 0, 1, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
-                'is_included_short_pf1D': {**common_simple_kwargs_overrides, 'markersize': 2.0, 'marker': '.', 'markerfacecolor':(1, 0, 0, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
-                'is_included_PBE': {**common_simple_kwargs_overrides, 'markersize': 2.0, 'marker': '.', 'markerfacecolor':(0.102, 0.831, 0, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15}, ## NOTE this is the text 'none' not the value None, which I think has special meaning to matplotlib
+                'all': {**common_simple_kwargs_overrides, 'gid': 'spikes_all', 'markersize': 1.0, 'marker': '.', 'markerfacecolor':(0.1, 0.1, 0.1, (spikes_alpha*0.6*0.5)), 'markeredgecolor': 'none', 'zorder':10},
+                'is_included_long_pf1D': {**common_simple_kwargs_overrides, 'gid': 'spikes_long_pf1D', 'markersize': 2.0, 'marker': '.', 'markerfacecolor':(0, 0, 1, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
+                'is_included_short_pf1D': {**common_simple_kwargs_overrides, 'gid': 'spikes_short_pf1D', 'markersize': 2.0, 'marker': '.', 'markerfacecolor':(1, 0, 0, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15},
+                'is_included_PBE': {**common_simple_kwargs_overrides, 'gid': 'spikes_PBE', 'markersize': 2.0, 'marker': '.', 'markerfacecolor':(0.102, 0.831, 0, (spikes_alpha*0.6)), 'markeredgecolor': 'none', 'zorder':15}, ## NOTE this is the text 'none' not the value None, which I think has special meaning to matplotlib
             }
                     
         # spike_plot_kwargs_dict.update(
@@ -1391,9 +1388,12 @@ class PhoJonathanPlotHelpers:
         else:
             spikes_color_RGBA = [*spikes_color_RGB, spikes_alpha]
 
+        # normal_x/normal_y are HairyLinePlot-only; strip before ax.plot so Line2D does not see them
+        normal_x = kwargs.pop('normal_x', None)
+        normal_y = kwargs.pop('normal_y', None)
         spike_plot_kwargs = ({'linestyle':'none', 'markersize':5.0, 'marker': '.', 'markerfacecolor':spikes_color_RGBA, 'markeredgecolor':spikes_color_RGBA, 'zorder':10} | kwargs)
         if should_use_hairy_plot_for_spikes:
-            hairs_line_collection, _ = HairyLinePlot._perform_plot_hairy_overlayed_position(x=a_spk_t, y=a_spk_pos, ax=ax, color=spikes_color_RGBA, should_draw_reference_line=False, **(spike_plot_kwargs or {}))
+            hairs_line_collection, _ = HairyLinePlot._perform_plot_hairy_overlayed_position(x=a_spk_t, y=a_spk_pos, ax=ax, color=spikes_color_RGBA, should_draw_reference_line=False, normal_x=normal_x, normal_y=normal_y, **(spike_plot_kwargs or {}))
 
         else:
             ax.plot(a_spk_t, a_spk_pos, color=spikes_color_RGBA, **(spike_plot_kwargs or {})) # , color=[*spikes_color, spikes_alpha]
@@ -1495,8 +1495,9 @@ class PhoJonathanPlotHelpers:
             markersize = 4
             disable_top_row = True ## override to True
             spike_markersize = 3
-            disable_left_and_right_pf_plots = True
+            disable_left_and_right_pf_plots = False
             position_plot_kwargs = {'color': '#757575c8', 'linewidth': 0.2, 'zorder':5} | kwargs.get('position_plot_kwargs', {})
+            kwargs.setdefault('border_linewidth', 0.25) # thin L/R PF outline on narrow publication axes
             suptitle_params = dict(fontsize='11')
             title_params = dict(fontsize='9')
 
@@ -1506,6 +1507,7 @@ class PhoJonathanPlotHelpers:
             markersize = 5
             spike_markersize = 4
             position_plot_kwargs = {'color': '#757575c8', 'linewidth': 1.0, 'zorder':5} | kwargs.get('position_plot_kwargs', {})
+            kwargs.setdefault('border_linewidth', 0.5)
             suptitle_params = dict(fontsize='14')
             title_params = dict(fontsize='10')
 
@@ -1607,9 +1609,9 @@ class PhoJonathanPlotHelpers:
                 curr_ax_lap_spikes = curr_fig.add_subplot(gs[:, 1:], label=f'ax_lap_spikes[{aclu:02d}]')
                 curr_ax_right_placefield = None
             else:
-                curr_ax_left_placefield = curr_fig.add_subplot(gs[:, 1]) # only the last element of the row
+                curr_ax_left_placefield = curr_fig.add_subplot(gs[:, 1], label=f'ax_left_pf1D[{aclu:02d}]') # only the last element of the row
                 curr_ax_lap_spikes = curr_fig.add_subplot(gs[:, 2:-1], label=f'ax_lap_spikes[{aclu:02d}]', sharey=curr_ax_left_placefield) # all up to excluding the last element of the row
-                curr_ax_right_placefield = curr_fig.add_subplot(gs[:, -1], sharey=curr_ax_lap_spikes, label=f'ax_pf1D[{aclu:02d}]') # only the last element of the row
+                curr_ax_right_placefield = curr_fig.add_subplot(gs[:, -1], sharey=curr_ax_lap_spikes, label=f'ax_right_pf1D[{aclu:02d}]') # only the last element of the row
 
         else:
             curr_ax_firing_rate = curr_fig.add_subplot(gs[0, 2:-1], label=f'ax_firing_rate[{aclu:02d}]') if not disable_left_and_right_pf_plots else curr_fig.add_subplot(gs[0, 1:], label=f'ax_firing_rate[{aclu:02d}]') # the whole top row except: the first element (which will contain the label column) the last element (to match the firing rates below)
@@ -1620,9 +1622,9 @@ class PhoJonathanPlotHelpers:
                 curr_ax_lap_spikes = curr_fig.add_subplot(gs[1, 1:], label=f'ax_lap_spikes[{aclu:02d}]')
                 curr_ax_right_placefield = None
             else:
-                curr_ax_left_placefield = curr_fig.add_subplot(gs[1, 1]) # only the last element of the row
+                curr_ax_left_placefield = curr_fig.add_subplot(gs[1, 1], label=f'ax_left_pf1D[{aclu:02d}]') # only the last element of the row
                 curr_ax_lap_spikes = curr_fig.add_subplot(gs[1, 2:-1], label=f'ax_lap_spikes[{aclu:02d}]', sharey=curr_ax_left_placefield) # all up to excluding the last element of the row
-                curr_ax_right_placefield = curr_fig.add_subplot(gs[1, -1], sharey=curr_ax_lap_spikes, label=f'ax_pf1D[{aclu:02d}]') # only the last element of the row
+                curr_ax_right_placefield = curr_fig.add_subplot(gs[1, -1], sharey=curr_ax_lap_spikes, label=f'ax_right_pf1D[{aclu:02d}]') # only the last element of the row
 
 
 
@@ -1861,6 +1863,11 @@ class PhoJonathanPlotHelpers:
             
             kwargs['optional_aclu_info_row_tuple'] = curr_aclu_row_tuple
             # curr_aclu_row_tuple = kwargs.get('optional_aclu_info_row_tuple', None)
+
+            try:
+                curr_fig.set_gid(f'cell_aclu_{aclu:02d}')
+            except Exception:
+                pass
 
             curr_single_cell_out_dict = cls._plot_pho_jonathan_batch_plot_single_cell(t_split, time_bins, unit_specific_time_binned_firing_rates, pf1D_all, aclu_to_idx, rdf, irdf, show_inter_replay_frs, _temp_aclu_to_fragile_linear_neuron_IDX, aclu, curr_fig, colors,\
                                                                                        debug_print=debug_print, disable_top_row=disable_top_row, prepare_for_publication=prepare_for_publication, **kwargs)
@@ -2128,9 +2135,73 @@ def plot_short_v_long_pf1D_scalar_overlap_comparison(overlap_scalars_df, pf_neur
     return fig, ax
 
 
+def _subfn_resolve_outside_axes_element_flags(scatter_params: dict, omit_outside_axes_elements: bool = False,
+                                              include_title: Optional[bool] = None, include_axis_labels: Optional[bool] = None, include_tick_labels: Optional[bool] = None, include_r_value_label: Optional[bool] = None) -> Tuple[bool, bool, bool, bool, bool]:
+    """Resolve title/label chrome flags. `omit_outside_axes_elements=True` turns off title and axis labels unless those flags are set explicitly."""
+    omit_outside_axes_elements = bool(scatter_params.pop('omit_outside_axes_elements', omit_outside_axes_elements))
+    include_title = scatter_params.pop('include_title', include_title)
+    include_axis_labels = scatter_params.pop('include_axis_labels', include_axis_labels)
+    include_tick_labels = scatter_params.pop('include_tick_labels', include_tick_labels)
+    include_r_value_label = scatter_params.pop('include_r_value_label', include_r_value_label)
+    if include_title is None:
+        include_title = (not omit_outside_axes_elements)
+    if include_axis_labels is None:
+        include_axis_labels = (not omit_outside_axes_elements)
+    if include_tick_labels is None:
+        include_tick_labels = True
+    if include_r_value_label is None:
+        include_r_value_label = True
+    return omit_outside_axes_elements, bool(include_title), bool(include_axis_labels), bool(include_tick_labels), bool(include_r_value_label)
+
+
+def _subfn_build_diagonal_histogram(x_frs_index, y_frs_index, ax_histdiagonal, binwidth: float = 0.075):
+    """Plots the histogram along the y=x diagonal (top-right mosaic panel)."""
+    y_frs_index_rot = (y_frs_index - x_frs_index) / np.sqrt(2)
+    y = y_frs_index_rot
+
+    xymax = np.nanmax(np.abs(y))
+    lim = (int(xymax / binwidth) + 1) * binwidth
+
+    xlims = [-lim, (lim + binwidth)]
+    bins = np.arange(xlims[0], xlims[1], binwidth)
+    diagonal_hist_artist_tuple = ax_histdiagonal.hist(y, bins=bins, orientation='vertical', color='black')
+    max_num_bins = np.max(diagonal_hist_artist_tuple[0])
+    ylims = [0.0, float(max_num_bins)]
+
+    ax_histdiagonal.set_yticks([])
+    ax_histdiagonal.spines[['left', 'bottom', 'right', 'top']].set_visible(False)
+    ax_histdiagonal.set_xticklabels([])
+    ax_histdiagonal.tick_params(axis='y', which='both', length=0)
+
+    # midline_artist = ax_histdiagonal.axvline(x=0, ymin=0, ymax=ylims[1], color='gray', linestyle='--')
+    midline_artist = ax_histdiagonal.vlines(x=0, ymin=ylims[0], ymax=ylims[1], colors="gray", linestyles="--", linewidth=0.6)
+
+    # ax_histdiagonal.spines[['bottom']].set_visible(True)
+    ax_histdiagonal.set_xticks([-np.sqrt(2), 0, np.sqrt(2)])
+    ax_histdiagonal.set_xticklabels(["\u2212\u221a2", 0, "\u221a2"])  # −√2 / √2 as Arial Unicode, not mathtext
+
+    return ((diagonal_hist_artist_tuple, midline_artist), (xlims, ylims))
+
+
+def _plot_diagonal_firing_rate_index_histogram(x_frs_index, y_frs_index, active_context, figsize=(1.2, 1.2), binwidth: float = 0.075, **fig_kwargs):
+    """Standalone copy of the top-right diagonal histogram from `_plot_long_short_firing_rate_indicies`."""
+    fig_kwargs = dict(figsize=figsize, num=f'diagonal_hist_{active_context.get_description(separator="/")}', clear=True) | pop_dict_subset(fig_kwargs, ['figsize', 'num', 'clear', 'dpi'])
+    fig, ax = plt.subplots(**fig_kwargs)
+    if isinstance(x_frs_index, dict):
+        x_frs_index = pd.Series(x_frs_index.values(), index=x_frs_index.keys(), copy=False)
+    if isinstance(y_frs_index, dict):
+        y_frs_index = pd.Series(y_frs_index.values(), index=y_frs_index.keys(), copy=False)
+    _subfn_build_diagonal_histogram(np.asarray(x_frs_index), np.asarray(y_frs_index), ax, binwidth=binwidth)
+    ax.set_xlim([-np.sqrt(2), np.sqrt(2)])
+    fig.subplots_adjust(top=1.0, left=0.0, right=1.0, bottom=0.0)
+    return fig, ax
+
+
 @function_attributes(short_name='long_short_fr_indicies', tags=['private', 'long_short', 'long_short_firing_rate', 'firing_rate', 'display', 'matplotlib'], input_requires=[], output_provides=[], uses=[], used_by=['_display_short_long_firing_rate_index_comparison', 'AcrossSessionsVisualizations.across_sessions_firing_rate_index_figure'], creation_date='2023-03-28 14:20')
 def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_context, neurons_colors=None, debug_print=False, is_centered = False, enable_hover_labels=True, enable_tiny_point_labels=True, swap_xy_axis=False, include_axes_lines=True,  enable_axes_colored_guide_lines: bool = False,
-                                          enable_histograms=True, enable_subplot_mosaic_style:bool=True, enable_diagonal_histogram: bool = True, include_linear_regression_line:bool=True, **scatter_params):
+                                          enable_histograms=True, enable_subplot_mosaic_style:bool=True, enable_diagonal_histogram: bool = True, enable_inset_histdiagonal_ax: bool = True, include_linear_regression_line:bool=True,
+                                          omit_outside_axes_elements: bool = False, include_title: Optional[bool] = None, include_axis_labels: Optional[bool] = None, include_tick_labels: Optional[bool] = None, include_r_value_label: Optional[bool] = None, 
+                                          active_limit_magnitude: float = 1.00, **scatter_params):
     """ Plot long|short firing rate index 
     Each datapoint is a neuron.
     Shows two histograms for the marginals along each axis
@@ -2142,13 +2213,175 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
         enable_hover_labels = True # add interactive point hover labels using mplcursors
         enable_tiny_point_labels = True # add static tiny aclu labels beside each point
         enable_axes_colored_guide_lines - if true, draws colored red/blue lines along the -1 and 1 lines to associate the colors visually
-
-        
+        omit_outside_axes_elements: if True, skip titles/footers/axis labels so the saved figure is the axes box plus marginal histograms (for VectorCraft compositing). Tick labels and in-axes R-value stay unless `include_tick_labels`/`include_r_value_label` are False.
+        include_title / include_axis_labels: default True, or False when `omit_outside_axes_elements=True`
+        include_tick_labels / include_r_value_label: default True
+        enable_diagonal_histogram: if False, the top-right mosaic cell is left empty (used when that histogram is exported as a separate SVG)
+        enable_inset_histdiagonal_ax: if True, uses `mpl_toolkits.axes_grid1.inset_locator.inset_axes` to position the diagonal histogram axes at the top-right of the parent axes
+        active_limit_magnitude: the [-active_limit_magnitude, +active_limit_magnitude] bounds for both the xlims and ylims. Other values have been: [1.0, 1.01, 1.1]
+    
     """
     import matplotlib
     from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import PhoPublicationFigureHelper
     # from matplotlib.backends.backend_pgf import FigureCanvasPgf
     # matplotlib.backend_bases.register_backend('pdf', FigureCanvasPgf)
+
+    if (enable_inset_histdiagonal_ax and enable_diagonal_histogram):
+            from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+            from matplotlib.transforms import Affine2D
+            from mpl_toolkits.axisartist import floating_axes
+            from mpl_toolkits.axisartist.grid_finder import FixedLocator, DictFormatter
+
+            def _subfn_make_diagonal_hist_axes(parent_ax, *, xlim, ylim, angle=-45, size=0.25, height_ratio=0.35, corner_offset: float = 0.01):
+                """
+                Create an empty rotated axes outside parent_ax.
+
+                Its baseline midpoint is anchored slightly outward from parent_ax's upper-right corner along the y=x diagonal.
+
+                Parameters
+                ----------
+                xlim, ylim : (float, float)
+                    Histogram data-coordinate bounds; usually ylim=(0, max_count).
+                angle : float
+                    Rotation in degrees.
+                size : float
+                    Initial bounding-box width/height in figure-relative coordinates.
+                height_ratio : float
+                    Height / baseline width before rotation.
+                corner_offset : float
+                    Outward shift from parent_ax's (1, 1) corner, in axes-fraction along the diagonal. 0 sits flush on the corner.
+
+                Returns
+                -------
+                hist_ax : Axes
+                    Pass this to your existing histogram plotting function.
+                frame : FloatingAxes
+                    Controls the rotated boundary, ticks, and labels.
+                align : callable
+                    Call after plotting and final layout adjustments.
+                """
+                fig = parent_ax.figure
+
+                xmin, xmax = xlim
+                ymin, ymax = ylim
+                if xmax <= xmin or ymax <= ymin:
+                    raise ValueError("xlim and ylim must be strictly increasing.")
+
+                xmid = (xmin + xmax) / 2
+
+                transform = (
+                    Affine2D()
+                    .translate(-xmid, -ymin)
+                    .scale(
+                        1 / (xmax - xmin),
+                        height_ratio / (ymax - ymin),
+                    )
+                    .rotate_deg(angle)
+                )
+
+                helper = floating_axes.GridHelperCurveLinear(
+                    transform,
+                    extremes=(xmin, xmax, ymin, ymax),
+                )
+
+                frame = fig.add_axes(
+                    [0, 0, size, size],
+                    axes_class=floating_axes.FloatingAxes,
+                    grid_helper=helper,
+                )
+                frame.set_in_layout(False)
+                frame.patch.set_alpha(0)
+
+                # Keep only the baseline.
+                for side in ("left", "right", "top"):
+                    frame.axis[side].set_visible(False)
+
+                hist_ax = frame.get_aux_axes(transform)
+                baseline_y = [ymin]
+
+
+                def fn_align():
+                    fig.canvas.draw()
+
+                    # Offset outward from the upper-right corner along the y=x diagonal.
+                    target = parent_ax.transAxes.transform((1.0 + corner_offset, 1.0 + corner_offset))
+                    anchor = hist_ax.transData.transform((xmid, baseline_y[0]))
+
+                    to_fig = fig.transFigure.inverted()
+                    dx, dy = to_fig.transform(target) - to_fig.transform(anchor)
+
+                    frame.set_position(frame.get_position().translated(dx, dy))
+                    fig.canvas.draw_idle()
+
+
+                def fn_update_ylim(new_ylim):
+                    new_ymin, new_ymax = map(float, new_ylim)
+                    if not new_ymax > new_ymin:
+                        raise ValueError("ylim must be strictly increasing.")
+
+                    # Mutate the EXISTING transform: both frame and plotted artists
+                    # retain references to it.
+                    transform.clear()
+                    transform.translate(-xmid, -new_ymin)
+                    transform.scale(
+                        1 / (xmax - xmin),
+                        height_ratio / (new_ymax - new_ymin),
+                    )
+                    transform.rotate_deg(angle)
+
+                    # Update the coordinate bounds used for gridlines and ticks.
+                    helper.update_grid_finder(
+                        extreme_finder=floating_axes.ExtremeFinderFixed(
+                            (xmin, xmax, new_ymin, new_ymax)
+                        )
+                    )
+
+                    # Update the frame polygon, which also supplies clipping.
+                    frame.patch.set_xy([
+                        (xmin, new_ymin),
+                        (xmax, new_ymin),
+                        (xmax, new_ymax),
+                        (xmin, new_ymax),
+                    ])
+
+                    # Keep the fixed-axis tick positions consistent with the bounds.
+                    for side, value in {
+                        "left": xmin,
+                        "right": xmax,
+                        "bottom": new_ymin,
+                        "top": new_ymax,
+                    }.items():
+                        frame.axis[side].get_helper().value = value
+
+                    frame.adjust_axes_lim()
+
+                    # align() captures ymin from the constructor, so update it too.
+                    # See the small change below.
+                    baseline_y[0] = new_ymin
+                    fn_align()
+
+
+                bottom = frame.axis["bottom"]
+
+                bottom.line.set_linewidth(0.6)
+                bottom.major_ticks.set_linewidth(0.6)
+                bottom.major_ticks.set_ticksize(2)
+                bottom.minor_ticks.set_visible(False)
+
+                positions = [-np.sqrt(2), 0.0, np.sqrt(2)]
+                labels = {
+                    positions[0]: "\u2212\u221a2",  # −√2 as Arial Unicode, not mathtext
+                    positions[1]: "0",
+                    positions[2]: "\u221a2",
+                }
+
+                frame.get_grid_helper().update_grid_finder(grid_locator1=FixedLocator(positions), tick_formatter1=DictFormatter(labels))
+
+                bottom.major_ticklabels.set_fontsize(8)
+
+                fn_align()
+                return hist_ax, frame, fn_align, fn_update_ylim
+
 
     # matplotlib.use('ps')
     # from matplotlib import rc
@@ -2163,10 +2396,11 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
     # rc('text',usetex=True)
     # rc('text.latex', preamble=r'\usepackage{color}')
 
-    diagonal_y_equals_x_line_kwargs = dict(linestyle='--', color='gray', label='y=x')
+    diagonal_y_equals_x_line_kwargs = dict(linestyle='--', color='gray', label='y=x', linewidth=0.5)
     fig_kwargs = dict(figsize=(8.5, 7.25), num=f'long|short fr indices_{active_context.get_description(separator="/")}', clear=True) | pop_dict_subset(scatter_params, ['figsize', 'num', 'clear', 'dpi'])
     prepare_for_publication: bool = scatter_params.pop('prepare_for_publication', False)
-        
+    omit_outside_axes_elements, include_title, include_axis_labels, include_tick_labels, include_r_value_label = _subfn_resolve_outside_axes_element_flags(scatter_params, omit_outside_axes_elements=omit_outside_axes_elements, include_title=include_title, include_axis_labels=include_axis_labels, include_tick_labels=include_tick_labels, include_r_value_label=include_r_value_label)
+
     if prepare_for_publication:
         x_y_axes_label_kwargs = dict(fontsize=7)
         if 's' not in scatter_params:
@@ -2198,7 +2432,7 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
     laps_fri_label_str: str = r'$\left({' + Laps_fr_label + '_{' + f'{pre_delta_str}' + '}-' + Laps_fr_label + '_{' + f'{post_delta_str}' + r'}}\right)/\left({' + Laps_fr_label + '_{' + f'{post_delta_str}' + '} + ' + Laps_fr_label + '_{' + f'{pre_delta_str}' + r'}}\right)$'
     replays_fri_label_str: str = r'$\left({' + PBE_fr_label + '_{' + f'{pre_delta_str}' + '}-' + PBE_fr_label + '_{' + f'{post_delta_str}' + r'}}\right)/\left({' + PBE_fr_label + '_{' + f'{post_delta_str}' + '} + ' + PBE_fr_label + '_{' + f'{pre_delta_str}' + r'}}\right)$'
                                                 
-    scatter_params = dict(zorder=5) | scatter_params
+    scatter_params = dict(zorder=5, clip_on=False) | scatter_params
     
     # Optionally swap the x and y axes:
     if swap_xy_axis:
@@ -2234,9 +2468,13 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
     
     if enable_subplot_mosaic_style:
         fig = plt.figure(**fig_kwargs) # layout="constrained", 
+
+        ## pre-2026-10-29 Subplot Mosaic Style:
+        mosaic_top_right = "ax_histdiagonal" if (enable_diagonal_histogram and (not enable_inset_histdiagonal_ax)) else "."
+
         ax_dict = fig.subplot_mosaic(
             [   
-                ["ax_histx", "ax_histdiagonal"],
+                ["ax_histx", mosaic_top_right],
                 ["ax_scatter", "ax_histy"],
             ],
             # set the height ratios between the rows
@@ -2249,6 +2487,15 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
         )
         ax = ax_dict["ax_scatter"]
 
+
+        ## 2026-10-30 New Inset Axes for the histdiagonal
+
+        ## 2026-10-30 New Inset Axes for the histdiagonal
+        if (enable_inset_histdiagonal_ax and enable_diagonal_histogram):
+            ## Make the floating, rotated axes for the diagonal histogram:
+            ax_dict["ax_histdiagonal"], diagonal_frame, fn_diagonal_align, fn_diagonal_update_ylim = _subfn_make_diagonal_hist_axes(ax, xlim=(-np.sqrt(2), np.sqrt(2)), ylim=(0, 500), size=0.25)
+            
+
     else:
         # regular old subplot style
         fig, ax = plt.subplots(**fig_kwargs)
@@ -2260,37 +2507,83 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
         xlabel_kwargs = dict(loc='left')
         ylabel_kwargs = dict(loc='bottom')
 
-    scatter_plot = ax.scatter(x_frs_index.values, y_frs_index.values, c=point_colors, **scatter_params) # , s=10, alpha=0.5
-    ax.set_xlabel(xlabel_str, **x_y_axes_label_kwargs, **xlabel_kwargs)
-    ax.set_ylabel(ylabel_str, **x_y_axes_label_kwargs, **ylabel_kwargs)
+    def _subfn_replace_transparent_edgecolors(edgecolors, replacement_rgba):
+        """Keep opaque caller edges (LdC/SdC); replace fully-transparent edges with `replacement_rgba`."""
+        rgba = np.asarray(matplotlib.colors.to_rgba_array(edgecolors), dtype=float)
+        is_clear = rgba[:, 3] <= 1e-6
+        if np.any(is_clear):
+            rgba[is_clear] = replacement_rgba
+        return rgba
+
+    non_xxc_edge_rgba = np.asarray(matplotlib.colors.to_rgba('#C8C8C8'), dtype=float) # opaque light grey
+    edgecolors = scatter_params.pop('edgecolors', None)
+    if edgecolors is None:
+        edgecolors = non_xxc_edge_rgba
+    else:
+        edgecolors = _subfn_replace_transparent_edgecolors(edgecolors, non_xxc_edge_rgba)
+
+    scatter_params.setdefault('linewidths', 0.4)
+    scatter_params['clip_on'] = False
+    _zorder = scatter_params.get('zorder', 20)
+    scatter_params['zorder'] = 20 if (_zorder is None) else max(float(_zorder), 20)
+
+    scatter_plot = ax.scatter(x_frs_index.values, y_frs_index.values, c=point_colors, edgecolors=edgecolors, **scatter_params) # , s=10, alpha=0.5
+    scatter_plot.set_clip_on(False)
+    scatter_plot.set_clip_path(None)
+
+    def _subfn_marker_pad_figure_fraction(fig, scatter_plot, extra_pts: float = 1.5):
+        """Figure-fraction pad equal to the marker radius so clip_on=False points at ±1 are not cropped by the canvas."""
+        fig_w, fig_h = fig.get_size_inches()
+        sizes = np.asarray(scatter_plot.get_sizes(), dtype=float)
+        s_max = float(np.nanmax(sizes)) if sizes.size else 36.0
+        radius_pts = float(np.sqrt(max(s_max, 0.0) / np.pi))
+        lws = np.asarray(scatter_plot.get_linewidths(), dtype=float)
+        lw_max = float(np.nanmax(lws)) if lws.size else 0.4
+        pad_in = (radius_pts + lw_max + extra_pts) / 72.0
+        return (pad_in / max(fig_w, 1e-6), pad_in / max(fig_h, 1e-6))
+
+    def _subfn_ensure_figure_pad_for_markers(fig, ax_scatter, scatter_plot):
+        pad_x, pad_y = _subfn_marker_pad_figure_fraction(fig, scatter_plot)
+        fig.subplots_adjust(left=max(fig.subplotpars.left, pad_x), bottom=max(fig.subplotpars.bottom, pad_y))
+        fig.canvas.draw()
+        ax_scatter.apply_aspect()
+
+    if include_axis_labels:
+        ax.set_xlabel(xlabel_str, **x_y_axes_label_kwargs, **xlabel_kwargs)
+        ax.set_ylabel(ylabel_str, **x_y_axes_label_kwargs, **ylabel_kwargs)
+    else:
+        ax.set_xlabel('')
+        ax.set_ylabel('')
 
     ## Non-flexitext version:
     # plt.title('long ($L$)|short($S$) firing rate indices')
     # plt.suptitle(f'{active_context.get_description(separator="/")}')
 
-    # `flexitext` version:
-    if prepare_for_publication:
-        ## Default for publication:
-        text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150)
-        # text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150) ## Note the margins provide the empty room to position the flexitext headers, and without adding them the fancy text would not fit.
-    else:
-        ## Default for non-publication:
-        # text_formatter = FormattedFigureText.init_from_margins(top_margin=0.8, left_margin=0.15, right_margin=0.85, bottom_margin=0.150) ## Note the margins provide the empty room to position the flexitext headers, and without adding them the fancy text would not fit.
-        text_formatter = FormattedFigureText()
-        
     plt.title('')
     plt.suptitle('')
-    text_formatter.setup_margins(fig)
-    
+    if include_title:
+        # `flexitext` version:
+        if prepare_for_publication:
+            ## Default for publication:
+            text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150)
+            # text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150) ## Note the margins provide the empty room to position the flexitext headers, and without adding them the fancy text would not fit.
+        else:
+            ## Default for non-publication:
+            # text_formatter = FormattedFigureText.init_from_margins(top_margin=0.8, left_margin=0.15, right_margin=0.85, bottom_margin=0.150) ## Note the margins provide the empty room to position the flexitext headers, and without adding them the fancy text would not fit.
+            text_formatter = FormattedFigureText()
 
-    if (not prepare_for_publication):
-        flexitext(text_formatter.left_margin, text_formatter.top_margin, '<size:22><color:royalblue, weight:bold>long ($L$)</>|<color:crimson, weight:bold>short($S$)</> <weight:bold>firing rate indices</></>', va="bottom", xycoords="figure fraction")
-        ## Only include the footer label when not for publication
-        footer_text_obj = flexitext((text_formatter.left_margin*0.1), (text_formatter.bottom_margin*0.25), text_formatter._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
-    else:  
-        ## Publication Mode
-        ## Smaller fonts for publication -- Originally 18, now 9
-        flexitext(text_formatter.left_margin, text_formatter.top_margin, '<size:9><color:royalblue, weight:bold>long ($L$)</>|<color:crimson, weight:bold>short($S$)</> <weight:bold>firing rate indices</></>', va="bottom", xycoords="figure fraction")
+        text_formatter.setup_margins(fig)
+
+        if (not prepare_for_publication):
+            flexitext(text_formatter.left_margin, text_formatter.top_margin, '<size:22><color:royalblue, weight:bold>long ($L$)</>|<color:crimson, weight:bold>short($S$)</> <weight:bold>firing rate indices</></>', va="bottom", xycoords="figure fraction")
+            ## Only include the footer label when not for publication
+            footer_text_obj = flexitext((text_formatter.left_margin*0.1), (text_formatter.bottom_margin*0.25), text_formatter._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
+        else:
+            ## Publication Mode — NBSP between flexitext runs (SVG export; same as Fig 2 titles)
+            flexitext(text_formatter.left_margin, text_formatter.top_margin, PhoPublicationFigureHelper.build_figure3_fri_index_title_flexitext(), va="bottom", xycoords="figure fraction")
+    elif omit_outside_axes_elements:
+        pad_x, pad_y = _subfn_marker_pad_figure_fraction(fig, scatter_plot)
+        fig.subplots_adjust(top=1.0, left=pad_x, right=1.0, bottom=pad_y)
 
     # fig.set_size_inches([8.5, 7.25]) # size figure so the x and y labels aren't cut off
 
@@ -2315,12 +2608,20 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
         
         # Fit linear regression using numpy.polyfit
         _lin_reg = pho_stats_linear_regression(list(x_frs_index.to_numpy()), list(y_frs_index.to_numpy()))
-        _out_regression_line_artist = _lin_reg.plot(ax=ax)
+        if prepare_for_publication:
+            artboard3_style = PhoPublicationFigureHelper.artboard3_fig3_style
+            r_fit_color = artboard3_style['colors']['r_fit']
+            r_fontsize = artboard3_style['sizes']['r_value']
+            _out_regression_line_artist = _lin_reg.plot(ax=ax, color=r_fit_color, alpha=1.0, lw=0.5, r_text_kwargs=dict(color=r_fit_color, alpha=1.0, fontsize=r_fontsize), include_r_value_label=include_r_value_label)
+        else:
+            _out_regression_line_artist = _lin_reg.plot(ax=ax, include_r_value_label=include_r_value_label)
         
 
     # Set the x and y axes to standard limits for easy visual comparison across sessions
-    ax.set_xlim([-1.1, 1.1])
-    ax.set_ylim([-1.1, 1.1])
+
+
+    ax.set_xlim([-active_limit_magnitude, active_limit_magnitude])
+    ax.set_ylim([-active_limit_magnitude, active_limit_magnitude])
     
     if is_centered:
         ## The "spines" are the vertical and horizontal "axis" bars where the tick marks are drawn.
@@ -2329,14 +2630,22 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
     else:
         # Hide the right and top spines (box components)
         ax.spines[['right', 'top']].set_visible(False)
+
+    if prepare_for_publication:
+        artboard3_style = PhoPublicationFigureHelper.artboard3_fig3_style
+        axes_style = artboard3_style['axes']
+        ax.tick_params(labelsize=artboard3_style['sizes']['tick_label'], width=axes_style['tick_width'], length=axes_style['tick_length'])
+        for spine_name in ('left', 'bottom'):
+            ax.spines[spine_name].set_linewidth(axes_style['linewidth'])
+        ## END for spine_name in ('left', 'bottom')...
         
 
     if include_axes_lines:
         # Plots axes lines at the zero and extremes of the x and y axis.
         
         # _boundary_line_kwargs = dict(linestyle='--', )
-        _boundary_line_kwargs = dict(linestyle='-', )
-        _line_kwargs = dict(zorder=-1000)
+        _boundary_line_kwargs = dict(linestyle='-', linewidth=0.1)
+        _line_kwargs = dict(zorder=-1000, linewidth=0.6)
 
         ax.axvline(x=0.0, color='grey', linestyle='-', **_line_kwargs)  # Vertical line at x = 0
         ax.axhline(y=0.0, color='grey', linestyle='-', **_line_kwargs)  # Horizontal line at y = 0
@@ -2345,11 +2654,11 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
             long_color = 'royalblue'
             short_color = 'crimson'
 
-            ax.axvline(x=-1.0, color=long_color, **_boundary_line_kwargs, **_line_kwargs)  # Vertical line at x = -1
-            ax.axvline(x=1.0, color=short_color, **_boundary_line_kwargs, **_line_kwargs)  # Vertical line at x = +1
+            ax.axvline(x=-1.0, color=long_color, **(_line_kwargs | _boundary_line_kwargs))  # Vertical line at x = -1
+            ax.axvline(x=1.0, color=short_color, **(_line_kwargs | _boundary_line_kwargs))  # Vertical line at x = +1
 
-            ax.axhline(y=-1.0, color=long_color, **_boundary_line_kwargs, **_line_kwargs)  # Horizontal line at y = -1
-            ax.axhline(y=1.0, color=short_color, **_boundary_line_kwargs, **_line_kwargs)  # Horizontal line at y = +1
+            ax.axhline(y=-1.0, color=long_color, **(_line_kwargs | _boundary_line_kwargs))  # Horizontal line at y = -1
+            ax.axhline(y=1.0, color=short_color, **(_line_kwargs | _boundary_line_kwargs))  # Horizontal line at y = +1
 
         # Add y=x diagonal line:
         ax.plot(ax.get_xlim(), ax.get_ylim(), **diagonal_y_equals_x_line_kwargs)
@@ -2357,72 +2666,34 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
         # Assuming you have an existing axis 'ax'
         # ax.margins(x=0.01, y=0.01)  # Adds 10% margin on x-axis and 20% margin on y-axis
         # Set precise axis limits
-        ax.set_xlim(-1.01, 1.01)  # Set x-axis limits from 0 to 1
-        ax.set_ylim(-1.01, 1.01)  # Set y-axis limits from 0 to 1
-        
+        # active_limit_magnitude = 1.00 ## previously overrode to smaller magnitude
+        # active_limit_magnitude = 1.01
+        ax.set_xlim(-active_limit_magnitude, active_limit_magnitude)  # Set x-axis limits from 0 to 1
+        ax.set_ylim(-active_limit_magnitude, active_limit_magnitude)  # Set y-axis limits from 0 to 1
+
+
+    ## When we have the explicit lines we no longer need the ticks
+    # Set the tick marks and labels as desired
+    # ax.set_yticks([])
+    # ax.set_yticks([])
+    ax.spines[['left', 'bottom', 'right', 'top']].set_visible(False)
+    ax.xaxis.set_ticks_position('none')  # Hide x-axis ticks
+    ax.yaxis.set_ticks_position('none')  # Hide x-axis ticks
+
+    # # Set no tick labels for both axes
+    # ax.set_xticklabels([])  # No x-axis tick labels
+    # ax.set_yticklabels([])  # No y-axis tick labels
+
+    # Optional: Completely disable ticks if you want to remove tick marks as well
+    ax.tick_params(axis='both', which='both', length=0)  # Hide all ticks
+
+
+    # Set aspect of the main Axes so a data unit on x equals a data unit on y, independent of figure size, labels, and cropping.
+    ax.set_aspect(1.)
 
     if enable_histograms:
         ## plot the left and top marginal histograms
         from mpl_toolkits.axes_grid1 import make_axes_locatable
-
-        def _subfn_build_diagonal_histogram(x_frs_index, y_frs_index, ax_histdiagonal, binwidth:float=0.075):
-            """ 2024-09-30 - Plots the histogram along the y=x diagonal line:
-            
-            """
-            ## Add the 'x_frs_index_rot' and 'y_frs_index_rot' columns by applying a rotation by +90 degrees:
-            # x_frs_index_rot = (x_frs_index + long_short_fr_indicies_analysis_table['y_frs_index'].copy())/np.sqrt(2)
-            y_frs_index_rot = (y_frs_index - x_frs_index)/np.sqrt(2)
-
-            # x = long_short_fr_indicies_analysis_table['x_frs_index_rot'].values
-            y = y_frs_index_rot # we only actually need the rotated y-axis values
-
-            # now determine nice limits by hand:
-            
-            # xymax = max(np.max(np.abs(x)), np.max(np.abs(y)))
-            xymax = np.nanmax(np.abs(y))
-            lim = (int(xymax/binwidth) + 1)*binwidth
-            
-            xlims = [-lim, (lim + binwidth)]
-            # ylims = [np.nanmin(y), np.nanmax(y)]
-            bins = np.arange(xlims[0], xlims[1], binwidth)
-            # ax_histdiagonal.hist(x, bins=bins, color='black')
-            # diagonal_hist_artist_tuple = ax_histdiagonal.hist(y, bins=bins, orientation='horizontal', color='black')
-            diagonal_hist_artist_tuple = ax_histdiagonal.hist(y, bins=bins, orientation='vertical', color='black')
-            max_num_bins = np.max(diagonal_hist_artist_tuple[0])
-            ylims = [0.0, float(max_num_bins)] ## determine the max number of bars dynamically from the histogram outputs
-            
-            # Set the tick marks and labels as desired
-            # ax_histdiagonal.set_xticks([])
-            ax_histdiagonal.set_yticks([])
-
-            ax_histdiagonal.spines[['left', 'bottom', 'right', 'top']].set_visible(False)
-
-            # make some labels invisible
-            # ax_histdiagonal.xaxis.set_tick_params(labelbottom=False)
-            # ax_histdiagonal.yaxis.set_tick_params(labelleft=False)
-
-            # Set no tick labels for both axes
-            ax_histdiagonal.set_xticklabels([])  # No x-axis tick labels
-            # ax_histdiagonal.set_yticklabels([])  # No y-axis tick labels
-
-            # Optional: Completely disable ticks if you want to remove tick marks as well
-            # ax_histdiagonal.tick_params(axis='both', which='both', length=0)  # Hide all ticks
-            ax_histdiagonal.tick_params(axis='y', which='both', length=0)  # Hide all y-axis ticks
-            
-            # Vertical x=0.0 line
-            midline_artist = ax_histdiagonal.axvline(x=0, ymin=0, ymax=ylims[1], color='gray', linestyle='--')
-            
-            # Enable x-axis tick labels
-            ax_histdiagonal.spines[['bottom']].set_visible(True) # enable bottom bar
-            # ax_histdiagonal.spines[['left', 'bottom', 'right', 'top']].set_visible(False)
-            ax_histdiagonal.set_xticks([-np.sqrt(2), 0, np.sqrt(2)])
-            ax_histdiagonal.set_xticklabels(["$-\sqrt{2}$", 0, "$\sqrt{2}$"])  
-
-            return ((diagonal_hist_artist_tuple, midline_artist), (xlims, ylims))
-
-
-        # Set aspect of the main Axes.
-        # ax.set_aspect(1.)
 
         if enable_subplot_mosaic_style:
             # extract the already created dict axes:
@@ -2441,9 +2712,10 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
                 ax_histdiagonal.yaxis.set_tick_params(labelleft=False)
                 ax_histdiagonal.xaxis.set_ticks_position('none')  # Hide x-axis ticks
                 ax_histdiagonal.yaxis.set_ticks_position('none')  # Hide x-axis ticks
-                # Set the x and y axes to standard limits for easy visual comparison across sessions
-                ax_histdiagonal.set_xlim([-np.sqrt(2), np.sqrt(2)])
-                # ax_histdiagonal.set_ylim([-1.1, 1.1])
+                if (not enable_inset_histdiagonal_ax):
+                    # Set the x and y axes to standard limits for easy visual comparison across sessions
+                    ax_histdiagonal.set_xlim([-np.sqrt(2), np.sqrt(2)])
+                    # ax_histdiagonal.set_ylim([-1.1, 1.1])
                 
 
         else:
@@ -2464,17 +2736,38 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
         x = x_frs_index.values
         y = y_frs_index.values
 
-        # now determine nice limits by hand:
+        # # now determine nice limits by hand:
         binwidth = 0.075
-        xymax = max(np.max(np.abs(x)), np.max(np.abs(y)))
-        lim = (int(xymax/binwidth) + 1)*binwidth
+        # xymax = max(np.max(np.abs(x)), np.max(np.abs(y)))
+        # lim = (int(xymax/binwidth) + 1)*binwidth
+        # bins = np.arange(-lim, lim + binwidth, binwidth)
 
-        bins = np.arange(-lim, lim + binwidth, binwidth)
-        ax_histx.hist(x, bins=bins, color='black')
-        ax_histy.hist(y, bins=bins, orientation='horizontal', color='black')
+        n_bins: int = 27 # Use n_bins=27 if you want ~0.074 width
+        # bins = np.linspace(-1.0, 1.0, (n_bins + 1)) ## AI says: np.linspace(-active_limit_magnitude, active_limit_magnitude, (n_bins + 1))
+        bins = np.linspace(-active_limit_magnitude, active_limit_magnitude, (n_bins + 1))
+
+        ax_histx.hist(x, bins=bins, range=(-active_limit_magnitude, active_limit_magnitude), color='black')
+        ax.set_xlim(-active_limit_magnitude, active_limit_magnitude)
+
+        ax_histy.hist(y, bins=bins, range=(-active_limit_magnitude, active_limit_magnitude), orientation='horizontal', color='black')
+        ax.set_ylim(-active_limit_magnitude, active_limit_magnitude)
+
+        # ax_histx.hist(x, bins=bins, color='black')
+        # ax_histy.hist(y, bins=bins, orientation='horizontal', color='black')
 
         if enable_diagonal_histogram:
             (diagonal_hist_artist_tuple, midline_artist), (xlims, ylims) = _subfn_build_diagonal_histogram(x_frs_index=x_frs_index.values, y_frs_index=y_frs_index.values, ax_histdiagonal=ax_histdiagonal, binwidth=binwidth)
+
+            print(f'diagonal histogram xlims: {xlims}, ylims: {ylims}')
+
+            if enable_inset_histdiagonal_ax:
+                # Read the plotted data bounds, not the floating frame's view limits.
+                peak = ylims[-1] # hist_ax.dataLim.ymax
+                if not np.isfinite(peak) or peak <= 0:
+                    peak = 1.0
+
+                fn_diagonal_update_ylim((0.0, (1.10 * peak)))  # 10% headroom
+
 
         # Set the tick marks and labels as desired
         ax_histx.set_yticks([])
@@ -2498,9 +2791,46 @@ def _plot_long_short_firing_rate_indicies(x_frs_index, y_frs_index, active_conte
 
     ax.set_yticks([-1, 0, 1])
     ax.set_xticks([-1, 0, 1])
-    ax.set_xticklabels(["-1.0", "0.0", "+1.0"])  # No x-axis tick labels
-    ax.set_yticklabels(["-1.0", "0.0", "+1.0"])  # No y-axis tick labels
+    if include_tick_labels:
+        ax.set_xticklabels(["-1.0", "0.0", "+1.0"])  # No x-axis tick labels
+        ax.set_yticklabels(["-1.0", "0.0", "+1.0"])  # No y-axis tick labels
+    else:
+        ax.set_xticklabels([])
+        ax.set_yticklabels([])
+        ax.tick_params(labelbottom=False, labelleft=False)
 
+    if enable_histograms and enable_subplot_mosaic_style:
+        def _subfn_align_marginal_histogram_axes(ax_scatter, ax_histx, ax_histy):
+            """Snap histx/histy to the scatter box. `set_aspect(1.)` shrinks scatter inside its mosaic cell, but the histogram cells keep the original (non-square) span."""
+            scatter_pos = ax_scatter.get_position()
+            histx_pos = ax_histx.get_position()
+            histy_pos = ax_histy.get_position()
+            ax_histx.set_in_layout(False)
+            ax_histy.set_in_layout(False)
+            ax_histx.set_position([scatter_pos.x0, scatter_pos.y0 + scatter_pos.height, scatter_pos.width, histx_pos.height])
+            ax_histy.set_position([scatter_pos.x0 + scatter_pos.width, scatter_pos.y0, histy_pos.width, scatter_pos.height])
+
+        fig.canvas.draw()
+        ax.apply_aspect()
+        _subfn_ensure_figure_pad_for_markers(fig, ax, scatter_plot)
+        _subfn_align_marginal_histogram_axes(ax, ax_histx, ax_histy)
+        if enable_inset_histdiagonal_ax and enable_diagonal_histogram:
+            fn_diagonal_align()
+    else:
+        _subfn_ensure_figure_pad_for_markers(fig, ax, scatter_plot)
+
+    # Scatter must draw above the marginal/diagonal axes (separate Axes, so collection zorder is not enough) and must not be clipped in SVG.
+    scatter_plot.set_clip_on(False)
+    scatter_plot.set_clip_path(None)
+    ax.set_zorder(10)
+    ax.patch.set_facecolor('none')
+    if enable_histograms:
+        ax_histx.set_zorder(1)
+        ax_histy.set_zorder(1)
+        ax_histx.patch.set_alpha(0)
+        ax_histy.patch.set_alpha(0)
+    if enable_subplot_mosaic_style and enable_inset_histdiagonal_ax and enable_diagonal_histogram:
+        diagonal_frame.set_zorder(2)
 
     return fig, ax, scatter_plot
 
@@ -3053,21 +3383,27 @@ class RateRemappingPaginatedFigureController(PaginatedFigureController):
 # ==================================================================================================================== #
 
 @function_attributes(short_name=None, tags=['private','firing_rate'], input_requires=[], output_provides=[], uses=[], used_by=['_plot_session_long_short_track_firing_rate_figures'], creation_date='2023-05-25 00:01', related_items=[])
-def _plot_single_track_firing_rate_compare(laps_frs_dict, replays_frs_dict, active_context, xlabel_str: str = 'Laps Firing Rate (Hz)',  ylabel_str: str = 'PBE Firing Rate (Hz)', neurons_colors=None, is_centered=False, enable_tiny_point_labels=False, defer_render=False, prepare_for_publication: bool = False, include_linear_regression_line:bool=True, **scatter_params):
+def _plot_single_track_firing_rate_compare(laps_frs_dict, replays_frs_dict, active_context, xlabel_str: str = 'Laps Firing Rate (Hz)',  ylabel_str: str = 'PBE Firing Rate (Hz)', neurons_colors=None, is_centered=False, enable_tiny_point_labels=False, defer_render=False, prepare_for_publication: bool = False, include_linear_regression_line:bool=True, enable_histograms: bool = False,
+                                          omit_outside_axes_elements: bool = False, include_title: Optional[bool] = None, include_axis_labels: Optional[bool] = None, include_tick_labels: Optional[bool] = None, include_r_value_label: Optional[bool] = None, **scatter_params):
         """ 2023-05-25 - Plot long_replay|long_laps firing rate index 
         Each datapoint is a neuron.
 
         is_centered: bool - if True, the spines are centered at (0, 0)
+        enable_histograms: if True, add top/right black marginals (no diagonal). Default False.
+        omit_outside_axes_elements: if True, skip titles/footers/axis labels so the saved figure is the axes box plus any marginal histograms.
 
         Copied from same file as `_display_short_long_firing_rate_index_comparison()`
         
         """
-        from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import pho_stats_linear_regression, LinearRegressionOutput        
-    
-        prepare_for_publication: bool = scatter_params.pop('prepare_for_publication', True)
-            
+        from pyphoplacecellanalysis.SpecificResults.PhoDiba2023Paper import pho_stats_linear_regression, LinearRegressionOutput, PhoPublicationFigureHelper
+
+        prepare_for_publication = scatter_params.pop('prepare_for_publication', prepare_for_publication)
+        enable_histograms = scatter_params.pop('enable_histograms', enable_histograms)
+        omit_outside_axes_elements, include_title, include_axis_labels, include_tick_labels, include_r_value_label = _subfn_resolve_outside_axes_element_flags(scatter_params, omit_outside_axes_elements=omit_outside_axes_elements, include_title=include_title, include_axis_labels=include_axis_labels, include_tick_labels=include_tick_labels, include_r_value_label=include_r_value_label)
+        artboard3_style = PhoPublicationFigureHelper.artboard3_fig3_style
+
         if prepare_for_publication:
-            x_y_axes_label_kwargs = dict(fontsize=7)
+            x_y_axes_label_kwargs = dict(fontsize=artboard3_style['sizes']['axis_label'])
             if 's' not in scatter_params:
                 scatter_params['s'] = 18 ## override it
         else:
@@ -3092,8 +3428,10 @@ def _plot_single_track_firing_rate_compare(laps_frs_dict, replays_frs_dict, acti
             # point_colors = 'black'
         
         point_hover_labels = [f'{i}' for i in list(laps_frs_dict.keys())] # point_hover_labels will be added as tooltip annotations to the datapoints. Don't do anything I don't think. , enable_hover_labels=False
-        fig_kwargs = dict(figsize=(1.68535, 1.4375), num=f'track_replay|track_laps frs_{active_context.get_description(separator="/")}', clear=True) | pop_dict_subset(scatter_params, ['figsize', 'num', 'clear', 'bbox_inches', 'pad_inches'])
+        fig_kwargs = dict(figsize=(1.68535, 1.4375), num=f'track_replay|track_laps frs_{active_context.get_description(separator="/")}', clear=True) | pop_dict_subset(scatter_params, ['figsize', 'num', 'clear', 'dpi'])
+        pop_dict_subset(scatter_params, ['bbox_inches', 'pad_inches']) # savefig-only; do not pass to plt.subplots
         print(f'fig_kwargs: {fig_kwargs}')
+        # Always create a single axes first; append marginals after setup_margins so FormattedFigureText.subplots_adjust does not collapse a mosaic.
         fig, ax = plt.subplots(**fig_kwargs)
         
         # TODO 2023-05-25 - build the display context:
@@ -3105,46 +3443,52 @@ def _plot_single_track_firing_rate_compare(laps_frs_dict, replays_frs_dict, acti
             xlabel_kwargs = dict(loc='left')
             ylabel_kwargs = dict(loc='bottom')
 
-        scatter_plot = ax.scatter(laps_frs_dict.values(), replays_frs_dict.values(), c=point_colors, **scatter_params) # , s=10, alpha=0.5
-        ax.set_xlabel(xlabel_str, **x_y_axes_label_kwargs, **xlabel_kwargs)
-        ax.set_ylabel(ylabel_str, **x_y_axes_label_kwargs, **ylabel_kwargs)
+        x_values = np.asarray(list(laps_frs_dict.values()), dtype=float)
+        y_values = np.asarray(list(replays_frs_dict.values()), dtype=float)
+        scatter_plot = ax.scatter(x_values, y_values, c=point_colors, **scatter_params) # , s=10, alpha=0.5
+        if include_axis_labels:
+            ax.set_xlabel(xlabel_str, **x_y_axes_label_kwargs, **xlabel_kwargs)
+            ax.set_ylabel(ylabel_str, **x_y_axes_label_kwargs, **ylabel_kwargs)
+        else:
+            ax.set_xlabel('')
+            ax.set_ylabel('')
 
         # Non-flexitext title:
         # plt.title('Computed track_replay|track_laps firing rate')
         # plt.suptitle(f'{active_display_context.get_description(separator="/")}')
 
-        # `flexitext` version:
-        # `flexitext` version:
-        if prepare_for_publication:
-            ## Default for publication:
-            text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150)
-            # text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150) ## Note the margins provide the empty room to position the flexitext headers, and without adding them the fancy text would not fit.
-        else:
-            ## Default for non-publication:
-            text_formatter = FormattedFigureText()
-            
         plt.title('')
         plt.suptitle('')
-        text_formatter.setup_margins(fig)
+        if include_title:
+            # `flexitext` version:
+            if prepare_for_publication:
+                ## Default for publication:
+                text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150)
+                # text_formatter = FormattedFigureText.init_from_margins(top_margin=0.9, left_margin=0.15, right_margin=0.95, bottom_margin=0.150) ## Note the margins provide the empty room to position the flexitext headers, and without adding them the fancy text would not fit.
+            else:
+                ## Default for non-publication:
+                text_formatter = FormattedFigureText()
 
-        ## Need to extract the track name ('maze1') for the title in this plot. 
-        track_name = active_context.get_description(subset_includelist=['filter_name'], separator=' | ') # 'maze1'
-        # TODO: do we want to convert this into "long" or "short"?
-        
-        
-        if not prepare_for_publication:
-            flexitext(text_formatter.left_margin, text_formatter.top_margin, f'<size:22><weight:bold>{track_name}</> laps|PBEs <weight:bold>rate</></>', va="bottom", xycoords="figure fraction")
-            ## Only include the footer label when not for publication
-            footer_text_obj = flexitext((text_formatter.left_margin*0.1), (text_formatter.bottom_margin*0.25), text_formatter._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
-        else:  
-            ## Publication Mode
-            ## Smaller fonts for publication -- Originally 18, now 9
-            flexitext(text_formatter.left_margin, text_formatter.top_margin, f'<size:8><weight:bold>{track_name}</> laps|PBEs <weight:bold>rate</></>', va="bottom", xycoords="figure fraction")
+            text_formatter.setup_margins(fig)
+
+            ## Need to extract the track name ('maze1') for the title in this plot. 
+            track_name = active_context.get_description(subset_includelist=['filter_name'], separator=' | ') # 'maze1'
+            # TODO: do we want to convert this into "long" or "short"?
+
+            if not prepare_for_publication:
+                flexitext(text_formatter.left_margin, text_formatter.top_margin, f'<size:22><weight:bold>{track_name}</> laps|PBEs <weight:bold>rate</></>', va="bottom", xycoords="figure fraction")
+                ## Only include the footer label when not for publication
+                footer_text_obj = flexitext((text_formatter.left_margin*0.1), (text_formatter.bottom_margin*0.25), text_formatter._build_footer_string(active_context=active_context), va="top", xycoords="figure fraction")
+            else:
+                ## Publication Mode — Artboard 3.pdf title; NBSP between flexitext runs (SVG export; same as Fig 2)
+                flexitext(text_formatter.left_margin, text_formatter.top_margin, PhoPublicationFigureHelper.build_figure3_track_laps_pbes_title_flexitext(track_name), va="bottom", xycoords="figure fraction")
+        elif omit_outside_axes_elements:
+            fig.subplots_adjust(top=1.0, left=0.0, right=1.0, bottom=0.0)
 
         # add static tiny labels for the neuron_id beside each data point
         if enable_tiny_point_labels:
             text_kwargs = dict(textcoords="offset points", xytext=(0,0)) # (2,2)
-            texts = [ax.annotate(label, (x, y), ha='left', va='bottom', fontsize=8, **text_kwargs) for i, (x, y, label) in enumerate(zip(laps_frs_dict.values(), replays_frs_dict.values(), point_hover_labels))]
+            texts = [ax.annotate(label, (x, y), ha='left', va='bottom', fontsize=8, **text_kwargs) for i, (x, y, label) in enumerate(zip(x_values, y_values, point_hover_labels))]
         else:
             texts = []
                     
@@ -3156,11 +3500,51 @@ def _plot_single_track_firing_rate_compare(laps_frs_dict, replays_frs_dict, acti
             # Hide the right and top spines (box components)
             ax.spines[['right', 'top']].set_visible(False)
 
+        if prepare_for_publication:
+            axes_style = artboard3_style['axes']
+            ax.tick_params(labelsize=artboard3_style['sizes']['tick_label'], width=axes_style['tick_width'], length=axes_style['tick_length'])
+            for spine_name in ('left', 'bottom'):
+                ax.spines[spine_name].set_linewidth(axes_style['linewidth'])
+            ## END for spine_name in ('left', 'bottom')...
 
         if include_linear_regression_line:
             # Fit linear regression using numpy.polyfit
             _lin_reg = pho_stats_linear_regression(list(laps_frs_dict.values()), list(replays_frs_dict.values()))
-            _out_regression_line_artist = _lin_reg.plot(ax=ax)
+            if prepare_for_publication:
+                r_fit_color = artboard3_style['colors']['r_fit']
+                r_fontsize = artboard3_style['sizes']['r_value']
+                _out_regression_line_artist = _lin_reg.plot(ax=ax, color=r_fit_color, alpha=1.0, lw=0.5, r_text_kwargs=dict(color=r_fit_color, alpha=1.0, fontsize=r_fontsize), include_r_value_label=include_r_value_label)
+            else:
+                _out_regression_line_artist = _lin_reg.plot(ax=ax, include_r_value_label=include_r_value_label)
+
+        if not include_tick_labels:
+            ax.tick_params(labelbottom=False, labelleft=False)
+
+        if enable_histograms:
+            from mpl_toolkits.axes_grid1 import make_axes_locatable
+
+            divider = make_axes_locatable(ax)
+            ax_histx = divider.append_axes("top", size="18%", pad=0.02, sharex=ax)
+            ax_histy = divider.append_axes("right", size="18%", pad=0.02, sharey=ax)
+
+            xymax = float(np.nanmax([np.nanmax(np.abs(x_values)), np.nanmax(np.abs(y_values)), 0.0]))
+            binwidth = max(xymax / 20.0, 1e-6)
+            lim = (int(xymax / binwidth) + 1) * binwidth
+            bins = np.arange(0.0, lim + binwidth, binwidth)
+            ax_histx.hist(x_values, bins=bins, color='black')
+            ax_histy.hist(y_values, bins=bins, orientation='horizontal', color='black')
+
+            # Hide hist chrome only — do not call set_*ticklabels([]) on shared axes (clears scatter ticks).
+            ax_histx.tick_params(axis='x', labelbottom=False, length=0)
+            ax_histx.tick_params(axis='y', left=False, labelleft=False, length=0)
+            ax_histy.tick_params(axis='y', labelleft=False, length=0)
+            ax_histy.tick_params(axis='x', bottom=False, labelbottom=False, length=0)
+            ax_histx.spines[['left', 'bottom', 'right', 'top']].set_visible(False)
+            ax_histy.spines[['left', 'bottom', 'right', 'top']].set_visible(False)
+
+            # Keep scatter data bounds on the non-negative Hz range (shared with marginals).
+            ax.set_xlim(0.0, lim)
+            ax.set_ylim(0.0, lim)
 
         if not defer_render:
             fig.show()
