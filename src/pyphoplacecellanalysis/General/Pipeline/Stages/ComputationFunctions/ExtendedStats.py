@@ -11,6 +11,7 @@ from pyphocorehelpers.DataStructure.dynamic_parameters import DynamicParameters
 from pyphocorehelpers.mixins.member_enumerating import AllFunctionEnumeratingMixin
 from pyphocorehelpers.function_helpers import function_attributes
 
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations import _session_skips_1d_placefields
 from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.ComputationFunctionRegistryHolder import ComputationFunctionRegistryHolder
 from pyphoplacecellanalysis.General.Model.ComputationResults import ComputationResult
 from neuropy.core.position import build_position_df_resampled_to_time_windows
@@ -136,6 +137,12 @@ class ExtendedStatsComputations(AllFunctionEnumeratingMixin, metaclass=Computati
         # ==================================================================================================================== #
         # _perform_time_dependent_pf_sequential_surprise_computation - using time binning from computation_result.computed_data['firing_rate_trends']
         active_pf_1D_dt = computation_result.computed_data['pf1D_dt']
+        if _session_skips_1d_placefields(computation_result.sess):
+            print('INFO: skipping pf_dt_sequential_surprise: this session has no 1D placefields.')
+            if 'extended_stats' not in computation_result.computed_data:
+                computation_result.computed_data['extended_stats'] = DynamicParameters()
+            computation_result.computed_data['extended_stats']['pf_dt_sequential_surprise'] = None
+            return computation_result
         
         ## Get the time-binning from `firing_rate_trends`:
         active_firing_rate_trends = computation_result.computed_data['firing_rate_trends']

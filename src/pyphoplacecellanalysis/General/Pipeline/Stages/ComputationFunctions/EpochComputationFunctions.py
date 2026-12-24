@@ -1945,6 +1945,11 @@ class EpochComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computati
         global_epoch_name = owning_pipeline_reference.find_Global_epoch_name()
         is_kdiba_session: bool = owning_pipeline_reference.is_kdiba_session()
         
+        from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations import _session_skips_1d_placefields
+        if compute_1D and _session_skips_1d_placefields(owning_pipeline_reference.sess):
+            print(f'INFO: this session has no 1D placefields, so computing non-PBE epochs in 2D instead (requested compute_1D: {compute_1D}, compute_2D: {compute_2D}).')
+            compute_1D, compute_2D = False, True
+
         try:
             available_MB: int = MemoryManagement.get_available_system_memory_MB() # Get available memory in MegaBytes
             available_GB: int = available_MB / 1024  # Gigabytes

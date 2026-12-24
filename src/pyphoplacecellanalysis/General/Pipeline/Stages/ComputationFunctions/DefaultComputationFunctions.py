@@ -62,6 +62,8 @@ from pyphoplacecellanalysis.Analysis.Decoder.decoder_result import LeaveOneOutDe
 
 """-------------- Specific Computation Functions to be registered --------------"""
 
+from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.PlacefieldComputations import _session_skips_1d_placefields
+
 def _session_uses_3d_placefields_only(sess) -> bool:
     """True only for formats that explicitly opt into 3D-only placefields (e.g. dandi_nwb_001754)."""
     from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
@@ -122,7 +124,9 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
             return computation_result
             
         ## filtered_spikes_df version:
-        if (computation_result.computed_data['pf1D'].ratemap.n_neurons > 0):
+        if _session_skips_1d_placefields(computation_result.sess):
+            computation_result.computed_data['pf1D_Decoder'] = None
+        elif (computation_result.computed_data['pf1D'].ratemap.n_neurons > 0):
             computation_result.computed_data['pf1D_Decoder'] = BayesianPlacemapPositionDecoder(time_bin_size=placefield_computation_config.time_bin_size, pf=computation_result.computed_data['pf1D'], spikes_df=computation_result.computed_data['pf1D'].filtered_spikes_df.copy(), debug_print=False)
             assert (len(computation_result.computed_data['pf1D_Decoder'].is_non_firing_time_bin) == computation_result.computed_data['pf1D_Decoder'].num_time_windows), f"len(self.is_non_firing_time_bin): {len(computation_result.computed_data['pf1D_Decoder'].is_non_firing_time_bin)}, self.num_time_windows: {computation_result.computed_data['pf1D_Decoder'].num_time_windows}"
             computation_result.computed_data['pf1D_Decoder'].compute_all() # this is what breaks it
@@ -223,7 +227,10 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
             return decoder, pf
         ## END def _build_decoder_for_pf(...
 
-        pf1D_decoder, resolved_pf1D = _build_decoder_for_pf(computation_result.computed_data.get('pf1D', None), ndim=1)
+        if _session_skips_1d_placefields(sess):
+            pf1D_decoder, resolved_pf1D = None, None
+        else:
+            pf1D_decoder, resolved_pf1D = _build_decoder_for_pf(computation_result.computed_data.get('pf1D', None), ndim=1)
         if computation_result.computed_data.get('pf1D', None) is None and resolved_pf1D is not None:
             computation_result.computed_data['pf1D'] = resolved_pf1D
         computation_result.computed_data['pf1D_ClusterlessDecoder'] = pf1D_decoder
@@ -301,7 +308,10 @@ class DefaultComputationFunctions(AllFunctionEnumeratingMixin, metaclass=Computa
             return decoder, pf
         ## END def _build_spyglass_decoder_for_pf(...)
 
-        pf1D_decoder, resolved_pf1D = _build_spyglass_decoder_for_pf(computation_result.computed_data.get('pf1D', None), ndim=1)
+        if _session_skips_1d_placefields(sess):
+            pf1D_decoder, resolved_pf1D = None, None
+        else:
+            pf1D_decoder, resolved_pf1D = _build_spyglass_decoder_for_pf(computation_result.computed_data.get('pf1D', None), ndim=1)
         if computation_result.computed_data.get('pf1D', None) is None and resolved_pf1D is not None:
             computation_result.computed_data['pf1D'] = resolved_pf1D
         computation_result.computed_data['pf1D_SpyglassClusterlessDecoder'] = pf1D_decoder

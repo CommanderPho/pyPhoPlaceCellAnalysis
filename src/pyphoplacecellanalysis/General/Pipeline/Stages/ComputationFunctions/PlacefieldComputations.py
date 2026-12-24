@@ -13,6 +13,14 @@ from pyphoplacecellanalysis.General.Pipeline.Stages.ComputationFunctions.Computa
 from pyphoplacecellanalysis.General.Model.ComputationResults import ComputationResult
 
 
+def _session_skips_1d_placefields(sess) -> bool:
+    """True only for formats that define `skips_1d_placefields` (currently Bapun) and return True for this session. Always False for KDIBA."""
+    from neuropy.core.session.Formats.BaseDataSessionFormats import DataSessionFormatRegistryHolder
+    format_cls = DataSessionFormatRegistryHolder.get_registry_data_session_type_class_name_dict().get(getattr(getattr(sess, 'config', None), 'format_name', None))
+    skips_1d_fn = getattr(format_cls, 'skips_1d_placefields', None)
+    return bool(skips_1d_fn(sess)) if (skips_1d_fn is not None) else False
+
+
 class PlacefieldComputations(AllFunctionEnumeratingMixin, metaclass=ComputationFunctionRegistryHolder):
     _computationPrecidence = 0 # must be done first.
     _is_global = False
@@ -42,7 +50,7 @@ class PlacefieldComputations(AllFunctionEnumeratingMixin, metaclass=ComputationF
                 prev_output_result.computed_data['pf1D'] = None
                 prev_output_result.computed_data['pf2D'] = None
             else:
-                prev_output_result.computed_data['pf1D'], prev_output_result.computed_data['pf2D'] = perform_compute_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True)
+                prev_output_result.computed_data['pf1D'], prev_output_result.computed_data['pf2D'] = perform_compute_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True, skip_1d=_session_skips_1d_placefields(active_session))
             return prev_output_result
         
         """ 
@@ -88,7 +96,7 @@ class PlacefieldComputations(AllFunctionEnumeratingMixin, metaclass=ComputationF
                 prev_output_result.computed_data['pf1D_dt'] = None
                 prev_output_result.computed_data['pf2D_dt'] = None
                 return prev_output_result
-            prev_output_result.computed_data['pf1D_dt'], prev_output_result.computed_data['pf2D_dt'] = perform_compute_time_dependent_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True)
+            prev_output_result.computed_data['pf1D_dt'], prev_output_result.computed_data['pf2D_dt'] = perform_compute_time_dependent_placefields(active_session_spikes_df=active_session.spikes_df, active_pos=active_session.position, computation_config=pf_computation_config, active_epoch_placefields1D=None, active_epoch_placefields2D=None, included_epochs=pf_computation_config.computation_epochs, should_force_recompute_placefields=True, skip_1d=_session_skips_1d_placefields(active_session))
             return prev_output_result
         """ 
         Access via:
