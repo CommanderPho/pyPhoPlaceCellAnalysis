@@ -24,6 +24,7 @@ from pyphocorehelpers.indexing_helpers import partition, list_of_dicts_to_dict_o
 
 from pyphocorehelpers.programming_helpers import metadata_attributes
 from pyphocorehelpers.function_helpers import function_attributes
+from pyphocorehelpers.print_helpers import print_loud_warning
 # from pyphoplacecellanalysis.PhoPositionalData.analysis.interactive_placeCell_config import print_subsession_neuron_differences
 
 ## Laps Stuff:
@@ -9014,13 +9015,13 @@ class FigureS8:
                     for _panel_id, _pred_key in overlay_filter_panels:
                         if (_pred_key is not None) and (_pred_key not in additional_filter_predicates):
                             if str(_pred_key) in cls.OPTIONAL_OVERLAY_FILTER_PREDICATES:
-                                print(f'WARN: FigureS8 skipping overlay panel {_panel_id!r} — optional predicate {_pred_key!r} not in additional_filter_predicates')
+                                print_loud_warning(f'WARN: FigureS8 skipping overlay panel {_panel_id!r} — optional predicate {_pred_key!r} not in additional_filter_predicates')
                                 continue
                             raise KeyError(f'overlay_filter_panels predicate {_pred_key!r} not in additional_filter_predicates keys: {list(additional_filter_predicates.keys())}')
                         panel_specs.append((_panel_id, _pred_key))
                     ## END for _panel_id, _pred_key in overlay_filter_panels...
                     if len(panel_specs) < 1:
-                        print(f'WARN: FigureS8 no remaining overlay panels for {epoch_kind} after optional-predicate skips; skipping this epoch kind.')
+                        print_loud_warning(f'WARN: FigureS8 no remaining overlay panels for {epoch_kind} after optional-predicate skips; skipping this epoch kind.')
                         continue
                 elif enable_heuristic_filtered_outputs and epoch_kind.startswith('PBEs'):
                     panel_specs = [(None, 'is_heuristic_passing')]
@@ -9755,7 +9756,7 @@ class FigureS8:
                                 if candidate in results_dict:
                                     results_key = candidate
                             if results_key is None:
-                                print(f'WARN: FigureS8 summary skipping overlay predicate {pred_key!r} — no stats sibling under {pbes_key!r}')
+                                print_loud_warning(f'WARN: FigureS8 summary skipping overlay predicate {pred_key!r} — no stats sibling under {pbes_key!r}')
                                 continue
                             series_out.append(dict(
                                 results_key=results_key,
@@ -10341,7 +10342,7 @@ class FigureS8:
                             return
                         overlay_pred_keys = [str(pred_key) for _panel_id, pred_key in (fig_overlay_filter_panels or []) if pred_key is not None]
                         if overlay_pred_keys:
-                            print(f'WARN: diff_of_diff summary for "{fig_name}" plots the base Laps+PBEs population; skipping overlay series {overlay_pred_keys}')
+                            print_loud_warning(f'WARN: diff_of_diff summary for "{fig_name}" plots the base Laps+PBEs population; skipping overlay series {overlay_pred_keys}')
                         analysis_kwargs: Dict[str, Any] = dict(fig_diff_of_diff_kwargs)
                         out_dict: Dict[str, Any] = {}
                         results_by_group: Dict[str, Any] = {}

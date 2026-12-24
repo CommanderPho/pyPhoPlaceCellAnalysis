@@ -47,6 +47,7 @@ from pyphocorehelpers.Filesystem.path_helpers import  convert_filelist_to_new_pa
 from pyphocorehelpers.programming_helpers import metadata_attributes
 from pyphocorehelpers.function_helpers import function_attributes
 from pyphocorehelpers.assertion_helpers import Assert
+from pyphocorehelpers.print_helpers import print_loud_warning
 
 # NeuroPy (Diba Lab Python Repo) Loading
 ## For computation parameters:
@@ -5895,7 +5896,7 @@ class AcrossSessionHelpers:
         empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
         if len(csv_paths) < 1:
             if debug_print:
-                print(f'load_PBE_epochs_from_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
+                print_loud_warning(f'load_PBE_epochs_from_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
             return empty_intervals, empty_files
 
         parsed_rows: List[Dict[str, Any]] = []
@@ -5910,7 +5911,7 @@ class AcrossSessionHelpers:
 
         if len(parsed_rows) < 1:
             if debug_print:
-                print('load_PBE_epochs_from_subsequences_csvs: no parsable subsequence CSVs after filters.')
+                print_loud_warning(f'load_PBE_epochs_from_subsequences_csvs: no parsable subsequence CSVs after filters. n_csv={len(csv_paths)}, cuttoff_date={cuttoff_date}')
             return empty_intervals, empty_files
 
         all_files_df: pd.DataFrame = pd.DataFrame(parsed_rows)
@@ -6018,7 +6019,7 @@ class AcrossSessionHelpers:
         empty_files = pd.DataFrame(columns=['export_datetime', 'session', 'custom_replay_name', 'file_type', 'decoding_time_bin_size_str', 'path'])
         if len(csv_paths) < 1:
             if debug_print:
-                print(f'load_spatial_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
+                print_loud_warning(f'load_spatial_subsequences_csvs: no matching CSVs under {collected_outputs_directory}')
             return empty_intervals, empty_files
 
         parsed_rows: List[Dict[str, Any]] = []
@@ -6033,7 +6034,7 @@ class AcrossSessionHelpers:
 
         if len(parsed_rows) < 1:
             if debug_print:
-                print('load_spatial_subsequences_csvs: no parsable spatial subsequence CSVs after filters.')
+                print_loud_warning(f'load_spatial_subsequences_csvs: no parsable spatial subsequence CSVs after filters. n_csv={len(csv_paths)}, cuttoff_date={cuttoff_date}, algorithm={algorithm}')
             return empty_intervals, empty_files
 
         all_files_df: pd.DataFrame = pd.DataFrame(parsed_rows)
@@ -6220,7 +6221,7 @@ class AcrossSessionHelpers:
         out_df[mask_column_name] = False
         if (intervals_df is None) or (len(intervals_df) < 1) or (len(out_df) < 1) or ('session_name' not in out_df.columns):
             if debug_print:
-                print(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: no intervals or empty time-bin df; {mask_column_name}=False.')
+                print_loud_warning(f'apply_interval_overlap_mask_onto_ripple_time_bin_df: no intervals or empty time-bin df; {mask_column_name}=False.')
             return out_df
 
         iv_df: pd.DataFrame = deepcopy(intervals_df)
@@ -6303,7 +6304,11 @@ class AcrossSessionHelpers:
         out_df = cls.apply_interval_overlap_mask_onto_ripple_time_bin_df(all_sessions_ripple_time_bin_df=all_sessions_ripple_time_bin_df, intervals_df=intervals_df, mask_column_name=mask_column_name, preferred_tbin=preferred_tbin, debug_print=False)
         if debug_print:
             n_true = int(out_df[mask_column_name].astype(bool).sum()) if (mask_column_name in out_df.columns) else 0
-            print(f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: {n_true}/{len(out_df)} bins True for "{mask_column_name}" from {int(selected_files_df.shape[0])} session CSV(s).')
+            merge_msg: str = f'merge_subsequence_interval_mask_onto_ripple_time_bin_df: {n_true}/{len(out_df)} bins True for "{mask_column_name}" from {int(selected_files_df.shape[0])} session CSV(s).'
+            if (int(selected_files_df.shape[0]) < 1) or (n_true < 1):
+                print_loud_warning(merge_msg)
+            else:
+                print(merge_msg)
         return out_df, intervals_df
 
 
