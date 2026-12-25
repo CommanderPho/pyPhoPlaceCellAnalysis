@@ -4070,6 +4070,16 @@ class DirectionalDecodersContinuouslyDecodedResult(ComputedResult):
     
 
     @property
+    def has_spikes_for_all_pseudo2D_cells(self) -> bool:
+        """False if any of the pseudo2D decoder's cells have no spikes in `self.spikes_df`, meaning the cached results were decoded as if those cells never fired (KDIBA results saved before 2026-12-24)."""
+        if (self.pseudo2D_decoder is None) or (self.pseudo2D_decoder.neuron_IDs is None):
+            return True ## no cells to check (e.g. a clusterless decoder)
+        if self.spikes_df is None:
+            return False
+        return bool(np.all(np.isin(self.pseudo2D_decoder.neuron_IDs, self.spikes_df['aclu'].unique())))
+
+
+    @property
     def most_recent_continuous_decoding_cache_key(self) -> Optional[DecodingContinuousCacheKey]:
         if (self.continuously_decoded_result_cache_dict is None) or (len(self.continuously_decoded_result_cache_dict) < 1):
             return None
@@ -7848,7 +7858,7 @@ class LapDecodingGroundTruth:
             print(f'WARNING: use_single_time_bin_per_epoch=True so time bin sizes will be ignored.')
 
         # global_spikes_df: pd.DataFrame = deepcopy(owning_pipeline_reference.sess.spikes_df)
-        global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(owning_pipeline_reference)
+        global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=all_directional_pf1D_Decoder.neuron_IDs)
         
         ## Decode Laps:
         # global_any_laps_epochs_obj = deepcopy(owning_pipeline_reference.computation_results[global_epoch_name].computation_config.pf_params.computation_epochs) # global_epoch_name='maze_any' (? same as global_epoch_name?)
@@ -8058,7 +8068,7 @@ def _build_merged_score_metric_df(decoder_epochs_score_metric_df_dict: Dict[str,
 
 
 @function_attributes(short_name=None, tags=['spikes_df', 'global', 'global_spikes_df'], input_requires=[], output_provides=[], uses=[], used_by=['_decode_continuous_using_directional_decoders', 'compute_train_test_split_laps_decoders'], creation_date='2024-03-29 22:28', related_items=['decode_specific_epochs'])
-def get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz: Optional[float]=None, included_qclu_values: Optional[List]=None) -> pd.DataFrame:
+def get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz: Optional[float]=None, included_qclu_values: Optional[List]=None, included_neuron_ids: Optional[NDArray]=None) -> pd.DataFrame:
     """ Gets the global_spikes_df filtered to the correct cells, etc.
 
     In the form needed by `decode_specific_epochs(global_spikes_df, ...)`
@@ -8068,10 +8078,17 @@ def get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_
     
     spikes_df = get_proper_global_spikes_df(curr_active_pipeline)
 
+    included_neuron_ids: if provided, keeps the spikes of exactly these cells (the fr_Hz/qclu arguments are ignored). Has no effect for non-KDIBA sessions, whose spikes are never restricted here.
+        By default only the 1D templates' cells are kept, which are the cells shared between Long and Short. The pseudo2D decoder (`all_directional_pf1D_Decoder`) also contains cells with a placefield on only one track,
+        so it must be passed its own cells or they are decoded as if they never fired: `get_proper_global_spikes_df(curr_active_pipeline, included_neuron_ids=all_directional_pf1D_Decoder.neuron_IDs)`
+
     """
     # Get proper global_spikes_df:
     # long_epoch_name, short_epoch_name, global_epoch_name = owning_pipeline_reference.find_LongShortGlobal_epoch_names()
     global_epoch_name = owning_pipeline_reference.find_Global_epoch_name()
+    if (included_neuron_ids is not None) and owning_pipeline_reference.is_kdiba_session():
+        return deepcopy(owning_pipeline_reference.filtered_sessions[global_epoch_name].spikes_df).spikes.sliced_by_neuron_id(included_neuron_ids)
+
     is_kdiba_session: bool = owning_pipeline_reference.is_kdiba_session()
     
     rank_order_results = owning_pipeline_reference.global_computation_results.computed_data.get('RankOrder', None) # "RankOrderComputationsContainer"
@@ -9017,7 +9034,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
             global_any_laps_epochs_df = ensure_dataframe(global_any_laps_epochs_obj)    
             global_any_laps_epochs_df = global_any_laps_epochs_df.epochs.adding_maze_id_if_needed(t_start=t_start, t_delta=t_delta, t_end=t_end)
             global_any_laps_epochs_df = global_any_laps_epochs_df.laps_accessor.compute_lap_dir_from_net_displacement(global_session=deepcopy(global_session), replace_existing=True)
-            directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result = all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=deepcopy(get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)),
+            directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result = all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=all_directional_pf1D_Decoder.neuron_IDs),
                                                                                                                                                filter_epochs=deepcopy(global_any_laps_epochs_df), decoding_time_bin_size=laps_decoding_time_bin_size, debug_print=False)
         else:
             print(f'skipping lap recomputation because laps_decoding_time_bin_size == None')
@@ -9032,7 +9049,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
             if ripple_decoding_time_bin_size < min_possible_time_bin_size:
                 print(f'WARN: ripple_decoding_time_bin_size {ripple_decoding_time_bin_size} < min_possible_time_bin_size ({min_possible_time_bin_size}). This used to be enforced but continuing anyway.') 
             global_replays = global_replays.epochs.adding_maze_id_if_needed(t_start=t_start, t_delta=t_delta, t_end=t_end)
-            directional_merged_decoders_result.all_directional_ripple_filter_epochs_decoder_result = all_directional_pf1D_Decoder.decode_specific_epochs(deepcopy(get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)), filter_epochs=deepcopy(global_replays), decoding_time_bin_size=ripple_decoding_time_bin_size)
+            directional_merged_decoders_result.all_directional_ripple_filter_epochs_decoder_result = all_directional_pf1D_Decoder.decode_specific_epochs(get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=all_directional_pf1D_Decoder.neuron_IDs), filter_epochs=deepcopy(global_replays), decoding_time_bin_size=ripple_decoding_time_bin_size)
         else:
             print(f'skipping ripple recomputation because ripple_decoding_time_bin_size == None')
 
@@ -9114,6 +9131,10 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
             print(f'should_disable_cache == True so setting had_existing_DirectionalDecodersDecoded_result = False')
             had_existing_DirectionalDecodersDecoded_result = False
             directional_decoders_decode_result = None # set to None
+        elif had_existing_DirectionalDecodersDecoded_result and owning_pipeline_reference.is_kdiba_session() and (not directional_decoders_decode_result.has_spikes_for_all_pseudo2D_cells):
+            print(f'WARN: the existing DirectionalDecodersDecoded result was decoded without the spikes of some of its own cells (saved before the 2026-12-24 fix). Discarding it and recomputing.')
+            had_existing_DirectionalDecodersDecoded_result = False
+            directional_decoders_decode_result = None
 
         did_update_computations: bool = False
 
@@ -9190,6 +9211,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                 all_directional_pf1D_Decoder_value = directional_merged_decoders_result.all_directional_pf1D_Decoder
 
                 pseudo2D_decoder: BasePositionDecoder = all_directional_pf1D_Decoder_value
+                spikes_df = get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=pseudo2D_decoder.neuron_IDs) # the pseudo2D decoder's own cells, not only those shared between Long and Short
                 
                 ## Build Epoch object across whole sessions:
                 if time_bin_size is None:
@@ -9209,7 +9231,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                 # single_global_epoch: Epoch = Epoch(pd.DataFrame({'start': [t_start], 'stop': [t_end], 'label': [0]})) # Build an Epoch object containing a single epoch, corresponding to the global epoch for the entire session
                 # global_spikes_df, _, _ = RankOrderAnalyses.common_analysis_helper(curr_active_pipeline=owning_pipeline_reference, num_shuffles=0) # does not do shuffling
                 # spikes_df = deepcopy(global_spikes_df) #.spikes.sliced_by_neuron_id(track_templates.shared_aclus_only_neuron_IDs)
-                all_directional_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = {k:v.decode_specific_epochs(spikes_df=deepcopy(spikes_df), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=time_bin_size, slideby=slideby, debug_print=False) for k,v in all_directional_pf1D_Decoder_dict.items()}
+                all_directional_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = {k:v.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=v.neuron_IDs), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=time_bin_size, slideby=slideby, debug_print=False) for k,v in all_directional_pf1D_Decoder_dict.items()}
                 pseudo2D_decoder_continuously_decoded_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(spikes_df), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=time_bin_size, slideby=slideby, debug_print=False)
                 all_directional_continuously_decoded_dict['pseudo2D'] = pseudo2D_decoder_continuously_decoded_result
                 continuously_decoded_result_cache_dict = {decoding_continuous_cache_key(time_bin_size, slideby): all_directional_continuously_decoded_dict}
@@ -9268,7 +9290,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
             if needs_recompute:
                 print(f'\t\trecomputing for cache_key (W,H)={_cache_key}...')
                 ## Recompute here only:
-                all_directional_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = {k:v.decode_specific_epochs(spikes_df=deepcopy(spikes_df), filter_epochs=single_global_epoch, decoding_time_bin_size=time_bin_size, slideby=slideby, debug_print=False) for k,v in all_directional_pf1D_Decoder_dict.items()}
+                all_directional_continuously_decoded_dict: Dict[str, DecodedFilterEpochsResult] = {k:v.decode_specific_epochs(spikes_df=(get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=v.neuron_IDs) if is_kdiba_session else deepcopy(spikes_df)), filter_epochs=single_global_epoch, decoding_time_bin_size=time_bin_size, slideby=slideby, debug_print=False) for k,v in all_directional_pf1D_Decoder_dict.items()}
                 pseudo2D_decoder_continuously_decoded_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(spikes_df), filter_epochs=single_global_epoch, decoding_time_bin_size=time_bin_size, slideby=slideby, debug_print=False)
                 all_directional_continuously_decoded_dict['pseudo2D'] = pseudo2D_decoder_continuously_decoded_result
                 directional_decoders_decode_result.continuously_decoded_result_cache_dict[_cache_key] = all_directional_continuously_decoded_dict
@@ -9614,8 +9636,8 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
                 parent_epochs_df = parent_epochs_df.to_dataframe()
             parent_epochs_df = parent_epochs_df[['start', 'stop']].reset_index(drop=True)
             ripple_decoding_time_bin_size: float = float(directional_decoders_epochs_decode_result.ripple_decoding_time_bin_size)
-            global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values)
             pseudo2D_decoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
+            global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, included_neuron_ids=pseudo2D_decoder.neuron_IDs)
             parent_pseudo2d_result = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(parent_epochs_df), decoding_time_bin_size=ripple_decoding_time_bin_size, debug_print=False)
             print(f'spatial_subsequence_extraction: same_thresh_cm={same_thresh_cm}, n_ripples={int(len(parent_epochs_df))}', flush=True)
             spatial_subsequences_df = SpatialSubsequenceExtraction.extract_from_decoded_results(decoder_results=ripple_results, decoder_names=decoder_names, x_edges_by_decoder=x_edges_by_decoder, parent_epochs_df=parent_epochs_df, same_thresh_cm=float(same_thresh_cm), max_ignore_bins=2, max_jump_distance_cm=60.0, decoder_track_length_by_decoder=track_lengths)

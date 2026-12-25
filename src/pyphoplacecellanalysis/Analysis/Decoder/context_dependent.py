@@ -380,7 +380,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
 
 
     # @function_attributes(short_name=None, tags=['adding', 'pseudo2D'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-03-11 14:24', related_items=[])
-    def adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(self, directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, masked_bin_fill_mode = 'nan_filled', debug_print: bool=True, global_measured_position_df: Optional[pd.DataFrame]=None) -> "GenericDecoderDictDecodedEpochsDictResult":
+    def adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(self, directional_merged_decoders_result: DirectionalPseudo2DDecodersResult, masked_bin_fill_mode = 'nan_filled', debug_print: bool=True, global_measured_position_df: Optional[pd.DataFrame]=None, spikes_df: Optional[pd.DataFrame]=None) -> "GenericDecoderDictDecodedEpochsDictResult":
         """ Takes the previously computed results and produces versions with each time bin masked by a required number of spike counts/participation.
         Updates in-places, creating new entries, but also returns self
 
@@ -472,7 +472,8 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         a_base_identifier: IdentifyingContext = IdentifyingContext(trained_compute_epochs='laps', pfND_ndim=1, decoder_identifier=a_decoder_name, time_bin_size=epochs_decoding_time_bin_size)
         self.decoders[a_base_identifier] = deepcopy(all_directional_pf1D_Decoder) ## add 'pseudo2D' decoder
         
-        spikes_df: pd.DataFrame = deepcopy(list(self.spikes_df_dict.values())[0])
+        if spikes_df is None:
+            spikes_df: pd.DataFrame = deepcopy(list(self.spikes_df_dict.values())[0]) ## pass `spikes_df` with the pseudo2D decoder's own cells instead, so bins are masked by the cells that were decoded
 
 
         ## Updates `self.filter_epochs_specific_decoded_result`, `self.filter_epochs_to_decode_dict`
@@ -590,12 +591,14 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
     # ================================================================================================================================================================================ #
     
     # @function_attributes(short_name=None, tags=['adding', 'generating', 'masking'], input_requires=[], output_provides=[], uses=[], used_by=[], creation_date='2025-03-11 13:22', related_items=[])
-    def creating_new_spikes_per_t_bin_masked_variants(self, spikes_df: pd.DataFrame, a_target_context: Optional[IdentifyingContext]=None) -> "GenericDecoderDictDecodedEpochsDictResult":
+    def creating_new_spikes_per_t_bin_masked_variants(self, spikes_df: pd.DataFrame, a_target_context: Optional[IdentifyingContext]=None, mask_by_decoded_cells: bool=False) -> "GenericDecoderDictDecodedEpochsDictResult":
         """ Takes the previously computed results and produces versions with each time bin masked by a required number of spike counts/participation.
         Updates in-places, creating new entries, but also returns self
         
         spikes_df = deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
         a_new_fully_generic_result = a_new_fully_generic_result.creating_new_spikes_per_t_bin_masked_variants(spikes_df=spikes_df)
+
+        mask_by_decoded_cells: if True, each result is masked by the spike counts it was decoded from (its own decoder's cells) instead of by the cells in `spikes_df`.
         """
         _new_results_to_add = {} ## need a temporary entry so we aren't modifying the dict property `a_new_fully_generic_result.filter_epochs_specific_decoded_result` while we update it
         # 
@@ -613,7 +616,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
                 a_decoded_filter_epochs_result = flat_result_context_dict[a_context] ## this line shouldn't have to be in the try if `self.get_matching_contexts(...)` works right, but for now it is
                 a_modified_context = deepcopy(a_context)
                 a_spikes_df = deepcopy(spikes_df)
-                a_masked_decoded_filter_epochs_result, _mask_index_tuple = a_decoded_filter_epochs_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=a_spikes_df, masked_bin_fill_mode=masked_bin_fill_mode)
+                a_masked_decoded_filter_epochs_result, _mask_index_tuple = a_decoded_filter_epochs_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=(None if mask_by_decoded_cells else a_spikes_df), masked_bin_fill_mode=masked_bin_fill_mode)
                 # a_modified_context = a_modified_context.adding_context_if_missing(masked_time_bin_fill_type='last_valid')
                 a_modified_context = a_modified_context.overwriting_context(masked_time_bin_fill_type=masked_bin_fill_mode)
                 _new_results_to_add[a_modified_context] = a_masked_decoded_filter_epochs_result
@@ -987,7 +990,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
 
         # 'time_bin_size' ____________________________________________________________________________________________________ #
         time_bin_size: float = a_ctxt.to_dict().get('time_bin_size', 0.025)
-        a_new_result = a_decoder.decode_specific_epochs(spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline)), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=time_bin_size, debug_print=False)
+        a_new_result = a_decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, included_neuron_ids=a_decoder.neuron_IDs), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=time_bin_size, debug_print=False)
         a_new_decoded_marginal_posterior_df = DirectionalPseudo2DDecodersResult.perform_compute_specific_marginals(a_result=a_new_result, marginal_context=a_new_context)
         _was_update_success = self.updating_results_for_context(new_context=a_new_context, a_result=a_new_result, a_decoder=deepcopy(a_decoder), a_decoded_marginal_posterior_df=a_new_decoded_marginal_posterior_df, an_epoch_to_decode=single_global_epoch, debug_print=debug_print)
         if not _was_update_success:
@@ -1000,7 +1003,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         if debug_print:
             print(f'\ta_masked_updated_context: {a_masked_updated_context}')
 
-        a_dropping_masked_pseudo2D_continuous_specific_decoded_result, _dropping_mask_index_tuple = a_new_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline)), masked_bin_fill_mode=masked_bin_fill_mode) ## Masks the low-firing bins so they don't confound the analysis.
+        a_dropping_masked_pseudo2D_continuous_specific_decoded_result, _dropping_mask_index_tuple = a_new_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, included_neuron_ids=a_decoder.neuron_IDs), masked_bin_fill_mode=masked_bin_fill_mode) ## Masks the low-firing bins so they don't confound the analysis.
         ## Computes marginals for `dropping_masked_laps_pseudo2D_continuous_specific_decoded_result`
         a_dropping_masked_decoded_marginal_posterior_df = DirectionalPseudo2DDecodersResult.perform_compute_specific_marginals(a_result=a_dropping_masked_pseudo2D_continuous_specific_decoded_result, marginal_context=a_masked_updated_context)
         _was_update_success = self.updating_results_for_context(new_context=a_masked_updated_context, a_result=deepcopy(a_dropping_masked_pseudo2D_continuous_specific_decoded_result), a_decoder=deepcopy(a_decoder), a_decoded_marginal_posterior_df=deepcopy(a_dropping_masked_decoded_marginal_posterior_df)) ## update using the result
@@ -1067,7 +1070,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         #                                     t_start=t_start, t_delta=t_delta, t_end=t_end,
         #                                 )
         _final_out_newly_added_context_tuples_dict = self.perform_decoding(an_all_directional_pf1D_Decoder=deepcopy(a_laps_trained_decoder), filter_epochs_to_decode_dict=filter_epochs_to_decode_dict,
-                                                    spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline)), epochs_decoding_time_bin_size=time_bin_size,
+                                                    spikes_df=get_proper_global_spikes_df(curr_active_pipeline, included_neuron_ids=a_laps_trained_decoder.neuron_IDs), epochs_decoding_time_bin_size=time_bin_size,
                                                     session_name=session_name,
                                                     t_start=t_start, t_delta=t_delta, t_end=t_end,
                                                 )
@@ -1245,7 +1248,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
             directional_merged_decoders_result: DirectionalPseudo2DDecodersResult = curr_active_pipeline.global_computation_results.computed_data['DirectionalMergedDecoders']
             global_measured_position_df: pd.DataFrame = deepcopy(curr_active_pipeline.sess.position.to_dataframe())
             a_new_fully_generic_result.pos_df = deepcopy(global_measured_position_df)
-            a_new_fully_generic_result = a_new_fully_generic_result.adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(directional_merged_decoders_result=directional_merged_decoders_result, global_measured_position_df=global_measured_position_df) # , spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
+            a_new_fully_generic_result = a_new_fully_generic_result.adding_directional_pseudo2D_decoder_results_filtered_by_spikes_per_t_bin_masked(directional_merged_decoders_result=directional_merged_decoders_result, global_measured_position_df=global_measured_position_df, spikes_df=get_proper_global_spikes_df(curr_active_pipeline, included_neuron_ids=directional_merged_decoders_result.all_directional_pf1D_Decoder.neuron_IDs)) # , spikes_df=deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
         else:
             print('WARN: missing "DirectionalMergedDecoders" global result. Skipping.')
         
@@ -1280,7 +1283,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
         # Phase 3 - `creating_new_spikes_per_t_bin_masked_variants`                                                                      #
         # ==================================================================================================================== #
         spikes_df = deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
-        a_new_fully_generic_result = a_new_fully_generic_result.creating_new_spikes_per_t_bin_masked_variants(spikes_df=spikes_df)
+        a_new_fully_generic_result = a_new_fully_generic_result.creating_new_spikes_per_t_bin_masked_variants(spikes_df=spikes_df, mask_by_decoded_cells=True)
         
         ## ensure all optional fields are present before output:
         # Add the maze_id to the active_filter_epochs so we can see how properties change as a function of which track the replay event occured on:
@@ -1324,7 +1327,7 @@ class GenericDecoderDictDecodedEpochsDictResult(ComputedResult):
                     
                     if (a_result is not None) and (a_result.num_filter_epochs > 0):
                         ## MASKED with NaNs (no backfill):
-                        a_dropping_masked_pseudo2D_continuous_specific_decoded_result, _dropping_mask_index_tuple = a_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=deepcopy(spikes_df), masked_bin_fill_mode=a_masked_bin_fill_mode) ## Masks the low-firing bins so they don't confound the analysis.
+                        a_dropping_masked_pseudo2D_continuous_specific_decoded_result, _dropping_mask_index_tuple = a_result.mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(spikes_df=None, masked_bin_fill_mode=a_masked_bin_fill_mode) ## Masks the low-firing bins so they don't confound the analysis.
                         ## Computes marginals for `dropping_masked_laps_pseudo2D_continuous_specific_decoded_result`
                         if (a_dropping_masked_pseudo2D_continuous_specific_decoded_result is not None) and (a_dropping_masked_pseudo2D_continuous_specific_decoded_result.num_filter_epochs > 0):
                             try:

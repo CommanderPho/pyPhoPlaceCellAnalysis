@@ -85,7 +85,7 @@ class PBEFlickeringGlobalComputationFunctions(AllFunctionEnumeratingMixin, metac
         cached_ripple_tbin = float(getattr(ripple_result, 'decoding_time_bin_size', np.nan)) if ripple_result is not None else np.nan
         if (ripple_result is None) or (not np.isfinite(cached_ripple_tbin)) or (abs(float(decoding_time_bin_size) - cached_ripple_tbin) > 1e-9):
             print(f'perform_pbe_flickering_analysis: re-decoding PBEs at decoding_time_bin_size={decoding_time_bin_size} (cached ripple tbin={cached_ripple_tbin})')
-            spikes_df = deepcopy(get_proper_global_spikes_df(owning_pipeline_reference))
+            spikes_df = get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=all_directional_pf1D_Decoder.neuron_IDs)
             filter_epochs = ensure_dataframe(deepcopy(ripple_result.filter_epochs)) if ripple_result is not None else ensure_dataframe(deepcopy(owning_pipeline_reference.sess.replay))
             active_ripple_result = all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=float(decoding_time_bin_size), debug_print=False)
 
@@ -115,7 +115,7 @@ class PBEFlickeringGlobalComputationFunctions(AllFunctionEnumeratingMixin, metac
             # For laps control, reuse cached result unless wildly different; optional re-decode if needed
             if (not np.isfinite(cached_laps_tbin)) or (abs(float(decoding_time_bin_size) - cached_laps_tbin) > 1e-9):
                 print(f'perform_pbe_flickering_analysis: re-decoding Laps control at decoding_time_bin_size={decoding_time_bin_size} (cached laps tbin={cached_laps_tbin})')
-                spikes_df = deepcopy(get_proper_global_spikes_df(owning_pipeline_reference))
+                spikes_df = get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=all_directional_pf1D_Decoder.neuron_IDs)
                 filter_epochs = ensure_dataframe(deepcopy(laps_result.filter_epochs))
                 active_laps_result = all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=spikes_df, filter_epochs=filter_epochs, decoding_time_bin_size=float(decoding_time_bin_size), debug_print=False)
             laps_epoch_df, laps_bouts_df = analyzer.compute_from_decoded_result(

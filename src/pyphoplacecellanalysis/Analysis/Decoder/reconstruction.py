@@ -2528,7 +2528,7 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
 
 
     @function_attributes(short_name=None, tags=['mask', 'unit-spike-counts', 'pure'], input_requires=[], output_provides=[], uses=['self.mask_computed_DecodedFilterEpochsResult_by_time_bin_inclusion_masks', 'spikes_df.spikes.compute_unit_time_binned_spike_counts_and_mask'], used_by=[], creation_date='2025-03-04 01:32', related_items=[])
-    def mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(self, spikes_df: pd.DataFrame, min_num_spikes_per_bin_to_be_considered_active:int=1, min_num_unique_active_neurons_per_time_bin:int=3, masked_bin_fill_mode:MaskedTimeBinFillType='last_valid', included_neuron_ids: Optional[NDArray]=None) -> Tuple["DecodedFilterEpochsResult", Tuple[NDArray, NDArray]]:
+    def mask_computed_DecodedFilterEpochsResult_by_required_spike_counts_per_time_bin(self, spikes_df: Optional[pd.DataFrame], min_num_spikes_per_bin_to_be_considered_active:int=1, min_num_unique_active_neurons_per_time_bin:int=3, masked_bin_fill_mode:MaskedTimeBinFillType='last_valid', included_neuron_ids: Optional[NDArray]=None) -> Tuple["DecodedFilterEpochsResult", Tuple[NDArray, NDArray]]:
         """ Returns a copy of itself, masked by finding periods where there is insufficient firing to decode based on the provided paramters, copies the decoded result and returns a version with positions back-filled from the last bin that did meet the minimum firing criteria
         
         Pure: does not modify self
@@ -2538,6 +2538,7 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         a_decoded_result.most_likely_positions_list[0].shape # .shape (69487, 2)
 
         included_neuron_ids: optional neuron IDs used for the activity mask (e.g. pfND_Decoder.neuron_IDs). When None, all aclus in spikes_df are counted.
+        spikes_df: when None, the activity mask is computed from `self.spkcount`, the counts this result was decoded from, so it always uses exactly the decoder's own cells.
 
 
         spikes_df: pd.DataFrame = deepcopy(get_proper_global_spikes_df(curr_active_pipeline))
@@ -2567,6 +2568,11 @@ class DecodedFilterEpochsResult(HDF_SerializationMixin, AttrsBasedClassHelperMix
         
         for i in np.arange(num_filter_epochs):
             *num_spatial_dims_list, num_time_bins = np.shape(a_decoded_result.p_x_given_n_list[i])
+            if spikes_df is None:
+                a_spkcount: NDArray = np.reshape(np.asarray(a_decoded_result.spkcount[i]), (-1, num_time_bins)) # (n_cells, n_time_bins)
+                is_time_bin_active_list.append(np.sum((a_spkcount >= min_num_spikes_per_bin_to_be_considered_active), axis=0) >= min_num_unique_active_neurons_per_time_bin)
+                continue
+
             tc: BinningContainer = a_decoded_result.time_bin_containers[i]
             sliding_iv = tc.get_sliding_window_intervals()
             if sliding_iv is not None:

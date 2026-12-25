@@ -363,7 +363,7 @@ def perform_sweep_decoding_time_bin_sizes_marginals_dfs_completion_function(self
             if use_single_time_bin_per_epoch:
                 laps_decoding_time_bin_size = None
 
-            directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result = directional_merged_decoders_result.all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=deepcopy(get_proper_global_spikes_df(owning_pipeline_reference)), filter_epochs=laps_epochs_df,
+            directional_merged_decoders_result.all_directional_laps_filter_epochs_decoder_result = directional_merged_decoders_result.all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=directional_merged_decoders_result.all_directional_pf1D_Decoder.neuron_IDs), filter_epochs=laps_epochs_df,
                                                                                                                                                             decoding_time_bin_size=laps_decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=False)
 
         else:
@@ -397,7 +397,7 @@ def perform_sweep_decoding_time_bin_sizes_marginals_dfs_completion_function(self
             print(f'{post_drop_n_epochs} remain.')
 
             # returns a `DecodedFilterEpochsResult`
-            directional_merged_decoders_result.all_directional_ripple_filter_epochs_decoder_result = directional_merged_decoders_result.all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=deepcopy(get_proper_global_spikes_df(owning_pipeline_reference)), filter_epochs=replay_epochs_df,
+            directional_merged_decoders_result.all_directional_ripple_filter_epochs_decoder_result = directional_merged_decoders_result.all_directional_pf1D_Decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(owning_pipeline_reference, included_neuron_ids=directional_merged_decoders_result.all_directional_pf1D_Decoder.neuron_IDs), filter_epochs=replay_epochs_df,
                                                                                                                                                                                             decoding_time_bin_size=ripple_decoding_time_bin_size, use_single_time_bin_per_epoch=use_single_time_bin_per_epoch, debug_print=False)
         else:
             ripple_decoding_time_bin_size = None
@@ -5733,14 +5733,14 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
         pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
         pseudo2D_cont_result: Optional[DecodedFilterEpochsResult] = None
         existing_cont_decode = global_computation_results.computed_data.get('DirectionalDecodersDecoded', None)
-        if (existing_cont_decode is not None) and (getattr(existing_cont_decode, 'continuously_decoded_result_cache_dict', None) is not None):
+        if (existing_cont_decode is not None) and (getattr(existing_cont_decode, 'continuously_decoded_result_cache_dict', None) is not None) and ((not curr_active_pipeline.is_kdiba_session()) or existing_cont_decode.has_spikes_for_all_pseudo2D_cells):
             ctx_cache_key = decoding_continuous_cache_key(eff_ctx_tbin, None)
             cached_dict = existing_cont_decode.continuously_decoded_result_cache_dict.get(ctx_cache_key, None)
             if isinstance(cached_dict, dict) and ('pseudo2D' in cached_dict):
                 pseudo2D_cont_result = cached_dict['pseudo2D']
         if pseudo2D_cont_result is None:
             print(f'\tdecoding full-session pseudo2D context at dt={eff_ctx_tbin}s...', flush=True)
-            pseudo2D_cont_result = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=eff_ctx_tbin, debug_print=False)
+            pseudo2D_cont_result = pseudo2D_decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, included_neuron_ids=pseudo2D_decoder.neuron_IDs), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=eff_ctx_tbin, debug_print=False)
         ctx_tbin_container = pseudo2D_cont_result.time_bin_containers[0]
         ctx_t_centers = np.asarray(ctx_tbin_container.centers, dtype=float).reshape(-1)
         ctx_t_edges = _subfn_extract_time_bin_edges(ctx_tbin_container, ctx_t_centers)
@@ -5809,7 +5809,7 @@ def figures_export_continuous_4decoder_rasters_and_context_completion_function(s
 
             ## 4-way context marginal at position decoding dt (not the 75ms Track ID row):
             print(f'\tdecoding full-session pseudo2D 4-way context at dt={eff_pos_tbin}s for cum. occupancy tracks...', flush=True)
-            pseudo2D_pos_tbin_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=eff_pos_tbin, debug_print=False)
+            pseudo2D_pos_tbin_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, included_neuron_ids=pseudo2D_decoder.neuron_IDs), filter_epochs=deepcopy(single_global_epoch), decoding_time_bin_size=eff_pos_tbin, debug_print=False)
             context4_containers = DirectionalPseudo2DDecodersResult.build_non_marginalized_raw_posteriors(pseudo2D_pos_tbin_result)
             marg4_arr = np.asarray(context4_containers[0].p_x_given_n if hasattr(context4_containers[0], 'p_x_given_n') else context4_containers[0]['p_x_given_n'], dtype=float)
             if marg4_arr.ndim == 1:
@@ -7209,7 +7209,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         ## Parent-PBE Pseudo2D decode, done once up front: v2 spatial subsequences use its per-decoder mass share; reused below for figures/H5 while `pbe_filter_epochs` still refers to the parent PBEs:
         pseudo2D_decoder: BasePositionDecoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
         parent_pbe_filter_epochs = pbe_filter_epochs
-        parent_pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(parent_pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+        parent_pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, included_neuron_ids=pseudo2D_decoder.neuron_IDs), filter_epochs=deepcopy(parent_pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
 
         ## Heuristic subsequence intervals (pink strips and/or PBE_epochs_from_subsequences / debug labels); computed on this figure's 1D parent-PBE decodes:
         enable_heuristic_subseq_strips: bool = False
@@ -7470,7 +7470,7 @@ def figures_export_pbe_4decoder_pseudo2D_concat_completion_function(self, global
         if pbe_filter_epochs is parent_pbe_filter_epochs:
             pseudo2d_result: DecodedFilterEpochsResult = parent_pseudo2d_result
         else:
-            pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
+            pseudo2d_result: DecodedFilterEpochsResult = pseudo2D_decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, included_neuron_ids=pseudo2D_decoder.neuron_IDs), filter_epochs=deepcopy(pbe_filter_epochs), decoding_time_bin_size=eff_tbin, debug_print=False)
 
         ## Parent-PBE `(decoded_posteriors)_tbin-*.h5` beside spatial/flow CSVs (same wall-clock starts for epoch browser):
         if bool(export_decoded_posteriors_h5):

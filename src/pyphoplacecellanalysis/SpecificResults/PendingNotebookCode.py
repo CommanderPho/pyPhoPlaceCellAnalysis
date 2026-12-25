@@ -24683,7 +24683,7 @@ def decode_and_plot_laps_with_groundtruth_decoder(curr_active_pipeline, decoding
         if len(a_laps_df) == 0:
             continue
         a_decoder: BasePositionDecoder = pf1D_Decoder_dict[a_decoder_name]
-        a_decoded_result: DecodedFilterEpochsResult = a_decoder.decode_specific_epochs(spikes_df=deepcopy(global_spikes_df), filter_epochs=a_laps_df, decoding_time_bin_size=decoding_time_bin_size, debug_print=False)
+        a_decoded_result: DecodedFilterEpochsResult = a_decoder.decode_specific_epochs(spikes_df=get_proper_global_spikes_df(curr_active_pipeline, included_neuron_ids=a_decoder.neuron_IDs), filter_epochs=a_laps_df, decoding_time_bin_size=decoding_time_bin_size, debug_print=False)
         for a_lap_id, a_p_x_given_n, a_time_bin_container in zip(a_laps_df['lap_id'].to_numpy(), a_decoded_result.p_x_given_n_list, a_decoded_result.time_bin_containers):
             a_time_bin_centers = np.asarray(a_time_bin_container.centers)
             a_time_extent = (a_time_bin_centers[0] - (decoding_time_bin_size / 2.0), a_time_bin_centers[-1] + (decoding_time_bin_size / 2.0)) # from centers, since `.edges` can be inconsistent
