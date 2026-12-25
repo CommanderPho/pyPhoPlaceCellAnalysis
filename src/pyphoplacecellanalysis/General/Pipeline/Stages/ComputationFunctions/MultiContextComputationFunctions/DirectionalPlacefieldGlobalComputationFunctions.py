@@ -9635,6 +9635,7 @@ class DirectionalPlacefieldGlobalComputationFunctions(AllFunctionEnumeratingMixi
             if not isinstance(parent_epochs_df, pd.DataFrame):
                 parent_epochs_df = parent_epochs_df.to_dataframe()
             parent_epochs_df = parent_epochs_df[['start', 'stop']].reset_index(drop=True)
+            parent_epochs_df['label'] = parent_epochs_df.index.astype(str) # `decode_specific_epochs` requires a 'label' column
             ripple_decoding_time_bin_size: float = float(directional_decoders_epochs_decode_result.ripple_decoding_time_bin_size)
             pseudo2D_decoder = directional_merged_decoders_result.all_directional_pf1D_Decoder
             global_spikes_df: pd.DataFrame = get_proper_global_spikes_df(owning_pipeline_reference, minimum_inclusion_fr_Hz=minimum_inclusion_fr_Hz, included_qclu_values=included_qclu_values, included_neuron_ids=pseudo2D_decoder.neuron_IDs)
